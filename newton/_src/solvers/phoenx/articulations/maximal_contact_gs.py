@@ -398,10 +398,30 @@ def iterate_maximal_contact_runs_kernel(
         # every previous point response costs quadratic work per manifold and
         # subtracts large common-root terms for internal contacts.
         for offset in range(count):
+            contact = first + offset
             if lane < tree.body_count[articulation]:
                 response.impulse[articulation, lane] = wp.spatial_vectorf(0.0)
+            if lane < wp.int32(3):
+                # Lanes 0-2 walk the normal and tangent rows together: the
+                # float64 tree walk issues once per warp instead of once per row.
+                row_normal = cc_get_normal(contacts, contact)
+                row_tangent0 = cc_get_tangent1(contacts, contact)
+                direction = row_normal
+                if lane == wp.int32(1):
+                    direction = row_tangent0
+                elif lane == wp.int32(2):
+                    direction = wp.cross(row_normal, row_tangent0)
+                response.row_velocity[articulation, lane] = _contact_row_velocity(
+                    tree,
+                    response,
+                    bodies,
+                    body0,
+                    body1,
+                    cc_get_r0(contacts, contact),
+                    cc_get_r1(contacts, contact),
+                    direction,
+                )
             _sync_tree()
-            contact = first + offset
             impulse = wp.vec3f(0.0)
             r0 = wp.vec3f(0.0)
             r1 = wp.vec3f(0.0)
@@ -411,9 +431,9 @@ def iterate_maximal_contact_runs_kernel(
                 tangent1 = wp.cross(normal, tangent0)
                 r0 = cc_get_r0(contacts, contact)
                 r1 = cc_get_r1(contacts, contact)
-                normal_velocity = _contact_row_velocity(tree, response, bodies, body0, body1, r0, r1, normal)
-                tangent_velocity0 = _contact_row_velocity(tree, response, bodies, body0, body1, r0, r1, tangent0)
-                tangent_velocity1 = _contact_row_velocity(tree, response, bodies, body0, body1, r0, r1, tangent1)
+                normal_velocity = response.row_velocity[articulation, 0]
+                tangent_velocity0 = response.row_velocity[articulation, 1]
+                tangent_velocity1 = response.row_velocity[articulation, 2]
                 bias = cc_get_bias(contacts, contact)
                 speculative = bias > wp.float32(0.0)
                 if not use_bias:
