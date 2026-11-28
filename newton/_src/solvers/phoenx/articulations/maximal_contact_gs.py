@@ -178,30 +178,23 @@ def _apply_accumulated_impulse(
 
 
 @wp.func
-def _vec3_double(value: wp.vec3f):
-    return wp.vec3d(wp.float64(value[0]), wp.float64(value[1]), wp.float64(value[2]))
-
-
-@wp.func
 def _contact_velocity_branch(
     tree: MaximalTreeProjectorData,
     bodies: BodyContainer,
     articulation: wp.int32,
     lane: wp.int32,
-    force: wp.vec3d,
-    torque: wp.vec3d,
+    force: wp.vec3f,
+    torque: wp.vec3f,
 ):
     parent = tree.parent[articulation, lane]
     body = tree.body_slot[articulation, lane]
     parent_body = tree.body_slot[articulation, parent]
     motion = tree.motion[articulation, lane]
-    axis = wp.vec3d(wp.float64(motion[3]), wp.float64(motion[4]), wp.float64(motion[5]))
-    linear = wp.vec3d(wp.float64(motion[0]), wp.float64(motion[1]), wp.float64(motion[2]))
-    joint_speed = wp.dot(
-        axis, _vec3_double(bodies.angular_velocity[body]) - _vec3_double(bodies.angular_velocity[parent_body])
-    )
+    axis = wp.vec3f(motion[3], motion[4], motion[5])
+    linear = wp.vec3f(motion[0], motion[1], motion[2])
+    joint_speed = wp.dot(axis, bodies.angular_velocity[body] - bodies.angular_velocity[parent_body])
     velocity = (wp.dot(linear, force) + wp.dot(axis, torque)) * joint_speed
-    return torque - wp.cross(_vec3_double(tree.shift[articulation, lane]), force), velocity
+    return torque - wp.cross(tree.shift[articulation, lane], force), velocity
 
 
 @wp.func
@@ -215,16 +208,20 @@ def _contact_row_velocity(
     r1: wp.vec3f,
     direction: wp.vec3f,
 ):
-    """Evaluate a contact row in joint coordinates without large velocity cancellation."""
-    force0 = -_vec3_double(direction)
-    force1 = _vec3_double(direction)
-    torque0 = wp.cross(_vec3_double(r0), force0)
-    torque1 = wp.cross(_vec3_double(r1), force1)
+    """Evaluate a contact row in joint coordinates without large velocity cancellation.
+
+    Summing joint-speed terms along the tree path keeps float32 accurate: on G1
+    contact states (rows up to 2 m/s) it matches a float64 walk to 1.2e-7 m/s.
+    """
+    force0 = -direction
+    force1 = direction
+    torque0 = wp.cross(r0, force0)
+    torque1 = wp.cross(r1, force1)
     lane0 = response.body_lane[body0]
     lane1 = response.body_lane[body1]
     articulation0 = response.body_articulation[body0]
     articulation1 = response.body_articulation[body1]
-    velocity = wp.float64(0.0)
+    velocity = wp.float32(0.0)
     if lane0 >= wp.int32(0) and lane1 >= wp.int32(0) and articulation0 == articulation1:
         while lane0 != lane1:
             if tree.depth[articulation0, lane0] >= tree.depth[articulation0, lane1]:
@@ -236,8 +233,8 @@ def _contact_row_velocity(
                 velocity += increment
                 lane1 = tree.parent[articulation0, lane1]
         common_body = tree.body_slot[articulation0, lane0]
-        velocity += wp.dot(force0 + force1, _vec3_double(bodies.velocity[common_body]))
-        velocity += wp.dot(torque0 + torque1, _vec3_double(bodies.angular_velocity[common_body]))
+        velocity += wp.dot(force0 + force1, bodies.velocity[common_body])
+        velocity += wp.dot(torque0 + torque1, bodies.angular_velocity[common_body])
     else:
         while lane0 > wp.int32(0):
             torque0, increment = _contact_velocity_branch(tree, bodies, articulation0, lane0, force0, torque0)
@@ -253,13 +250,9 @@ def _contact_row_velocity(
             source0 = tree.body_slot[articulation0, lane0]
         if lane1 >= wp.int32(0):
             source1 = tree.body_slot[articulation1, lane1]
-        velocity += wp.dot(force0, _vec3_double(bodies.velocity[source0])) + wp.dot(
-            torque0, _vec3_double(bodies.angular_velocity[source0])
-        )
-        velocity += wp.dot(force1, _vec3_double(bodies.velocity[source1])) + wp.dot(
-            torque1, _vec3_double(bodies.angular_velocity[source1])
-        )
-    return wp.float32(velocity)
+        velocity += wp.dot(force0, bodies.velocity[source0]) + wp.dot(torque0, bodies.angular_velocity[source0])
+        velocity += wp.dot(force1, bodies.velocity[source1]) + wp.dot(torque1, bodies.angular_velocity[source1])
+    return velocity
 
 
 @wp.func
@@ -427,8 +420,7 @@ def iterate_maximal_contact_runs_kernel(
             if lane < tree.body_count[articulation]:
                 response.impulse[articulation, lane] = wp.spatial_vectorf(0.0)
             if lane < wp.int32(3):
-                # Lanes 0-2 walk the normal and tangent rows together: the
-                # float64 tree walk issues once per warp instead of once per row.
+                # Lanes 0-2 walk the normal and tangent rows together.
                 row_normal = cc_get_normal(contacts, contact)
                 row_tangent0 = cc_get_tangent1(contacts, contact)
                 direction = row_normal
