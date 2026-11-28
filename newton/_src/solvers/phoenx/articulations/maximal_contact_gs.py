@@ -7,14 +7,23 @@ from __future__ import annotations
 
 import warp as wp
 
+from newton._src.solvers.phoenx.articulations.dense_tree import (
+    _load,
+    _load_int,
+    _make_shared_base,
+    _shared_handle,
+    _store,
+    _store_int,
+)
 from newton._src.solvers.phoenx.articulations.maximal_contact_response import (
     MaximalContactResponse,
     MaximalContactResponseData,
-    apply_maximal_contact_impulse_thread,
     maximal_contact_pair_cross_inverse_mass_offsets,
 )
 from newton._src.solvers.phoenx.articulations.maximal_projector import (
+    _TREE_WIDTH,
     MaximalTreeProjectorData,
+    _make_spatial_shift_transform,
     _sync_tree_lanes,
 )
 from newton._src.solvers.phoenx.body import BodyContainer
@@ -105,30 +114,6 @@ def _build_maximal_contact_schedule_kernel(
 
 
 @wp.func
-def _set_spatial_impulse(
-    tree: MaximalTreeProjectorData,
-    response: MaximalContactResponseData,
-    articulation: wp.int32,
-    body: wp.int32,
-    force: wp.vec3f,
-    torque: wp.vec3f,
-):
-    if body < wp.int32(0):
-        return
-    lane = response.body_lane[body]
-    if lane >= wp.int32(0) and response.body_articulation[body] == articulation:
-        value = response.impulse[articulation, lane]
-        response.impulse[articulation, lane] = value + wp.spatial_vectorf(
-            force[0],
-            force[1],
-            force[2],
-            torque[0],
-            torque[1],
-            torque[2],
-        )
-
-
-@wp.func
 def _impulse_depth(
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
@@ -136,7 +121,7 @@ def _impulse_depth(
     body0: wp.int32,
     body1: wp.int32,
 ):
-    """Return the deepest tree level that :func:`_set_spatial_impulse` writes for a body pair, or -1."""
+    """Return the deepest tree level that :func:`_add_spatial_impulse` writes for a body pair, or -1."""
     depth = wp.int32(-1)
     if body0 >= wp.int32(0):
         lane0 = response.body_lane[body0]
@@ -149,29 +134,196 @@ def _impulse_depth(
     return depth
 
 
+# Each tree sweeps its contact points with its per-point impulse scratch in
+# shared memory: every tree level reads values another lane wrote one barrier
+# earlier, which from global memory costs an L2 round trip per level.
+#: Shared words per tree lane: impulse, rhs, parent rhs and velocity (6 each), joint velocity.
+_SCRATCH_LANE_WORDS = 25
+#: Shared words per tree after its lanes: three contact row velocities and the impulse flag.
+_SCRATCH_TREE_WORDS = 4
+_SCRATCH_IMPULSE = 0
+_SCRATCH_RHS = 1
+_SCRATCH_PARENT_RHS = 2
+_SCRATCH_VELOCITY = 3
+_scratch_base = _make_shared_base(_SCRATCH_LANE_WORDS * _TREE_WIDTH + 2 * _SCRATCH_TREE_WORDS)
+
+
 @wp.func
-def _apply_accumulated_impulse(
+def _scratch_offset(tid: wp.int32, tree_width: wp.int32):
+    """Return the first shared word of the tree that thread ``tid`` sweeps (blocks of ``_TREE_WIDTH`` threads)."""
+    block_lane = tid - (tid // wp.int32(_TREE_WIDTH)) * wp.int32(_TREE_WIDTH)
+    return (block_lane // tree_width) * (wp.int32(_SCRATCH_LANE_WORDS) * tree_width + wp.int32(_SCRATCH_TREE_WORDS))
+
+
+@wp.func
+def _scratch_index(offset: wp.int32, tree_width: wp.int32, field: wp.int32, lane: wp.int32):
+    return offset + field * wp.int32(6) * tree_width + lane
+
+
+@wp.func
+def _load_spatial(base: _shared_handle, index: wp.int32, tree_width: wp.int32):
+    return wp.spatial_vectorf(
+        _load(base, index),
+        _load(base, index + tree_width),
+        _load(base, index + wp.int32(2) * tree_width),
+        _load(base, index + wp.int32(3) * tree_width),
+        _load(base, index + wp.int32(4) * tree_width),
+        _load(base, index + wp.int32(5) * tree_width),
+    )
+
+
+@wp.func
+def _store_spatial(base: _shared_handle, index: wp.int32, tree_width: wp.int32, value: wp.spatial_vectorf):
+    for component in range(6):
+        _store(base, index + wp.int32(component) * tree_width, value[component])
+
+
+@wp.func
+def _joint_velocity_index(offset: wp.int32, tree_width: wp.int32, lane: wp.int32):
+    return offset + wp.int32(24) * tree_width + lane
+
+
+@wp.func
+def _tree_word(offset: wp.int32, tree_width: wp.int32, word: wp.int32):
+    """Return a per-tree word: 0-2 hold the contact row velocities, 3 the impulse flag."""
+    return offset + wp.int32(_SCRATCH_LANE_WORDS) * tree_width + word
+
+
+@wp.func
+def _zero_scratch_impulse(
+    tree: MaximalTreeProjectorData,
+    base: _shared_handle,
+    offset: wp.int32,
+    articulation: wp.int32,
+    lane: wp.int32,
+    tree_width: wp.int32,
+):
+    if lane < tree.body_count[articulation]:
+        _store_spatial(
+            base,
+            _scratch_index(offset, tree_width, wp.int32(_SCRATCH_IMPULSE), lane),
+            tree_width,
+            wp.spatial_vectorf(0.0),
+        )
+
+
+@wp.func
+def _add_spatial_impulse(
+    base: _shared_handle,
+    offset: wp.int32,
+    tree_width: wp.int32,
+    response: MaximalContactResponseData,
+    articulation: wp.int32,
+    body: wp.int32,
+    force: wp.vec3f,
+    torque: wp.vec3f,
+):
+    if body < wp.int32(0):
+        return
+    lane = response.body_lane[body]
+    if lane >= wp.int32(0) and response.body_articulation[body] == articulation:
+        index = _scratch_index(offset, tree_width, wp.int32(_SCRATCH_IMPULSE), lane)
+        value = _load_spatial(base, index, tree_width)
+        _store_spatial(
+            base,
+            index,
+            tree_width,
+            value + wp.spatial_vectorf(force[0], force[1], force[2], torque[0], torque[1], torque[2]),
+        )
+
+
+@wp.func
+def _apply_scratch_impulse(
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
     bodies: BodyContainer,
     dynamic_accumulated_impulse: wp.array[wp.float32],
+    base: _shared_handle,
+    offset: wp.int32,
     articulation: wp.int32,
     lane: wp.int32,
     tree_width: wp.int32,
     start_depth: wp.int32,
 ):
+    """Propagate the scratch impulse through the tree and add the velocity changes to the bodies.
+
+    The same arithmetic as ``apply_maximal_contact_impulse_thread``; lanes below
+    ``start_depth`` carry no impulse, so the upward pass starts there.
+    """
     body_count = tree.body_count[articulation]
-    apply_maximal_contact_impulse_thread(articulation, lane, tree, response, tree_width, start_depth)
+    max_depth = tree.max_depth[articulation]
+    rhs_index = _scratch_index(offset, tree_width, wp.int32(_SCRATCH_RHS), lane)
+    parent_rhs_index = _scratch_index(offset, tree_width, wp.int32(_SCRATCH_PARENT_RHS), lane)
+    velocity_index = _scratch_index(offset, tree_width, wp.int32(_SCRATCH_VELOCITY), lane)
+    joint_velocity_index = _joint_velocity_index(offset, tree_width, lane)
+    if lane < body_count:
+        zero = wp.spatial_vectorf(0.0)
+        _store_spatial(base, rhs_index, tree_width, zero)
+        _store_spatial(base, parent_rhs_index, tree_width, zero)
+        _store_spatial(base, velocity_index, tree_width, zero)
+        _store(base, joint_velocity_index, wp.float32(0.0))
+    _sync_tree_lanes(tree_width)
+
+    current_depth = wp.min(max_depth, start_depth)
+    while current_depth >= wp.int32(0):
+        if lane < body_count and tree.depth[articulation, lane] == current_depth:
+            rhs = _load_spatial(base, _scratch_index(offset, tree_width, wp.int32(_SCRATCH_IMPULSE), lane), tree_width)
+            begin = tree.child_start[articulation, lane]
+            end = tree.child_start[articulation, lane + wp.int32(1)]
+            for cursor in range(begin, end):
+                child = tree.child_index[articulation, cursor]
+                rhs += _load_spatial(
+                    base, _scratch_index(offset, tree_width, wp.int32(_SCRATCH_PARENT_RHS), child), tree_width
+                )
+            _store_spatial(base, rhs_index, tree_width, rhs)
+            if lane != wp.int32(0):
+                motion = tree.motion[articulation, lane]
+                u = tree.articulated_motion[articulation, lane]
+                projected_rhs = rhs - tree.inverse_d[articulation, lane] * wp.dot(motion, rhs) * u
+                transform = _make_spatial_shift_transform(tree.shift[articulation, lane])
+                _store_spatial(base, parent_rhs_index, tree_width, wp.transpose(transform) @ projected_rhs)
+        _sync_tree_lanes(tree_width)
+        current_depth -= wp.int32(1)
+
+    if lane == wp.int32(0):
+        _store_spatial(
+            base,
+            velocity_index,
+            tree_width,
+            response.mobility[articulation, lane] @ _load_spatial(base, rhs_index, tree_width),
+        )
+    _sync_tree_lanes(tree_width)
+
+    current_depth = wp.int32(1)
+    while current_depth <= max_depth:
+        if lane < body_count and tree.depth[articulation, lane] == current_depth:
+            transform = _make_spatial_shift_transform(tree.shift[articulation, lane])
+            parent_velocity = _load_spatial(
+                base,
+                _scratch_index(offset, tree_width, wp.int32(_SCRATCH_VELOCITY), tree.parent[articulation, lane]),
+                tree_width,
+            )
+            base_velocity = transform @ parent_velocity
+            motion = tree.motion[articulation, lane]
+            joint_velocity = tree.inverse_d[articulation, lane] * wp.dot(
+                motion,
+                _load_spatial(base, rhs_index, tree_width) - tree.articulated[articulation, lane] @ base_velocity,
+            )
+            _store(base, joint_velocity_index, joint_velocity)
+            _store_spatial(base, velocity_index, tree_width, base_velocity + joint_velocity * motion)
+        _sync_tree_lanes(tree_width)
+        current_depth += wp.int32(1)
+
     if lane < body_count:
         row = tree.dynamic_row[articulation, lane]
         if row >= wp.int32(0):
             # Preserve the virtual generalized momentum used by the direct
             # equality row when a constrained contact changes joint velocity.
-            dynamic_accumulated_impulse[row] -= (
-                tree.generalized_mass[articulation, lane] * response.joint_velocity[articulation, lane]
+            dynamic_accumulated_impulse[row] -= tree.generalized_mass[articulation, lane] * _load(
+                base, joint_velocity_index
             )
         body = tree.body_slot[articulation, lane]
-        delta = response.velocity[articulation, lane]
+        delta = _load_spatial(base, velocity_index, tree_width)
         bodies.velocity[body] += wp.spatial_top(delta)
         bodies.angular_velocity[body] += wp.spatial_bottom(delta)
     _sync_tree_lanes(tree_width)
@@ -396,6 +548,8 @@ def iterate_maximal_contact_runs_kernel(
     tid = wp.tid()
     articulation = tid // tree_width
     lane = tid - articulation * tree_width
+    scratch = _scratch_base()
+    scratch_offset = _scratch_offset(tid, tree_width)
     begin = wp.int32(0)
     if articulation > wp.int32(0):
         begin = section_end[articulation - wp.int32(1)]
@@ -417,8 +571,7 @@ def iterate_maximal_contact_runs_kernel(
         # subtracts large common-root terms for internal contacts.
         for offset in range(count):
             contact = first + offset
-            if lane < tree.body_count[articulation]:
-                response.impulse[articulation, lane] = wp.spatial_vectorf(0.0)
+            _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
             if lane < wp.int32(3):
                 # Lanes 0-2 walk the normal and tangent rows together.
                 row_normal = cc_get_normal(contacts, contact)
@@ -428,7 +581,7 @@ def iterate_maximal_contact_runs_kernel(
                     direction = row_tangent0
                 elif lane == wp.int32(2):
                     direction = wp.cross(row_normal, row_tangent0)
-                response.row_velocity[articulation, lane] = _contact_row_velocity(
+                row_velocity = _contact_row_velocity(
                     tree,
                     response,
                     bodies,
@@ -438,6 +591,7 @@ def iterate_maximal_contact_runs_kernel(
                     cc_get_r1(contacts, contact),
                     direction,
                 )
+                _store(scratch, _tree_word(scratch_offset, tree_width, lane), row_velocity)
             _sync_tree_lanes(tree_width)
             impulse = wp.vec3f(0.0)
             r0 = wp.vec3f(0.0)
@@ -448,9 +602,9 @@ def iterate_maximal_contact_runs_kernel(
                 tangent1 = wp.cross(normal, tangent0)
                 r0 = cc_get_r0(contacts, contact)
                 r1 = cc_get_r1(contacts, contact)
-                normal_velocity = response.row_velocity[articulation, 0]
-                tangent_velocity0 = response.row_velocity[articulation, 1]
-                tangent_velocity1 = response.row_velocity[articulation, 2]
+                normal_velocity = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(0)))
+                tangent_velocity0 = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(1)))
+                tangent_velocity1 = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(2)))
                 bias = cc_get_bias(contacts, contact)
                 speculative = bias > wp.float32(0.0)
                 if not use_bias:
@@ -529,18 +683,28 @@ def iterate_maximal_contact_runs_kernel(
                     cc_set_tangent1_lambda(contacts, contact, tangents[0])
                     cc_set_tangent2_lambda(contacts, contact, tangents[1])
                     impulse = normal_impulse + (tangents[0] - lambda0) * tangent0 + (tangents[1] - lambda1) * tangent1
-                response.contact_active[articulation] = wp.int32(
-                    impulse[0] != wp.float32(0.0) or impulse[1] != wp.float32(0.0) or impulse[2] != wp.float32(0.0)
+                _store_int(
+                    scratch,
+                    _tree_word(scratch_offset, tree_width, wp.int32(3)),
+                    wp.int32(
+                        impulse[0] != wp.float32(0.0) or impulse[1] != wp.float32(0.0) or impulse[2] != wp.float32(0.0)
+                    ),
                 )
-                _set_spatial_impulse(tree, response, articulation, body0, -impulse, -wp.cross(r0, impulse))
-                _set_spatial_impulse(tree, response, articulation, body1, impulse, wp.cross(r1, impulse))
+                _add_spatial_impulse(
+                    scratch, scratch_offset, tree_width, response, articulation, body0, -impulse, -wp.cross(r0, impulse)
+                )
+                _add_spatial_impulse(
+                    scratch, scratch_offset, tree_width, response, articulation, body1, impulse, wp.cross(r1, impulse)
+                )
             _sync_tree_lanes(tree_width)
-            if response.contact_active[articulation] != wp.int32(0):
-                _apply_accumulated_impulse(
+            if _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(3))) != wp.int32(0):
+                _apply_scratch_impulse(
                     tree,
                     response,
                     bodies,
                     dynamic_accumulated_impulse,
+                    scratch,
+                    scratch_offset,
                     articulation,
                     lane,
                     tree_width,
@@ -563,6 +727,8 @@ def warm_start_maximal_contact_runs_kernel(
     tid = wp.tid()
     articulation = tid // tree_width
     lane = tid - articulation * tree_width
+    scratch = _scratch_base()
+    scratch_offset = _scratch_offset(tid, tree_width)
     begin = wp.int32(0)
     if articulation > wp.int32(0):
         begin = section_end[articulation - wp.int32(1)]
@@ -575,8 +741,7 @@ def warm_start_maximal_contact_runs_kernel(
         count = contact_get_contact_count(columns, column)
         impulse_depth = _impulse_depth(tree, response, articulation, body0, body1)
         for offset in range(count):
-            if lane < tree.body_count[articulation]:
-                response.impulse[articulation, lane] = wp.spatial_vectorf(0.0)
+            _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
             _sync_tree_lanes(tree_width)
             if lane == wp.int32(0):
                 contact = first + offset
@@ -589,15 +754,32 @@ def warm_start_maximal_contact_runs_kernel(
                 )
                 r0 = cc_get_r0(contacts, contact)
                 r1 = cc_get_r1(contacts, contact)
-                response.contact_active[articulation] = wp.int32(
-                    impulse[0] != wp.float32(0.0) or impulse[1] != wp.float32(0.0) or impulse[2] != wp.float32(0.0)
+                _store_int(
+                    scratch,
+                    _tree_word(scratch_offset, tree_width, wp.int32(3)),
+                    wp.int32(
+                        impulse[0] != wp.float32(0.0) or impulse[1] != wp.float32(0.0) or impulse[2] != wp.float32(0.0)
+                    ),
                 )
-                _set_spatial_impulse(tree, response, articulation, body0, -impulse, -wp.cross(r0, impulse))
-                _set_spatial_impulse(tree, response, articulation, body1, impulse, wp.cross(r1, impulse))
+                _add_spatial_impulse(
+                    scratch, scratch_offset, tree_width, response, articulation, body0, -impulse, -wp.cross(r0, impulse)
+                )
+                _add_spatial_impulse(
+                    scratch, scratch_offset, tree_width, response, articulation, body1, impulse, wp.cross(r1, impulse)
+                )
             _sync_tree_lanes(tree_width)
-            if response.contact_active[articulation] != wp.int32(0):
-                _apply_accumulated_impulse(
-                    tree, response, bodies, dynamic_accumulated_impulse, articulation, lane, tree_width, impulse_depth
+            if _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(3))) != wp.int32(0):
+                _apply_scratch_impulse(
+                    tree,
+                    response,
+                    bodies,
+                    dynamic_accumulated_impulse,
+                    scratch,
+                    scratch_offset,
+                    articulation,
+                    lane,
+                    tree_width,
+                    impulse_depth,
                 )
 
 

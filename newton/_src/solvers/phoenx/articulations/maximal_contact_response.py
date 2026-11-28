@@ -44,8 +44,6 @@ class MaximalContactResponseData:
     parent_rhs: wp.array2d[wp.spatial_vectorf]
     velocity: wp.array2d[wp.spatial_vectorf]
     joint_velocity: wp.array2d[wp.float32]
-    row_velocity: wp.array2d[wp.float32]
-    """Contact row velocities [m/s] of the point being solved, shape (articulation, 3)."""
 
 
 @wp.func
@@ -406,7 +404,6 @@ class MaximalContactResponse:
         data.parent_rhs = wp.empty(shape, dtype=wp.spatial_vectorf, device=device)
         data.velocity = wp.empty(shape, dtype=wp.spatial_vectorf, device=device)
         data.joint_velocity = wp.empty(shape, dtype=wp.float32, device=device)
-        data.row_velocity = wp.empty((shape[0], 3), dtype=wp.float32, device=device)
         self.data = data
 
     def compute_mobility(self) -> None:
