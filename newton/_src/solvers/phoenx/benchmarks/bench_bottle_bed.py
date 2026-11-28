@@ -31,7 +31,6 @@ Examples::
 """
 
 import argparse
-import ctypes
 import time
 from types import SimpleNamespace
 
@@ -152,14 +151,14 @@ def main():
         for repeat in range(args.repeats):
             profiled = args.profile and repeat == args.repeats - 1
             if profiled:
-                ctypes.CDLL("libcuda.so.1").cuProfilerStart()
+                wp.cuda_profiler_start()
             start = time.perf_counter()
             for _ in range(args.frames):
                 wp.capture_launch(capture.graph)
             wp.synchronize()
             times.append((time.perf_counter() - start) * 1000.0 / args.frames)
             if profiled:
-                ctypes.CDLL("libcuda.so.1").cuProfilerStop()
+                wp.cuda_profiler_stop()
         print("ms/frame", " ".join(f"{t:.3f}" for t in times), "contacts", contact_count(), flush=True)  # noqa: T201
         if args.dump:
             np.savez(args.dump, q=state.body_q.numpy(), qd=state.body_qd.numpy())
