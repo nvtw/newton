@@ -44,6 +44,8 @@ class MaximalContactResponseData:
     parent_rhs: wp.array2d[wp.spatial_vectorf]
     velocity: wp.array2d[wp.spatial_vectorf]
     joint_velocity: wp.array2d[wp.float32]
+    delassus_dirty: wp.array[wp.int32]
+    """Per tree, whether its cached contact-space Delassus block is stale (set by every mobility update)."""
 
 
 @wp.func
@@ -284,6 +286,7 @@ def _compute_maximal_contact_mobility_kernel(
     for diagonal in range(6):
         identity[diagonal, diagonal] = wp.float32(1.0)
     if lane == wp.int32(0):
+        response.delassus_dirty[articulation] = wp.int32(1)
         response.mobility[articulation, lane] = _inverse_spd6(tree.articulated[articulation, lane])
         response.conditional_map[articulation, lane] = identity
     _sync_tree()
@@ -404,6 +407,7 @@ class MaximalContactResponse:
         data.parent_rhs = wp.empty(shape, dtype=wp.spatial_vectorf, device=device)
         data.velocity = wp.empty(shape, dtype=wp.spatial_vectorf, device=device)
         data.joint_velocity = wp.empty(shape, dtype=wp.float32, device=device)
+        data.delassus_dirty = wp.ones(shape[0], dtype=wp.int32, device=device)
         self.data = data
 
     def compute_mobility(self) -> None:

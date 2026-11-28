@@ -5509,6 +5509,8 @@ class PhoenXWorld:
                     schedule.columns,
                     schedule.section_end,
                     schedule.mobility,
+                    schedule.delassus,
+                    schedule.delassus_pairs,
                     wp.bool(use_bias),
                     wp.int32(projector.contact_tree_width),
                 ],
