@@ -27,6 +27,8 @@ from newton._src.solvers.phoenx.articulations.direct_contact_response import Dir
 from newton._src.solvers.phoenx.articulations.maximal_contact_gs import (
     MaximalContactRunSchedule,
     iterate_maximal_contact_runs_kernel,
+    iterate_maximal_contact_space_kernel,
+    prepare_maximal_contact_space_kernel,
     refresh_maximal_contact_mobility_kernel,
     warm_start_maximal_contact_runs_kernel,
 )
@@ -5492,7 +5494,48 @@ class PhoenXWorld:
         if split_bias:
             direct.compute_bias_velocity()
             direct.apply_bias_velocity(-1.0)
+        # Trees marked by a mobility update or schedule rebuild (both happen before
+        # this call) refresh their contact-space point table and Delassus block.
+        wp.launch(
+            prepare_maximal_contact_space_kernel,
+            dim=projector.contact_launch_dim,
+            block_dim=projector.block_dim,
+            inputs=[
+                projector.data,
+                response.data,
+                self._contact_cols,
+                self._contact_container,
+                schedule.columns,
+                schedule.section_end,
+                schedule.delassus,
+                schedule.delassus_pairs,
+                schedule.point_table,
+                wp.int32(projector.contact_tree_width),
+            ],
+            device=self.device,
+        )
         for _ in range(iterations):
+            wp.launch(
+                iterate_maximal_contact_space_kernel,
+                dim=projector.contact_launch_dim,
+                block_dim=projector.block_dim,
+                inputs=[
+                    projector.data,
+                    response.data,
+                    self.bodies,
+                    projector.dynamic_accumulated_impulse,
+                    self._contact_cols,
+                    self._contact_container,
+                    wp.float32(1.0 / self.substep_dt),
+                    wp.float32(self.sor_boost),
+                    schedule.mobility,
+                    schedule.delassus,
+                    schedule.point_table,
+                    wp.bool(use_bias),
+                    wp.int32(projector.contact_tree_width),
+                ],
+                device=self.device,
+            )
             wp.launch(
                 iterate_maximal_contact_runs_kernel,
                 dim=projector.contact_launch_dim,
@@ -5509,8 +5552,7 @@ class PhoenXWorld:
                     schedule.columns,
                     schedule.section_end,
                     schedule.mobility,
-                    schedule.delassus,
-                    schedule.delassus_pairs,
+                    schedule.point_table,
                     wp.bool(use_bias),
                     wp.int32(projector.contact_tree_width),
                 ],
