@@ -2146,6 +2146,129 @@ def _compute_direct_bias_velocity_tiled_kernel(
         bias_velocity[body] = value
 
 
+#: Lanes that gather one body's row wrenches in the CUDA apply kernels.
+_GATHER_LANES = 8
+#: Threads per block of those kernels: sixteen bodies.
+_GATHER_BLOCK = 128
+
+
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+    wp::spatial_vector result = value;
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        for (int component = 0; component < 6; ++component) {
+            result[component] += __shfl_xor_sync(0xffffffffu, result[component], offset);
+        }
+    }
+    return result;
+#else
+    return value;
+#endif
+"""
+)
+def _sum_gather_lanes(value: wp.spatial_vector) -> wp.spatial_vector:
+    """Sum ``value`` over each aligned group of ``_GATHER_LANES`` lanes in a fixed butterfly order."""
+    ...
+
+
+@wp.func
+def _gather_body_wrench_lanes(
+    body: wp.int32,
+    lane: wp.int32,
+    body_row_start: wp.array[wp.int32],
+    descriptor: wp.array[wp.vec2i],
+    row_wrench0: wp.array[wp.spatial_vector],
+    row_wrench1: wp.array[wp.spatial_vector],
+    delta: wp.array[wp.float32],
+    row_scale: wp.array[wp.float32],
+) -> wp.spatial_vector:
+    """Sum a body's scaled row wrenches over ``_GATHER_LANES`` lanes; ``body < 0`` contributes zero."""
+    partial = wp.spatial_vector()
+    if body >= wp.int32(0):
+        for incidence in range(
+            body_row_start[body] + lane, body_row_start[body + wp.int32(1)], wp.int32(_GATHER_LANES)
+        ):
+            metadata = descriptor[incidence]
+            row = metadata[0]
+            source = metadata[1] >> wp.int32(1)
+            row_wrench = row_wrench0[source] if (metadata[1] & wp.int32(1)) == wp.int32(0) else row_wrench1[source]
+            partial += row_scale[row] * delta[row] * row_wrench
+    return _sum_gather_lanes(partial)
+
+
+@wp.kernel(enable_backward=False)
+def _apply_direct_equality_descriptor_lanes_kernel(
+    row_bodies: wp.array[wp.int32],
+    body_row_start: wp.array[wp.int32],
+    descriptor: wp.array[wp.vec2i],
+    row_wrench0: wp.array[wp.spatial_vector],
+    row_wrench1: wp.array[wp.spatial_vector],
+    delta: wp.array[wp.float32],
+    row_scale: wp.array[wp.float32],
+    bodies: BodyContainer,
+    active: wp.array[wp.int32],
+    accumulated_impulse: wp.array[wp.float32],
+):
+    """CUDA variant of :func:`_apply_direct_equality_descriptor_tiled_kernel`.
+
+    A body's incidence list holds about a dozen rows, so a warp per body left
+    most lanes idle and one-warp blocks capped residency. Here eight lanes
+    gather each body and a block holds sixteen bodies; the launch is padded to
+    whole blocks so every lane reaches the shuffle reduction.
+    """
+    tid = wp.tid()
+    if active[0] == wp.int32(0):
+        return
+    threads = wp.int32(wp.static(_GATHER_BLOCK)) * (
+        (row_bodies.shape[0] * wp.int32(_GATHER_LANES) + wp.int32(_GATHER_BLOCK - 1)) // wp.int32(_GATHER_BLOCK)
+    )
+    for row in range(tid, accumulated_impulse.shape[0], threads):
+        accumulated_impulse[row] += row_scale[row] * delta[row]
+    slot = tid // wp.int32(_GATHER_LANES)
+    lane = tid - slot * wp.int32(_GATHER_LANES)
+    body = wp.int32(-1)
+    if slot < row_bodies.shape[0]:
+        body = row_bodies[slot]
+    wrench = _gather_body_wrench_lanes(
+        body, lane, body_row_start, descriptor, row_wrench0, row_wrench1, delta, row_scale
+    )
+    if lane == 0 and body > wp.int32(0) and bodies.inverse_mass[body] > wp.float32(0.0):
+        bodies.velocity[body] += bodies.inverse_mass[body] * wp.spatial_top(wrench)
+        bodies.angular_velocity[body] += mat33_from_sym6(bodies.inverse_inertia_world[body]) * wp.spatial_bottom(wrench)
+
+
+@wp.kernel(enable_backward=False)
+def _compute_direct_bias_velocity_lanes_kernel(
+    row_bodies: wp.array[wp.int32],
+    body_row_start: wp.array[wp.int32],
+    descriptor: wp.array[wp.vec2i],
+    row_wrench0: wp.array[wp.spatial_vector],
+    row_wrench1: wp.array[wp.spatial_vector],
+    delta: wp.array[wp.float32],
+    row_scale: wp.array[wp.float32],
+    bodies: BodyContainer,
+    bias_velocity: wp.array[wp.spatial_vector],
+):
+    """CUDA variant of :func:`_compute_direct_bias_velocity_tiled_kernel` with eight lanes per body."""
+    tid = wp.tid()
+    slot = tid // wp.int32(_GATHER_LANES)
+    lane = tid - slot * wp.int32(_GATHER_LANES)
+    body = wp.int32(-1)
+    if slot < row_bodies.shape[0]:
+        body = row_bodies[slot]
+    wrench = _gather_body_wrench_lanes(
+        body, lane, body_row_start, descriptor, row_wrench0, row_wrench1, delta, row_scale
+    )
+    if lane == 0 and body >= wp.int32(0):
+        value = wp.spatial_vectorf(0.0)
+        if body > wp.int32(0) and bodies.inverse_mass[body] > wp.float32(0.0):
+            linear = bodies.inverse_mass[body] * wp.spatial_top(wrench)
+            angular = mat33_from_sym6(bodies.inverse_inertia_world[body]) * wp.spatial_bottom(wrench)
+            value = wp.spatial_vectorf(linear[0], linear[1], linear[2], angular[0], angular[1], angular[2])
+        bias_velocity[body] = value
+
+
 @functools.cache
 def _make_fused_subgroup_projection_kernel(width: int, packed: bool):
     """Build, solve, accumulate, and apply one-panel mechanisms in one launch.
@@ -3348,10 +3471,10 @@ class DirectEqualitySystem:
             device=self.model.device,
         )
         self.solver.solve(self.bias_rhs, self.bias_delta)
-        wp.launch_tiled(
+        self._launch_body_gather(
+            _compute_direct_bias_velocity_lanes_kernel,
             _compute_direct_bias_velocity_tiled_kernel,
-            dim=[self._apply_bodies.size],
-            inputs=[
+            [
                 self._apply_bodies,
                 self.body_row_start,
                 self._body_row_wrench_descriptors,
@@ -3362,9 +3485,27 @@ class DirectEqualitySystem:
                 self.bodies,
                 self.bias_velocity,
             ],
-            block_dim=_APPLY_LANES,
-            device=self.model.device,
         )
+
+    def _launch_body_gather(self, lanes_kernel, tiled_kernel, inputs: list) -> None:
+        """Launch a per-body wrench gather: eight lanes per body on CUDA, a tile per body elsewhere."""
+        if self.model.device.is_cuda:
+            bodies = int(self._apply_bodies.size) * _GATHER_LANES
+            wp.launch(
+                lanes_kernel,
+                dim=-(-bodies // _GATHER_BLOCK) * _GATHER_BLOCK,
+                inputs=inputs,
+                block_dim=_GATHER_BLOCK,
+                device=self.model.device,
+            )
+        else:
+            wp.launch_tiled(
+                tiled_kernel,
+                dim=[self._apply_bodies.size],
+                inputs=inputs,
+                block_dim=_APPLY_LANES,
+                device=self.model.device,
+            )
 
     def apply_bias_velocity(self, scale: float) -> None:
         """Temporarily remove or restore joint positional recovery for contact solves."""
@@ -3379,10 +3520,10 @@ class DirectEqualitySystem:
 
     def _apply_delta(self, active: wp.array[wp.int32]) -> None:
         """Apply the scaled solution impulses in :attr:`delta` to their bodies and :attr:`accumulated_impulse`."""
-        wp.launch_tiled(
+        self._launch_body_gather(
+            _apply_direct_equality_descriptor_lanes_kernel,
             _apply_direct_equality_descriptor_tiled_kernel,
-            dim=[self._apply_bodies.size],
-            inputs=[
+            [
                 self._apply_bodies,
                 self.body_row_start,
                 self._body_row_wrench_descriptors,
@@ -3394,8 +3535,6 @@ class DirectEqualitySystem:
                 active,
                 self.accumulated_impulse,
             ],
-            block_dim=_APPLY_LANES,
-            device=self.model.device,
         )
 
     def solve(
