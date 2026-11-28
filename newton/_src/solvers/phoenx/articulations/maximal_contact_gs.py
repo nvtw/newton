@@ -1124,17 +1124,18 @@ def warm_start_maximal_contact_runs_kernel(
     if articulation > wp.int32(0):
         begin = section_end[articulation - wp.int32(1)]
     end = section_end[articulation]
-    for scheduled in range(begin, end):
-        column = scheduled_column[scheduled]
-        body0 = contact_get_body1(columns, column)
-        body1 = contact_get_body2(columns, column)
-        first = contact_get_contact_first(columns, column)
-        count = contact_get_contact_count(columns, column)
-        impulse_depth = _impulse_depth(tree, response, articulation, body0, body1)
-        for offset in range(count):
-            _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
-            _sync_tree_lanes(tree_width)
-            if lane == wp.int32(0):
+    # Cached impulses do not depend on the velocities they produce, so the
+    # points' wrenches add up first and reach the tree in one pass.
+    _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
+    _sync_tree_lanes(tree_width)
+    if lane == wp.int32(0):
+        any_impulse = wp.int32(0)
+        for scheduled in range(begin, end):
+            column = scheduled_column[scheduled]
+            body0 = contact_get_body1(columns, column)
+            body1 = contact_get_body2(columns, column)
+            first = contact_get_contact_first(columns, column)
+            for offset in range(contact_get_contact_count(columns, column)):
                 contact = first + offset
                 normal = cc_get_normal(contacts, contact)
                 tangent = cc_get_tangent1(contacts, contact)
@@ -1143,35 +1144,31 @@ def warm_start_maximal_contact_runs_kernel(
                     + cc_get_tangent1_lambda(contacts, contact) * tangent
                     + cc_get_tangent2_lambda(contacts, contact) * wp.cross(normal, tangent)
                 )
+                if impulse[0] != wp.float32(0.0) or impulse[1] != wp.float32(0.0) or impulse[2] != wp.float32(0.0):
+                    any_impulse = wp.int32(1)
                 r0 = cc_get_r0(contacts, contact)
                 r1 = cc_get_r1(contacts, contact)
-                _store_int(
-                    scratch,
-                    _tree_word(scratch_offset, tree_width, wp.int32(3)),
-                    wp.int32(
-                        impulse[0] != wp.float32(0.0) or impulse[1] != wp.float32(0.0) or impulse[2] != wp.float32(0.0)
-                    ),
-                )
                 _add_spatial_impulse(
                     scratch, scratch_offset, tree_width, response, articulation, body0, -impulse, -wp.cross(r0, impulse)
                 )
                 _add_spatial_impulse(
                     scratch, scratch_offset, tree_width, response, articulation, body1, impulse, wp.cross(r1, impulse)
                 )
-            _sync_tree_lanes(tree_width)
-            if _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(3))) != wp.int32(0):
-                _apply_scratch_impulse(
-                    tree,
-                    response,
-                    bodies,
-                    dynamic_accumulated_impulse,
-                    scratch,
-                    scratch_offset,
-                    articulation,
-                    lane,
-                    tree_width,
-                    impulse_depth,
-                )
+        _store_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(3)), any_impulse)
+    _sync_tree_lanes(tree_width)
+    if _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(3))) != wp.int32(0):
+        _apply_scratch_impulse(
+            tree,
+            response,
+            bodies,
+            dynamic_accumulated_impulse,
+            scratch,
+            scratch_offset,
+            articulation,
+            lane,
+            tree_width,
+            tree.max_depth[articulation],
+        )
 
 
 class MaximalContactRunSchedule:
