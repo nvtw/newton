@@ -41,6 +41,15 @@ def _sync_tree(): ...
 
 
 @wp.func
+def _sync_tree_lanes(tree_width: wp.int32):
+    """Synchronize the lanes of one tree: its warp when it fits one, else its block."""
+    if tree_width <= wp.int32(32):
+        _sync_warp()
+    else:
+        _sync_tree()
+
+
+@wp.func
 def _solve_spd6(a: wp.spatial_matrixf, b: wp.spatial_vectorf):
     lower = wp.spatial_matrixf(0.0)
     diagonal = wp.spatial_vectorf(0.0)
@@ -117,6 +126,8 @@ class MaximalTreeProjectorData:
     body_inertia: wp.array2d[inertia_sym6]
     velocity_in: wp.array2d[wp.spatial_vectorf]
     articulated: wp.array2d[wp.spatial_matrixf]
+    articulated_motion: wp.array2d[wp.spatial_vectorf]
+    """Articulated inertia times the joint motion, ``articulated @ motion``, of the last factorization."""
     bias: wp.array2d[wp.spatial_vectorf]
     inverse_d: wp.array2d[wp.float32]
     parent_articulated: wp.array2d[wp.spatial_matrixf]
@@ -383,6 +394,7 @@ def _project_tree_velocities(
                 if include_generalized_mass:
                     generalized_mass = data.generalized_mass[articulation, lane]
                 u = body_articulated @ joint_motion
+                data.articulated_motion[articulation, lane] = u
                 reciprocal_d = wp.float32(1.0) / (wp.dot(joint_motion, u) + generalized_mass)
                 data.inverse_d[articulation, lane] = reciprocal_d
                 projected = body_articulated - reciprocal_d * wp.outer(u, u)
@@ -822,6 +834,10 @@ class MaximalTreeProjector:
             child_start[articulation, count + 1 :] = len(flat_children)
 
         self.block_dim = _TREE_WIDTH
+        # Contact runs sweep each tree on one warp when every tree fits in one:
+        # warp syncs replace block barriers and twice as many trees stay resident.
+        self.contact_tree_width = 32 if int(body_count.max(initial=0)) <= 32 else _TREE_WIDTH
+        self.contact_launch_dim = self.articulation_count * self.contact_tree_width
 
         device = model.device
         data = MaximalTreeProjectorData()
@@ -840,6 +856,7 @@ class MaximalTreeProjector:
         data.body_inertia = wp.empty(shape, dtype=inertia_sym6, device=device)
         data.velocity_in = wp.empty(shape, dtype=wp.spatial_vectorf, device=device)
         data.articulated = wp.empty(shape, dtype=wp.spatial_matrixf, device=device)
+        data.articulated_motion = wp.zeros(shape, dtype=wp.spatial_vectorf, device=device)
         data.bias = wp.empty(shape, dtype=wp.spatial_vectorf, device=device)
         data.inverse_d = wp.empty(shape, dtype=wp.float32, device=device)
         data.parent_articulated = wp.empty(shape, dtype=wp.spatial_matrixf, device=device)

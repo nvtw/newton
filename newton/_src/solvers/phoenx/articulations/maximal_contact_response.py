@@ -15,6 +15,7 @@ from newton._src.solvers.phoenx.articulations.maximal_projector import (
     _make_spatial_shift_transform,
     _solve_spd6,
     _sync_tree,
+    _sync_tree_lanes,
 )
 from newton._src.solvers.phoenx.body import BodyContainer
 
@@ -311,7 +312,13 @@ def apply_maximal_contact_impulse_thread(
     lane: wp.int32,
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
+    tree_width: wp.int32,
+    start_depth: wp.int32,
 ):
+    """Propagate ``response.impulse`` through the tree into body velocity changes.
+
+    Lanes below ``start_depth`` carry no impulse, so the upward pass starts there.
+    """
     body_count = tree.body_count[articulation]
     max_depth = tree.max_depth[articulation]
 
@@ -320,9 +327,9 @@ def apply_maximal_contact_impulse_thread(
         response.parent_rhs[articulation, lane] = wp.spatial_vectorf(0.0)
         response.velocity[articulation, lane] = wp.spatial_vectorf(0.0)
         response.joint_velocity[articulation, lane] = wp.float32(0.0)
-    _sync_tree()
+    _sync_tree_lanes(tree_width)
 
-    current_depth = max_depth
+    current_depth = wp.min(max_depth, start_depth)
     while current_depth >= wp.int32(0):
         if lane < body_count and tree.depth[articulation, lane] == current_depth:
             rhs = response.impulse[articulation, lane]
@@ -333,16 +340,16 @@ def apply_maximal_contact_impulse_thread(
             response.rhs[articulation, lane] = rhs
             if lane != wp.int32(0):
                 motion = tree.motion[articulation, lane]
-                u = tree.articulated[articulation, lane] @ motion
+                u = tree.articulated_motion[articulation, lane]
                 projected_rhs = rhs - tree.inverse_d[articulation, lane] * wp.dot(motion, rhs) * u
                 transform = _make_spatial_shift_transform(tree.shift[articulation, lane])
                 response.parent_rhs[articulation, lane] = wp.transpose(transform) @ projected_rhs
-        _sync_tree()
+        _sync_tree_lanes(tree_width)
         current_depth -= wp.int32(1)
 
     if lane == wp.int32(0):
         response.velocity[articulation, lane] = response.mobility[articulation, lane] @ response.rhs[articulation, lane]
-    _sync_tree()
+    _sync_tree_lanes(tree_width)
 
     current_depth = wp.int32(1)
     while current_depth <= max_depth:
@@ -356,7 +363,7 @@ def apply_maximal_contact_impulse_thread(
             )
             response.joint_velocity[articulation, lane] = joint_velocity
             response.velocity[articulation, lane] = base + joint_velocity * motion
-        _sync_tree()
+        _sync_tree_lanes(tree_width)
         current_depth += wp.int32(1)
 
 
@@ -368,7 +375,9 @@ def _apply_maximal_contact_impulse_kernel(
     tid = wp.tid()
     articulation = tid // wp.int32(_TREE_WIDTH)
     lane = tid - articulation * wp.int32(_TREE_WIDTH)
-    apply_maximal_contact_impulse_thread(articulation, lane, tree, response)
+    apply_maximal_contact_impulse_thread(
+        articulation, lane, tree, response, wp.int32(_TREE_WIDTH), tree.max_depth[articulation]
+    )
 
 
 class MaximalContactResponse:

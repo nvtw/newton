@@ -14,9 +14,8 @@ from newton._src.solvers.phoenx.articulations.maximal_contact_response import (
     maximal_contact_pair_cross_inverse_mass_offsets,
 )
 from newton._src.solvers.phoenx.articulations.maximal_projector import (
-    _TREE_WIDTH,
     MaximalTreeProjectorData,
-    _sync_tree,
+    _sync_tree_lanes,
 )
 from newton._src.solvers.phoenx.body import BodyContainer
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
@@ -130,6 +129,27 @@ def _set_spatial_impulse(
 
 
 @wp.func
+def _impulse_depth(
+    tree: MaximalTreeProjectorData,
+    response: MaximalContactResponseData,
+    articulation: wp.int32,
+    body0: wp.int32,
+    body1: wp.int32,
+):
+    """Return the deepest tree level that :func:`_set_spatial_impulse` writes for a body pair, or -1."""
+    depth = wp.int32(-1)
+    if body0 >= wp.int32(0):
+        lane0 = response.body_lane[body0]
+        if lane0 >= wp.int32(0) and response.body_articulation[body0] == articulation:
+            depth = tree.depth[articulation, lane0]
+    if body1 >= wp.int32(0):
+        lane1 = response.body_lane[body1]
+        if lane1 >= wp.int32(0) and response.body_articulation[body1] == articulation:
+            depth = wp.max(depth, tree.depth[articulation, lane1])
+    return depth
+
+
+@wp.func
 def _apply_accumulated_impulse(
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
@@ -137,9 +157,11 @@ def _apply_accumulated_impulse(
     dynamic_accumulated_impulse: wp.array[wp.float32],
     articulation: wp.int32,
     lane: wp.int32,
+    tree_width: wp.int32,
+    start_depth: wp.int32,
 ):
     body_count = tree.body_count[articulation]
-    apply_maximal_contact_impulse_thread(articulation, lane, tree, response)
+    apply_maximal_contact_impulse_thread(articulation, lane, tree, response, tree_width, start_depth)
     if lane < body_count:
         row = tree.dynamic_row[articulation, lane]
         if row >= wp.int32(0):
@@ -152,7 +174,7 @@ def _apply_accumulated_impulse(
         delta = response.velocity[articulation, lane]
         bodies.velocity[body] += wp.spatial_top(delta)
         bodies.angular_velocity[body] += wp.spatial_bottom(delta)
-    _sync_tree()
+    _sync_tree_lanes(tree_width)
 
 
 @wp.func
@@ -333,10 +355,11 @@ def refresh_maximal_contact_mobility_kernel(
     scheduled_column: wp.array[wp.int32],
     section_end: wp.array[wp.int32],
     mobility: wp.array2d[wp.float32],
+    tree_width: wp.int32,
 ):
     tid = wp.tid()
-    articulation = tid // wp.int32(_TREE_WIDTH)
-    lane = tid - articulation * wp.int32(_TREE_WIDTH)
+    articulation = tid // tree_width
+    lane = tid - articulation * tree_width
     begin = wp.int32(0)
     if articulation > wp.int32(0):
         begin = section_end[articulation - wp.int32(1)]
@@ -348,7 +371,7 @@ def refresh_maximal_contact_mobility_kernel(
         first = contact_get_contact_first(columns, column)
         count = contact_get_contact_count(columns, column)
         # Contact slots are disjoint; factor and geometry inputs are read-only.
-        for offset in range(lane, count, wp.int32(_TREE_WIDTH)):
+        for offset in range(lane, count, tree_width):
             _write_exact_contact_mobility(
                 tree,
                 response,
@@ -375,10 +398,11 @@ def iterate_maximal_contact_runs_kernel(
     section_end: wp.array[wp.int32],
     mobility: wp.array2d[wp.float32],
     use_bias: wp.bool,
+    tree_width: wp.int32,
 ):
     tid = wp.tid()
-    articulation = tid // wp.int32(_TREE_WIDTH)
-    lane = tid - articulation * wp.int32(_TREE_WIDTH)
+    articulation = tid // tree_width
+    lane = tid - articulation * tree_width
     begin = wp.int32(0)
     if articulation > wp.int32(0):
         begin = section_end[articulation - wp.int32(1)]
@@ -394,6 +418,7 @@ def iterate_maximal_contact_runs_kernel(
         friction_dynamic = contact_get_friction_dynamic(columns, column)
         first = contact_get_contact_first(columns, column)
         count = contact_get_contact_count(columns, column)
+        impulse_depth = _impulse_depth(tree, response, articulation, body0, body1)
         # Apply each correction before visiting the next row. Reconstructing
         # every previous point response costs quadratic work per manifold and
         # subtracts large common-root terms for internal contacts.
@@ -421,7 +446,7 @@ def iterate_maximal_contact_runs_kernel(
                     cc_get_r1(contacts, contact),
                     direction,
                 )
-            _sync_tree()
+            _sync_tree_lanes(tree_width)
             impulse = wp.vec3f(0.0)
             r0 = wp.vec3f(0.0)
             r1 = wp.vec3f(0.0)
@@ -517,7 +542,7 @@ def iterate_maximal_contact_runs_kernel(
                 )
                 _set_spatial_impulse(tree, response, articulation, body0, -impulse, -wp.cross(r0, impulse))
                 _set_spatial_impulse(tree, response, articulation, body1, impulse, wp.cross(r1, impulse))
-            _sync_tree()
+            _sync_tree_lanes(tree_width)
             if response.contact_active[articulation] != wp.int32(0):
                 _apply_accumulated_impulse(
                     tree,
@@ -526,6 +551,8 @@ def iterate_maximal_contact_runs_kernel(
                     dynamic_accumulated_impulse,
                     articulation,
                     lane,
+                    tree_width,
+                    impulse_depth,
                 )
 
 
@@ -539,10 +566,11 @@ def warm_start_maximal_contact_runs_kernel(
     contacts: ContactContainer,
     scheduled_column: wp.array[wp.int32],
     section_end: wp.array[wp.int32],
+    tree_width: wp.int32,
 ):
     tid = wp.tid()
-    articulation = tid // wp.int32(_TREE_WIDTH)
-    lane = tid - articulation * wp.int32(_TREE_WIDTH)
+    articulation = tid // tree_width
+    lane = tid - articulation * tree_width
     begin = wp.int32(0)
     if articulation > wp.int32(0):
         begin = section_end[articulation - wp.int32(1)]
@@ -553,10 +581,11 @@ def warm_start_maximal_contact_runs_kernel(
         body1 = contact_get_body2(columns, column)
         first = contact_get_contact_first(columns, column)
         count = contact_get_contact_count(columns, column)
+        impulse_depth = _impulse_depth(tree, response, articulation, body0, body1)
         for offset in range(count):
             if lane < tree.body_count[articulation]:
                 response.impulse[articulation, lane] = wp.spatial_vectorf(0.0)
-            _sync_tree()
+            _sync_tree_lanes(tree_width)
             if lane == wp.int32(0):
                 contact = first + offset
                 normal = cc_get_normal(contacts, contact)
@@ -573,9 +602,11 @@ def warm_start_maximal_contact_runs_kernel(
                 )
                 _set_spatial_impulse(tree, response, articulation, body0, -impulse, -wp.cross(r0, impulse))
                 _set_spatial_impulse(tree, response, articulation, body1, impulse, wp.cross(r1, impulse))
-            _sync_tree()
+            _sync_tree_lanes(tree_width)
             if response.contact_active[articulation] != wp.int32(0):
-                _apply_accumulated_impulse(tree, response, bodies, dynamic_accumulated_impulse, articulation, lane)
+                _apply_accumulated_impulse(
+                    tree, response, bodies, dynamic_accumulated_impulse, articulation, lane, tree_width, impulse_depth
+                )
 
 
 class MaximalContactRunSchedule:

@@ -5225,7 +5225,7 @@ class PhoenXWorld:
             response.compute_mobility()
             wp.launch(
                 warm_start_maximal_contact_runs_kernel,
-                dim=projector.launch_dim,
+                dim=projector.contact_launch_dim,
                 block_dim=projector.block_dim,
                 inputs=[
                     projector.data,
@@ -5236,6 +5236,7 @@ class PhoenXWorld:
                     self._contact_container,
                     schedule.columns,
                     schedule.section_end,
+                    wp.int32(projector.contact_tree_width),
                 ],
                 device=self.device,
             )
@@ -5448,7 +5449,7 @@ class PhoenXWorld:
             response.compute_mobility()
             wp.launch(
                 refresh_maximal_contact_mobility_kernel,
-                dim=projector.launch_dim,
+                dim=projector.contact_launch_dim,
                 block_dim=projector.block_dim,
                 inputs=[
                     projector.data,
@@ -5459,13 +5460,14 @@ class PhoenXWorld:
                     schedule.columns,
                     schedule.section_end,
                     schedule.mobility,
+                    wp.int32(projector.contact_tree_width),
                 ],
                 device=self.device,
             )
         if use_bias and refresh_mobility and not self._direct_tree_contacts:
             wp.launch(
                 warm_start_maximal_contact_runs_kernel,
-                dim=projector.launch_dim,
+                dim=projector.contact_launch_dim,
                 block_dim=projector.block_dim,
                 inputs=[
                     projector.data,
@@ -5476,6 +5478,7 @@ class PhoenXWorld:
                     self._contact_container,
                     schedule.columns,
                     schedule.section_end,
+                    wp.int32(projector.contact_tree_width),
                 ],
                 device=self.device,
             )
@@ -5492,7 +5495,7 @@ class PhoenXWorld:
         for _ in range(iterations):
             wp.launch(
                 iterate_maximal_contact_runs_kernel,
-                dim=projector.launch_dim,
+                dim=projector.contact_launch_dim,
                 block_dim=projector.block_dim,
                 inputs=[
                     projector.data,
@@ -5507,6 +5510,7 @@ class PhoenXWorld:
                     schedule.section_end,
                     schedule.mobility,
                     wp.bool(use_bias),
+                    wp.int32(projector.contact_tree_width),
                 ],
                 device=self.device,
             )

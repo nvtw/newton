@@ -2106,7 +2106,7 @@ class TestReducedArticulation(unittest.TestCase):
                     response.compute_mobility()
                     wp.launch(
                         refresh_maximal_contact_mobility_kernel,
-                        dim=projector.launch_dim,
+                        dim=projector.contact_launch_dim,
                         block_dim=projector.block_dim,
                         inputs=[
                             projector.data,
@@ -2117,6 +2117,7 @@ class TestReducedArticulation(unittest.TestCase):
                             schedule.columns,
                             schedule.section_end,
                             schedule.mobility,
+                            wp.int32(projector.contact_tree_width),
                         ],
                         device=device,
                     )
