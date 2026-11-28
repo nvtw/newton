@@ -749,6 +749,58 @@ and partitioning chain and end before it. Not built:
   sort (same count, same flags): saves one ladder, about 10 us per pass
   after the per-sort rank conditionals.
 
+## Many-world tree contacts on a laptop GPU (2026-11-28)
+
+RTX 3080 Laptop (sm_86, 48 SMs, 16 GB, Windows, Warp 1.20 dev), the
+benchmark scenarios `g1_flat` / `h1_flat` (`maximal_direct`,
+`multi_world`, 4 substeps x 8 iterations, 1 relax), captured frames in
+the steady contact phase (after the feet land, frame 15+). G1 throughput
+peaks at 4096 worlds (8192 measures the same), so 4096 is the reference
+and 1024 the quick A/B size.
+
+Once the feet touch down, G1 frame time rose from about 67 to about
+470 ms at 512 worlds: `iterate_maximal_contact_runs_kernel` took 82% of
+the GPU time (13.4 ms per launch for about 24 points per world). It
+visited each point in order on lane 0 and propagated the point's impulse
+through the whole tree, about 25 barrier-separated levels per point.
+Nsight Compute: barrier 43% and fixed-latency 20% of stalls, 0.28 issued
+instructions per scheduler cycle, memory throughput a few percent.
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `762777fe1` | Normal and tangent row walks on lanes 0-2 | G1 512: 471-507 -> 242 ms |
+| `d095e20f2` | Skip the repeated first-substep direct factor | G1 512: 242 -> 234 ms |
+| `fb5e9fdf0` | Warp-wide trees (<= 32 bodies), cached `articulated @ motion`, upward pass from the impulse depth | G1 1024 +4.6%, H1 1024 +3.9% |
+| `59ba731eb` | Row walks in float32 (matches float64 to 1.2e-7 m/s on live G1 states) | G1 1024: 380 -> 257 ms |
+| `ad9ace0ed` | Per-point scratch in shared memory | G1 1024 +3.8% |
+| `c1c7a08b2` | Contact-space sweep with a cached Delassus block (W = J M^-1 J^T, entries `w_i^T K_ab w_j` from per-body-pair 6x6 cross mobilities) | G1 4096: 940 -> 721 ms; H1 1024: 212 -> 94 ms |
+| `87f576c2e` | Warm start: all points' wrenches in one tree pass | G1 1024 +4.3% |
+| `9f6ddfbbb` | Prepare / contact-space / per-point kernels split (254 -> fewer registers, cached point table) | G1 1024 +11% |
+
+G1 4096: 11.5k -> 26.3k env-steps/s (623.8 ms per frame); G1 512 from
+4.3k. Quality over 90 frames at 256 worlds (root height, drift, speeds,
+falls, NaNs) matches the per-point sweep to four decimals.
+
+Measured and not kept:
+
+| Change | Result |
+| --- | --- |
+| `launch_bounds` 10 or 12 blocks per SM on the iterate kernel | 125 -> 145 / 130 ms (spills) |
+| Point loop on one warp (shuffle-reduced `W` contributions, no block barriers) | 73 -> 78 ms |
+| Point wrenches summed after the loop instead of on lane 0 | unchanged (73 -> 74 ms) |
+| Transposed panels loaded row-major for the cooperative factor's matmuls | 26.05 -> 26.96 ms |
+| `enable_mathdx_gemm=False` (and `_solver`) on `fixed_pattern_llt` | factor 27 -> 28.6 (50.8) ms |
+| Bottle bed: 6 merged island warps per block instead of 4 | bed 3 46-48 -> 53-57 ms |
+
+Remaining at G1 4096 (eager kernel sums, 623 ms): contact-space sweep
+156 ms, direct-equality cooperative factor 103 ms (MathDx potrf/gemm/trsm
+on 16x16 panels, 4.4-way shared bank conflicts inside cuBLASDx/cuSolverDx;
+G1 mechanisms are 17 panels, 272 rows, 42 stored panels), cooperative
+solve 51 ms, Delassus rebuild 45 ms (8 per frame), descriptor apply 42 ms,
+tree factor 41 ms and mobility 29 ms (three per substep; the post-sweep
+one repeats the warm start's unless a drive bound changed the generalized
+mass, and G1/H1 have bounded drives).
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
