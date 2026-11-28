@@ -2515,6 +2515,7 @@ class DirectEqualitySystem:
         # Factor issued by prefactor_async (pending) and consumed by this substep (issued).
         self._prefactored = False
         self._factor_issued = False
+        self._factor_joined = False
         if not self.enabled:
             return
 
@@ -3273,6 +3274,21 @@ class DirectEqualitySystem:
             return
         self._fork(self.factor)
 
+    def prepare_and_factor_async(self, idt: wp.float32) -> None:
+        """Prepare on the current stream and factor on the private stream.
+
+        Like :meth:`prepare_and_factor`, skips the work that
+        :meth:`prefactor_async` already issued for this substep; the caller
+        joined that work already, so the next :meth:`wait_factor` returns at
+        once. Otherwise join with :meth:`wait_factor` before solving.
+        """
+        if self._factor_issued:
+            self._factor_issued = False
+            self._factor_joined = True
+            return
+        self.prepare_matrix(idt)
+        self.factor_async()
+
     def prefactor_async(self, idt: wp.float32) -> bool:
         """Issue the next substep's rows, drive snapshot and factor on the private stream.
 
@@ -3307,6 +3323,9 @@ class DirectEqualitySystem:
 
     def wait_factor(self) -> None:
         """Wait for private-stream factorization on the current stream."""
+        if self._factor_joined:
+            self._factor_joined = False
+            return
         if self.factor_stream is not None:
             wp.get_stream(self.model.device).wait_event(self.factor_done_event)
 

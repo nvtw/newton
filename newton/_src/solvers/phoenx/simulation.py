@@ -5314,8 +5314,7 @@ class PhoenXWorld:
             and self._maximal_contact_response is None
         )
         if overlap_factor:
-            direct.prepare_matrix(idt)
-            direct.factor_async()
+            direct.prepare_and_factor_async(idt)
             self._direct_factor_pending = True
         else:
             direct.prepare_and_factor(idt)

@@ -61,8 +61,7 @@ class MultiWorldMassSplittingDispatcher:
         )
         if direct is not None and direct.enabled:
             if overlap_factor:
-                direct.prepare_matrix(idt)
-                direct.factor_async()
+                direct.prepare_and_factor_async(idt)
             else:
                 direct.prepare_and_factor(idt)
             # Unbounded local blocks are solved by the colored callbacks.
