@@ -947,6 +947,7 @@ def iterate_maximal_contact_space_kernel(
     delassus: wp.array2d[wp.float32],
     point_table: wp.array2d[wp.int32],
     use_bias: wp.bool,
+    sweeps: wp.int32,
     tree_width: wp.int32,
 ):
     tid = wp.tid()
@@ -993,66 +994,79 @@ def iterate_maximal_contact_space_kernel(
     _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
     _sync_tree_lanes(tree_width)
 
-    for point in range(points):
-        if lane == wp.int32(0):
-            contact = _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point))
-            column = _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_COLUMN) + point))
-            row = wp.int32(_TREE_ROWS) + wp.int32(3) * point
-            impulse, row_impulse = _project_contact_point(
-                contacts,
-                contact,
-                mobility,
-                _load(scratch, _tree_word(scratch_offset, tree_width, row)),
-                _load(scratch, _tree_word(scratch_offset, tree_width, row + wp.int32(1))),
-                _load(scratch, _tree_word(scratch_offset, tree_width, row + wp.int32(2))),
-                use_bias,
-                mass_coeff,
-                impulse_coeff,
-                sor_boost,
-                contact_get_friction(columns, column),
-                contact_get_friction_dynamic(columns, column),
-            )
-            for component in range(3):
-                _store(scratch, _tree_word(scratch_offset, tree_width, wp.int32(4 + component)), row_impulse[component])
-            r0 = cc_get_r0(contacts, contact)
-            r1 = cc_get_r1(contacts, contact)
-            _add_spatial_impulse(
-                scratch,
-                scratch_offset,
-                tree_width,
-                response,
-                articulation,
-                contact_get_body1(columns, column),
-                -impulse,
-                -wp.cross(r0, impulse),
-            )
-            _add_spatial_impulse(
-                scratch,
-                scratch_offset,
-                tree_width,
-                response,
-                articulation,
-                contact_get_body2(columns, column),
-                impulse,
-                wp.cross(r1, impulse),
-            )
-        _sync_tree_lanes(tree_width)
-        normal_delta = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(4)))
-        tangent_delta0 = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(5)))
-        tangent_delta1 = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(6)))
-        if normal_delta != wp.float32(0.0) or tangent_delta0 != wp.float32(0.0) or tangent_delta1 != wp.float32(0.0):
-            source = wp.int32(3) * point * rows
-            for row in range(lane, rows, tree_width):
-                index = _tree_word(scratch_offset, tree_width, wp.int32(_TREE_ROWS) + row)
-                _store(
-                    scratch,
-                    index,
-                    _load(scratch, index)
-                    + delassus[articulation, source + row] * normal_delta
-                    + delassus[articulation, source + rows + row] * tangent_delta0
-                    + delassus[articulation, source + wp.int32(2) * rows + row] * tangent_delta1,
+    # Consecutive sweeps stay in contact space: the rows keep their velocities
+    # and the bodies receive the summed impulse once, after the last sweep.
+    for _sweep in range(sweeps):
+        for point in range(points):
+            if lane == wp.int32(0):
+                contact = _load_int(
+                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point)
                 )
-        _sync_tree_lanes(tree_width)
+                column = _load_int(
+                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_COLUMN) + point)
+                )
+                row = wp.int32(_TREE_ROWS) + wp.int32(3) * point
+                impulse, row_impulse = _project_contact_point(
+                    contacts,
+                    contact,
+                    mobility,
+                    _load(scratch, _tree_word(scratch_offset, tree_width, row)),
+                    _load(scratch, _tree_word(scratch_offset, tree_width, row + wp.int32(1))),
+                    _load(scratch, _tree_word(scratch_offset, tree_width, row + wp.int32(2))),
+                    use_bias,
+                    mass_coeff,
+                    impulse_coeff,
+                    sor_boost,
+                    contact_get_friction(columns, column),
+                    contact_get_friction_dynamic(columns, column),
+                )
+                for component in range(3):
+                    _store(
+                        scratch, _tree_word(scratch_offset, tree_width, wp.int32(4 + component)), row_impulse[component]
+                    )
+                r0 = cc_get_r0(contacts, contact)
+                r1 = cc_get_r1(contacts, contact)
+                _add_spatial_impulse(
+                    scratch,
+                    scratch_offset,
+                    tree_width,
+                    response,
+                    articulation,
+                    contact_get_body1(columns, column),
+                    -impulse,
+                    -wp.cross(r0, impulse),
+                )
+                _add_spatial_impulse(
+                    scratch,
+                    scratch_offset,
+                    tree_width,
+                    response,
+                    articulation,
+                    contact_get_body2(columns, column),
+                    impulse,
+                    wp.cross(r1, impulse),
+                )
+            _sync_tree_lanes(tree_width)
+            normal_delta = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(4)))
+            tangent_delta0 = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(5)))
+            tangent_delta1 = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(6)))
+            if (
+                normal_delta != wp.float32(0.0)
+                or tangent_delta0 != wp.float32(0.0)
+                or tangent_delta1 != wp.float32(0.0)
+            ):
+                source = wp.int32(3) * point * rows
+                for row in range(lane, rows, tree_width):
+                    index = _tree_word(scratch_offset, tree_width, wp.int32(_TREE_ROWS) + row)
+                    _store(
+                        scratch,
+                        index,
+                        _load(scratch, index)
+                        + delassus[articulation, source + row] * normal_delta
+                        + delassus[articulation, source + rows + row] * tangent_delta0
+                        + delassus[articulation, source + wp.int32(2) * rows + row] * tangent_delta1,
+                    )
+            _sync_tree_lanes(tree_width)
 
     _apply_scratch_impulse(
         tree,

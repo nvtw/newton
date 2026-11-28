@@ -5514,28 +5514,29 @@ class PhoenXWorld:
             ],
             device=self.device,
         )
+        wp.launch(
+            iterate_maximal_contact_space_kernel,
+            dim=projector.contact_launch_dim,
+            block_dim=projector.block_dim,
+            inputs=[
+                projector.data,
+                response.data,
+                self.bodies,
+                projector.dynamic_accumulated_impulse,
+                self._contact_cols,
+                self._contact_container,
+                wp.float32(1.0 / self.substep_dt),
+                wp.float32(self.sor_boost),
+                schedule.mobility,
+                schedule.delassus,
+                schedule.point_table,
+                wp.bool(use_bias),
+                wp.int32(iterations),
+                wp.int32(projector.contact_tree_width),
+            ],
+            device=self.device,
+        )
         for _ in range(iterations):
-            wp.launch(
-                iterate_maximal_contact_space_kernel,
-                dim=projector.contact_launch_dim,
-                block_dim=projector.block_dim,
-                inputs=[
-                    projector.data,
-                    response.data,
-                    self.bodies,
-                    projector.dynamic_accumulated_impulse,
-                    self._contact_cols,
-                    self._contact_container,
-                    wp.float32(1.0 / self.substep_dt),
-                    wp.float32(self.sor_boost),
-                    schedule.mobility,
-                    schedule.delassus,
-                    schedule.point_table,
-                    wp.bool(use_bias),
-                    wp.int32(projector.contact_tree_width),
-                ],
-                device=self.device,
-            )
             wp.launch(
                 iterate_maximal_contact_runs_kernel,
                 dim=projector.contact_launch_dim,
