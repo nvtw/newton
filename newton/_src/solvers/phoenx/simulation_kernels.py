@@ -1053,8 +1053,14 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
     patch_friction: bool = False,
     bilateral_joint_blocks: bool = False,
     direct_regular_colors: bool = False,
+    contacts_owned: bool = False,
 ):
-    """Generated rigid multi-world multi-sweep iterate dispatch."""
+    """Generated rigid multi-world multi-sweep iterate dispatch.
+
+    ``contacts_owned`` compiles out the contact solve for scenes whose
+    contacts all belong to exact articulations (see
+    :attr:`PhoenXWorld._trees_own_all_contacts`).
+    """
 
     _joint_pgs_enabled = _make_joint_pgs_enabled_func(skip_frozen=False, prepare=False)
 
@@ -1123,6 +1129,8 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
         local_cid: wp.int32,
         num_sweeps: wp.int32,
     ):
+        if wp.static(contacts_owned):
+            return wp.bool(False)
         t0 = wp.uint64(0)
         if wp.static(enable_column_timers):
             t0 = read_global_timer_ns()
@@ -1675,6 +1683,7 @@ def _make_fast_tail_relax_kernel(
     family_split: bool = False,
     serialize_overflow: bool = False,
     use_bias: bool = False,
+    contacts_owned: bool = False,
 ):
     """Build a multi-world iterate kernel with global color sweep order."""
     (
@@ -1690,6 +1699,7 @@ def _make_fast_tail_relax_kernel(
         enable_column_timers=enable_column_timers,
         use_bias=use_bias,
         patch_friction=patch_friction,
+        contacts_owned=contacts_owned,
     )
     _dispatch_relax_any_cid = None
     if cloth_support:
@@ -2117,6 +2127,7 @@ def _make_block_world_relax_kernel(
     block_dim: int = 128,
     serialize_overflow: bool = False,
     use_bias: bool = False,
+    contacts_owned: bool = False,
 ):
     """Build a multi-world iterate kernel with one block per world."""
     (
@@ -2132,6 +2143,7 @@ def _make_block_world_relax_kernel(
         enable_column_timers=enable_column_timers,
         use_bias=use_bias,
         patch_friction=patch_friction,
+        contacts_owned=contacts_owned,
     )
 
     @wp.kernel(enable_backward=False, module="unique")
@@ -2338,6 +2350,7 @@ def _reduce_contact_time_us_kernel(
 def get_block_world_kernel(
     *,
     kind: str,
+    contacts_owned: bool = False,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -2382,6 +2395,7 @@ def get_block_world_kernel(
             serialize_overflow=serialize_overflow,
             block_dim=block_dim,
             use_bias=kind == "iterate",
+            contacts_owned=contacts_owned,
         )
     raise ValueError(f"unknown block-world kernel kind: {kind!r}")
 
@@ -2389,6 +2403,7 @@ def get_block_world_kernel(
 def get_fast_tail_kernel(
     *,
     kind: str,
+    contacts_owned: bool = False,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -2449,6 +2464,7 @@ def get_fast_tail_kernel(
             guard_tpw=guard_tpw,
             family_split=family_split,
             use_bias=kind == "iterate",
+            contacts_owned=contacts_owned,
         )
     raise ValueError(f"unknown fast-tail kernel kind: {kind!r}")
 

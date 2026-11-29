@@ -841,6 +841,9 @@ class PhoenXWorld:
         self._direct_contact_response: DirectContactResponse | None = None
         self._direct_contact_schedule: DirectContactRunSchedule | None = None
         self._direct_tree_contacts = False
+        #: Every dynamic body belongs to an exact tree and each world holds at most
+        #: one tree: the trees own every contact, so the colored sweeps skip them.
+        self._trees_own_all_contacts = False
         self._direct_contact_response_current = False
         self._direct_factor_pending = False
         # SolverPhoenX enables reuse only for eligible static exact rows.
@@ -6409,6 +6412,7 @@ class PhoenXWorld:
         kw: dict[str, object] = {
             **self._dispatch_specialization_flags(),
             "has_contacts": self._regular_solver_has_contacts(),
+            "contacts_owned": self._trees_own_all_contacts,
             "fixed_tpw": int(fixed_tpw),
             "guard_tpw": self._tpw_auto,
             "family_split": self._fast_tail_family_split(),
@@ -6428,6 +6432,7 @@ class PhoenXWorld:
         kw: dict[str, object] = {
             "has_joints": dispatch_kw["has_joints"],
             "has_contacts": self.max_contact_columns > 0,
+            "contacts_owned": self._trees_own_all_contacts,
             "skip_joint_pgs": dispatch_kw["skip_joint_pgs"],
             "has_sleeping": dispatch_kw["has_sleeping"],
             "has_soft_contact_pd": dispatch_kw["has_soft_contact_pd"],

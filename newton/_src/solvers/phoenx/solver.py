@@ -160,6 +160,30 @@ def _resolve_auto_step_layout(
     return step_layout
 
 
+def _trees_own_all_contacts(model, bodies, response) -> bool:
+    """Whether the exact trees own every possible rigid contact.
+
+    A tree owns its contacts with itself and with static bodies
+    (``_build_maximal_contact_schedule_kernel``), so this holds when every
+    dynamic body belongs to a tree, no world holds two trees, and the model
+    has no particles or runtime body capacity.
+    """
+    if int(model.particle_count) > 0 or getattr(model, "_dynamic_capacity", None) is not None:
+        return False
+    articulation = response.data.body_articulation.numpy()
+    dynamic = bodies.inverse_mass.numpy()[: articulation.shape[0]] > 0.0
+    if np.any(dynamic & (articulation < 0)):
+        return False
+    tree_bodies = np.flatnonzero(articulation >= 0)
+    # PhoenX body slot b is model body b - 1.
+    world = model.body_world.numpy()[tree_bodies - 1]
+    pairs = np.unique(np.stack((world, articulation[tree_bodies]), axis=1), axis=0)
+    # A global tree (world -1) meets every other tree.
+    if np.any(pairs[:, 0] < 0) and pairs.shape[0] > 1:
+        return False
+    return bool(np.unique(pairs[:, 0]).size == pairs.shape[0])
+
+
 def _can_combine_direct_prepare_projection(
     has_velocity_limits: bool, contact_friction_model: str, articulation_mode: str
 ) -> bool:
@@ -1438,6 +1462,9 @@ class SolverPhoenX(SolverBase):
                 self.world._maximal_contact_response = self._maximal_contact_response
                 self.world._maximal_contact_schedule = self._maximal_contact_schedule
                 self.world._direct_tree_contacts = self._direct_tree_contacts
+                self.world._trees_own_all_contacts = self._direct_tree_contacts and _trees_own_all_contacts(
+                    model, self.bodies, self._maximal_contact_response
+                )
                 if articulation_mode == "maximal_articulated":
                     joint_pgs_enabled = np.ones(num_joints, dtype=np.int32)
                     joint_idx_to_cid = self._joint_constraints.joint_idx_to_cid.numpy()
