@@ -1018,6 +1018,26 @@ relaxation at the same poses): bitwise equal but unchanged (29-DOF G1
 were not attempted: on every benchmark scene the projections are active
 in all worlds or in none.
 
+Third round (base `c17a9c132`): `8c015a0f2` factors multi-panel 16-wide
+mechanisms on one warp each, four per block (registers for the updated
+panel rows, transposed shared right operands with vector loads, a
+register Cholesky with shuffled pivot columns, column-oriented panel
+solves; reconstruction error 1.3e-7 against MathDx's 3.0e-7 on G1). It
+improves G1 65.3 -> 64.2-64.5, 29-DOF G1 40.3 -> 39.6, H1 29.5 ->
+28.8-29.0, Anymal 28.1 -> 27.6, DR Legs 123.6 -> 121.1 ms. G1 mechanisms
+have 17 tiles, 25 diagonal products, 25 panels and 12 panel products, so
+the serial pivot and triangular chains dominate. The first version (shared
+Cholesky with three warp barriers per column, row-oriented panel solves
+with divisions) lost 3-6% on every scene; Nsight: 2.44 ms against 1.52
+ms, 88 registers, 42% theoretical occupancy.
+
+Measured and not kept: a per-joint fixed-point skip in the D6 inequality
+iterate (skip when the last iterate changed no impulse and the body
+twists are bitwise unchanged; exact) - G1 with hands 64.3 -> 63.8, but
+29-DOF G1 39.5 -> 40.1 and H1 29.0 -> 29.3 ms from the extra snapshot
+loads and stores. The hand limits of G1 stay active, and the sweep chain
+is bound by the body loads that the skip still needs.
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
