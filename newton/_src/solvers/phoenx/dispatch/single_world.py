@@ -87,11 +87,14 @@ class SingleWorldDispatcher:
             direct.resolve_bounded_drives(idt, use_bias=True)
         w._solve_owned_contacts_after_sweeps()
         if w._maximal_tree_projector is not None:
+            # The owned-contact warm start factored the trees at these poses; a
+            # bounded drive may have changed some trees' generalized mass since.
+            skip_unchanged = bool(w._direct_tree_contacts and w._tree_response_factored)
             if w._direct_tree_contacts:
-                w._maximal_tree_projector.factor_contact_response()
+                w._maximal_tree_projector.factor_contact_response(skip_unchanged=skip_unchanged)
             else:
                 w._maximal_tree_projector.project(use_bias=True, idt=idt)
-            w._solve_maximal_articulated_contacts(use_bias=True, refresh_mobility=True)
+            w._solve_maximal_articulated_contacts(use_bias=True, refresh_mobility=True, skip_unchanged=skip_unchanged)
         if w._reduced_constraints_active_this_step:
             w._reduced_articulation.solve_constraints(w, idt, relax=False)
 

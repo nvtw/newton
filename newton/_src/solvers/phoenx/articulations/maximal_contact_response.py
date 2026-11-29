@@ -275,10 +275,13 @@ def maximal_contact_pair_inverse_mass(
 def _compute_maximal_contact_mobility_kernel(
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
+    skip_unchanged: wp.bool,
 ):
     tid = wp.tid()
     articulation = tid // wp.int32(_TREE_WIDTH)
     lane = tid - articulation * wp.int32(_TREE_WIDTH)
+    if skip_unchanged and tree.refactor[articulation] == wp.int32(0):
+        return
     body_count = tree.body_count[articulation]
     max_depth = tree.max_depth[articulation]
 
@@ -410,13 +413,19 @@ class MaximalContactResponse:
         data.delassus_dirty = wp.ones(shape[0], dtype=wp.int32, device=device)
         self.data = data
 
-    def compute_mobility(self) -> None:
-        """Compute exact diagonal and path-factor mobility from tree factors."""
+    def compute_mobility(self, *, skip_unchanged: bool = False) -> None:
+        """Compute exact diagonal and path-factor mobility from tree factors.
+
+        Args:
+            skip_unchanged: Skip the trees that
+                :meth:`MaximalTreeProjector.factor_contact_response` with
+                ``skip_unchanged`` left unfactored.
+        """
         wp.launch(
             _compute_maximal_contact_mobility_kernel,
             dim=self.projector.launch_dim,
             block_dim=self.projector.block_dim,
-            inputs=[self.projector.data, self.data],
+            inputs=[self.projector.data, self.data, wp.bool(skip_unchanged)],
             device=self.projector.model.device,
         )
 

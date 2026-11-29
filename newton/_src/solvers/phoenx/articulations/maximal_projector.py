@@ -136,6 +136,8 @@ class MaximalTreeProjectorData:
     reaction: wp.array2d[wp.spatial_vectorf]
     generalized_mass: wp.array2d[wp.float32]
     dynamic_row: wp.array2d[wp.int32]
+    refactor: wp.array[wp.int32]
+    """Per tree, set by a change-tracking generalized-mass gather when the mass or its row changed."""
 
 
 @wp.kernel(enable_backward=False)
@@ -143,6 +145,7 @@ def _gather_maximal_tree_generalized_mass_kernel(
     joint_dynamic_row: wp.array[wp.int32],
     dynamic_mass: wp.array[wp.float32],
     data: MaximalTreeProjectorData,
+    track_change: wp.bool,
 ):
     tid = wp.tid()
     articulation = tid // wp.int32(_TREE_WIDTH)
@@ -156,6 +159,9 @@ def _gather_maximal_tree_generalized_mass_kernel(
     mass = wp.float32(0.0)
     if row >= wp.int32(0):
         mass = dynamic_mass[row]
+    if track_change:
+        if mass != data.generalized_mass[articulation, lane] or row != data.dynamic_row[articulation, lane]:
+            data.refactor[articulation] = wp.int32(1)
     data.generalized_mass[articulation, lane] = mass
     data.dynamic_row[articulation, lane] = row
 
@@ -476,10 +482,12 @@ def _project_maximal_tree_kernel(data: MaximalTreeProjectorData):
 
 
 @wp.kernel(enable_backward=False)
-def _factor_maximal_tree_response_kernel(data: MaximalTreeProjectorData):
+def _factor_maximal_tree_response_kernel(data: MaximalTreeProjectorData, skip_unchanged: wp.bool):
     tid = wp.tid()
     articulation = tid // wp.int32(_TREE_WIDTH)
     lane = tid - articulation * wp.int32(_TREE_WIDTH)
+    if skip_unchanged and data.refactor[articulation] == wp.int32(0):
+        return
     _project_tree_velocities(
         data,
         articulation,
@@ -865,6 +873,7 @@ class MaximalTreeProjector:
         data.reaction = wp.empty(shape, dtype=wp.spatial_vectorf, device=device)
         data.generalized_mass = wp.zeros(shape, dtype=wp.float32, device=device)
         data.dynamic_row = wp.full(shape, -1, dtype=wp.int32, device=device)
+        data.refactor = wp.zeros(self.articulation_count, dtype=wp.int32, device=device)
         self.data = data
         self._joint_dynamic_row = wp.full(int(model.joint_count), -1, dtype=wp.int32, device=device)
         self._dynamic_mass = wp.zeros(1, dtype=wp.float32, device=device)
@@ -891,8 +900,16 @@ class MaximalTreeProjector:
         self._dynamic_mass = dynamic_mass
         self.dynamic_accumulated_impulse = dynamic_accumulated_impulse
 
-    def factor_contact_response(self) -> None:
-        """Factor the current tree mobility without changing body velocities."""
+    def factor_contact_response(self, *, skip_unchanged: bool = False) -> None:
+        """Factor the current tree mobility without changing body velocities.
+
+        Args:
+            skip_unchanged: Refactor only the trees whose generalized mass or its
+                row changed since their last factor. Valid only when the bodies'
+                poses, masses and inertia are also unchanged since then.
+        """
+        if skip_unchanged:
+            self.data.refactor.zero_()
         wp.launch(
             _gather_direct_contact_tree_kernel,
             dim=self.launch_dim,
@@ -916,6 +933,7 @@ class MaximalTreeProjector:
                 self._joint_dynamic_row,
                 self._dynamic_mass,
                 self.data,
+                wp.bool(skip_unchanged),
             ],
             device=self.model.device,
         )
@@ -923,7 +941,7 @@ class MaximalTreeProjector:
             _factor_maximal_tree_response_kernel,
             dim=self.launch_dim,
             block_dim=self.block_dim,
-            inputs=[self.data],
+            inputs=[self.data, wp.bool(skip_unchanged)],
             device=self.model.device,
         )
 

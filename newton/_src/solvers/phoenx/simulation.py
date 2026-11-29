@@ -845,6 +845,7 @@ class PhoenXWorld:
         self._reuse_exact_relax_factor = False
         self._reuse_direct_relax_factor_this_substep = False
         self._contact_input_active_this_step = False
+        self._tree_response_factored = False
         self._regular_pgs_active_this_step = True
         self._reduced_contacts_active_this_step = False
         self._free_rigid_contacts_classic = False
@@ -3633,6 +3634,7 @@ class PhoenXWorld:
             )
             if self._reduced_articulation is not None and not reduced_after_regular:
                 self._begin_reduced_substep()
+            self._tree_response_factored = False
             direct = getattr(self, "_direct_equality_system", None)
             reuse_direct_factor = bool(
                 self._reuse_exact_relax_factor
@@ -5225,6 +5227,8 @@ class PhoenXWorld:
         if self._direct_tree_contacts and response is not None and schedule is not None and projector is not None:
             projector.factor_contact_response()
             response.compute_mobility()
+            # The post-sweep refactor of this substep may skip unchanged trees.
+            self._tree_response_factored = True
             wp.launch(
                 warm_start_maximal_contact_runs_kernel,
                 dim=projector.contact_launch_dim,
@@ -5440,15 +5444,21 @@ class PhoenXWorld:
             # against the corrected motor before the substep integrates.
             system.resolve_bounded_drives(1.0 / self.substep_dt, use_bias=True, after_change=sweep)
 
-    def _solve_maximal_articulated_contacts(self, *, use_bias: bool, refresh_mobility: bool) -> None:
-        """Run one exact articulation-response contact correction sweep."""
+    def _solve_maximal_articulated_contacts(
+        self, *, use_bias: bool, refresh_mobility: bool, skip_unchanged: bool = False
+    ) -> None:
+        """Run one exact articulation-response contact correction sweep.
+
+        ``skip_unchanged`` refreshes the mobility only of the trees that
+        ``factor_contact_response(skip_unchanged=True)`` refactored.
+        """
         response = self._maximal_contact_response
         schedule = self._maximal_contact_schedule
         projector = self._maximal_tree_projector
         if response is None or schedule is None or projector is None:
             return
         if refresh_mobility:
-            response.compute_mobility()
+            response.compute_mobility(skip_unchanged=skip_unchanged)
             wp.launch(
                 refresh_maximal_contact_mobility_kernel,
                 dim=projector.contact_launch_dim,
