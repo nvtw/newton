@@ -85,11 +85,6 @@ def _mul_world_inertia(
 
 
 @wp.func
-def _mul_inertia_rows(row0: wp.vec4, row1: wp.vec4, row2: wp.vec4, value: wp.vec3) -> wp.vec3:
-    return wp.vec3(wp.dot(_xyz(row0), value), wp.dot(_xyz(row1), value), wp.dot(_xyz(row2), value))
-
-
-@wp.func
 def _effective_mass(
     body_a: wp.int32,
     body_b: wp.int32,

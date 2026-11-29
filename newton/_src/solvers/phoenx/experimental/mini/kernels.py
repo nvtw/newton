@@ -5,7 +5,7 @@
 
 import warp as wp
 
-from newton._src.sim import BodyFlags, JointType
+from newton._src.sim import BodyFlags
 
 
 @wp.func_native(
@@ -16,11 +16,6 @@ __syncthreads();
 """
 )
 def _block_sync(): ...
-
-
-@wp.func
-def _zero_mat33() -> wp.mat33:
-    return wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 @wp.func
@@ -500,141 +495,6 @@ def _store_colored_constraint(
         color_constraints[color_index * color_capacity + slot] = encoded
     else:
         wp.atomic_add(overflow, 0, wp.int32(1))
-
-
-@wp.kernel(enable_backward=False)
-def append_revolute_constraints_kernel(
-    joint_type: wp.array[wp.int32],
-    joint_enabled: wp.array[wp.bool],
-    joint_parent: wp.array[wp.int32],
-    joint_child: wp.array[wp.int32],
-    joint_world: wp.array[wp.int32],
-    max_colors: wp.int32,
-    capacity: wp.int32,
-    color_capacity: wp.int32,
-    body_color_owner: wp.array[wp.int32],
-    world_constraint_count: wp.array[wp.int32],
-    world_num_colors: wp.array[wp.int32],
-    world_color_count: wp.array[wp.int32],
-    color_constraints: wp.array[wp.int32],
-    overflow: wp.array[wp.int32],
-):
-    joint = wp.tid()
-    if not joint_enabled[joint] or joint_type[joint] != JointType.REVOLUTE:
-        return
-    # Newton uses world -1 for the ordinary single-world builder.
-    world = wp.max(joint_world[joint], wp.int32(0))
-    slot = wp.atomic_add(world_constraint_count, world, wp.int32(1))
-    if slot >= capacity:
-        wp.atomic_add(overflow, 0, wp.int32(1))
-        return
-    body_a = joint_parent[joint]
-    body_b = joint_child[joint]
-    token = world * capacity + slot + wp.int32(1)
-    color = wp.int32(0)
-    while color < max_colors:
-        claimed_a = body_a < wp.int32(0)
-        if body_a >= wp.int32(0):
-            claimed_a = wp.atomic_cas(body_color_owner, body_a * max_colors + color, wp.int32(-1), token) == wp.int32(
-                -1
-            )
-        if claimed_a:
-            claimed_b = body_b < wp.int32(0) or body_b == body_a
-            if body_b >= wp.int32(0) and body_b != body_a:
-                claimed_b = wp.atomic_cas(
-                    body_color_owner, body_b * max_colors + color, wp.int32(-1), token
-                ) == wp.int32(-1)
-            if claimed_b:
-                _store_colored_constraint(
-                    world,
-                    color,
-                    -joint - wp.int32(1),
-                    max_colors,
-                    color_capacity,
-                    world_num_colors,
-                    world_color_count,
-                    color_constraints,
-                    overflow,
-                )
-                return
-            if body_a >= wp.int32(0):
-                wp.atomic_cas(body_color_owner, body_a * max_colors + color, token, wp.int32(-1))
-        color += wp.int32(1)
-    wp.atomic_add(overflow, 0, wp.int32(1))
-
-
-@wp.kernel(enable_backward=False)
-def append_contact_constraints_kernel(
-    contact_count: wp.array[wp.int32],
-    contact_shape0: wp.array[wp.int32],
-    contact_shape1: wp.array[wp.int32],
-    shape_body: wp.array[wp.int32],
-    body_world: wp.array[wp.int32],
-    max_colors: wp.int32,
-    capacity: wp.int32,
-    color_capacity: wp.int32,
-    body_color_owner: wp.array[wp.int32],
-    world_constraint_count: wp.array[wp.int32],
-    world_num_colors: wp.array[wp.int32],
-    world_color_count: wp.array[wp.int32],
-    color_constraints: wp.array[wp.int32],
-    overflow: wp.array[wp.int32],
-):
-    contact = wp.tid()
-    if contact >= contact_count[0]:
-        return
-    shape_a = contact_shape0[contact]
-    shape_b = contact_shape1[contact]
-    body_a = wp.int32(-1)
-    body_b = wp.int32(-1)
-    if shape_a >= wp.int32(0):
-        body_a = shape_body[shape_a]
-    if shape_b >= wp.int32(0):
-        body_b = shape_body[shape_b]
-    if body_a == body_b:
-        return
-    world = wp.int32(-1)
-    if body_a >= wp.int32(0):
-        world = body_world[body_a]
-    elif body_b >= wp.int32(0):
-        world = body_world[body_b]
-    # Newton uses world -1 for the ordinary single-world builder.
-    world = wp.max(world, wp.int32(0))
-    slot = wp.atomic_add(world_constraint_count, world, wp.int32(1))
-    if slot >= capacity:
-        wp.atomic_add(overflow, 0, wp.int32(1))
-        return
-    token = world * capacity + slot + wp.int32(1)
-    color = wp.int32(0)
-    while color < max_colors:
-        claimed_a = body_a < wp.int32(0)
-        if body_a >= wp.int32(0):
-            claimed_a = wp.atomic_cas(body_color_owner, body_a * max_colors + color, wp.int32(-1), token) == wp.int32(
-                -1
-            )
-        if claimed_a:
-            claimed_b = body_b < wp.int32(0) or body_b == body_a
-            if body_b >= wp.int32(0) and body_b != body_a:
-                claimed_b = wp.atomic_cas(
-                    body_color_owner, body_b * max_colors + color, wp.int32(-1), token
-                ) == wp.int32(-1)
-            if claimed_b:
-                _store_colored_constraint(
-                    world,
-                    color,
-                    contact + wp.int32(1),
-                    max_colors,
-                    color_capacity,
-                    world_num_colors,
-                    world_color_count,
-                    color_constraints,
-                    overflow,
-                )
-                return
-            if body_a >= wp.int32(0):
-                wp.atomic_cas(body_color_owner, body_a * max_colors + color, token, wp.int32(-1))
-        color += wp.int32(1)
-    wp.atomic_add(overflow, 0, wp.int32(1))
 
 
 @wp.func
