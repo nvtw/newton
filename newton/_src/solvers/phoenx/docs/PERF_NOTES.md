@@ -942,6 +942,27 @@ Refuted or deferred:
 | ABA contact tile with the register point solve (`c75d52a85`) | G1 with hands 38.6 -> 38.05 ms: the tile is bound by per-point row loads and DOF-wide tile reductions |
 | fused substep for 33-64 joints (two joint slots per lane or two warps per tree) | feasible, but about 15 per-joint values live across phases and a 49-DOF tree needs about 16 KB of shared memory: estimated 25-32 ms for G1 with hands against 38 ms, for a large change |
 
+### Reduced loop joints and DR Legs (2026-11-29)
+
+`815565ef3` sweeps the loop joints of one reduced tree in row space: the
+assembly stores each loop's response to every other loop of its tree, one
+thread per tree runs the sweeps on row velocities, and the impulses reach
+the bodies once per loop. DR Legs (6 loops, 31 bodies), reduced: single
+world 107 -> 50 ms, 1024 worlds 540 -> 205 ms; the reduced loop tests
+pass.
+
+DR Legs itself diverges in reduced mode with its walking animation at
+4 substeps x 8 iterations, before and after that change (static, it
+rests). Probes: 32 iterations or 16 substeps keep it bounded; the loop
+rows are already rigid (`DEFAULT_HERTZ_LINEAR` 1e9);
+`temporal_iterations=True` leaves the reduced solve unchanged to the
+last digit; the loop Schur blocks already include the drives' implicit
+diagonal; a second loop solve after the contacts, and alternating loop
+and contact sweeps one by one, delay the divergence (bounded to frame
+30) but do not remove it. The driven closed chain needs more coupled
+iterations than the block solve gives it; `maximal_direct` solves drives
+and loops in one exact system and stays stable.
+
 ## Full-coordinate robots on a laptop GPU (2026-11-29)
 
 RTX 3080 Laptop, `maximal_direct`, 1024 worlds, 4 substeps x 8 iterations,
