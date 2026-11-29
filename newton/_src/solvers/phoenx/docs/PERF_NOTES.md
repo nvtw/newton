@@ -820,6 +820,34 @@ tree factor 41 ms and mobility 29 ms (three per substep; the post-sweep
 one repeats the warm start's unless a drive bound changed the generalized
 mass, and G1/H1 have bounded drives).
 
+## Bottle bed on a laptop GPU (2026-11-29)
+
+`bench_bottle_bed` on the RTX 3080 Laptop (48 SMs, 4 MB L2) runs 46-48 ms
+per frame at `--bed 3` and barely scales with the bed: 39 / 43 / 47 ms at
+`--bed 1 / 2 / 3` (41k / 58k / 75k contacts), so most of the frame is a
+fixed chain of latency-bound steps. The robot-scene changes above do not
+reach it (no articulated trees or direct-equality joints).
+
+Island sweep probe (`globaltimer` per merged colour, block 0): the merged
+island has 9 colours (7 wide of ~1,250 columns, then 210 and 15), about
+575 us per iterate launch; the 44 small islands are up to 8 colours deep.
+Without the column solves the merged chain takes ~90 us for 10 colours
+(~9 us per grid barrier, against 1.3 us on the RTX PRO 6000), so each
+colour step spends ~65-70 us in its slowest column. Columns hold at most
+10 rows (median 6). A 0.5 m bed still takes 46-73 us per colour step and
+46 us for a 46-column colour, so the cost is one column's dependency
+chain (~65k cycles), not bandwidth or L2 capacity.
+
+Measured and not kept: friction solve forced to float32 (unchanged; the
+float64 fallback does not run), grid barrier without `__nanosleep`
+backoff (unchanged), two island blocks per SM (51.5-55 ms), 2 / 6 merged
+warps per block (46.5-48 / 53-57 ms). Contact column timers
+(`enable_column_timers`) are not recorded on the island path, and Nsight
+Compute cannot replay the island kernels (grid barrier; application
+replay stalls), so the next step is cycle probes inside the contact
+dispatch. The collision passes (~30% of the frame) are bound by a tail of
+GJK / MPR overlap refinements (GJK kernel at 0.4% SM throughput).
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
