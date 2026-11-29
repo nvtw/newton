@@ -276,6 +276,7 @@ def _compute_maximal_contact_mobility_kernel(
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
     skip_unchanged: wp.bool,
+    mark_delassus: wp.bool,
 ):
     tid = wp.tid()
     articulation = tid // wp.int32(_TREE_WIDTH)
@@ -288,7 +289,7 @@ def _compute_maximal_contact_mobility_kernel(
     identity = wp.spatial_matrixf(0.0)
     for diagonal in range(6):
         identity[diagonal, diagonal] = wp.float32(1.0)
-    if lane == wp.int32(0):
+    if lane == wp.int32(0) and mark_delassus:
         response.delassus_dirty[articulation] = wp.int32(1)
         response.mobility[articulation, lane] = _inverse_spd6(tree.articulated[articulation, lane])
         response.conditional_map[articulation, lane] = identity
@@ -413,7 +414,7 @@ class MaximalContactResponse:
         data.delassus_dirty = wp.ones(shape[0], dtype=wp.int32, device=device)
         self.data = data
 
-    def compute_mobility(self, *, skip_unchanged: bool = False) -> None:
+    def compute_mobility(self, *, skip_unchanged: bool = False, mark_delassus: bool = True) -> None:
         """Compute exact diagonal and path-factor mobility from tree factors.
 
         Args:
@@ -425,7 +426,7 @@ class MaximalContactResponse:
             _compute_maximal_contact_mobility_kernel,
             dim=self.projector.launch_dim,
             block_dim=self.projector.block_dim,
-            inputs=[self.projector.data, self.data, wp.bool(skip_unchanged)],
+            inputs=[self.projector.data, self.data, wp.bool(skip_unchanged), wp.bool(mark_delassus)],
             device=self.projector.model.device,
         )
 

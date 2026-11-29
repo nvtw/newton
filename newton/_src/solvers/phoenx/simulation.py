@@ -5348,7 +5348,10 @@ class PhoenXWorld:
             self._direct_contact_response.compute(self._contact_container)
         if self._direct_tree_contacts and self._maximal_tree_projector is not None:
             self._maximal_tree_projector.factor_contact_response()
-            self._maximal_contact_response.compute_mobility()
+            # The relax sweep keeps the biased call's effective masses and
+            # contact-space coupling; the tree pass that applies its impulses
+            # uses this refactor and the rebased levers.
+            self._maximal_contact_response.compute_mobility(mark_delassus=False)
 
     def _wait_direct_factor(self) -> None:
         """Wait once for an asynchronously prepared direct factor."""
