@@ -743,6 +743,10 @@ def make_dense_substep_kernel(
     row_words = page_rows * z_positions
     byte_words = (byte_rows * z_positions + 3) // 4
     contact_words = row_words + byte_words + 2 * page_rows + chunk_capacity
+    # A chunk's formed rows, their DOF bytes, start velocities and z . z, which a chunk that
+    # does not fit beside the others keeps in global memory between its visits of a kernel.
+    row_cache_words = row_words + byte_words + 2 * page_rows
+    row_cache_slots = (_POINTS_PER_PAGE + chunk_capacity - 1) // chunk_capacity
     qd_offset = max(tree_words, contact_words, _INERTIA_STRIDE * joint_capacity)
     scratch_words = qd_offset + 2 * max_dofs + 1 + external_dofs
     ops = make_dense_tree_ops(max_dofs, joint_capacity, entry_capacity, subtree_capacity, scratch_words)
@@ -1039,6 +1043,26 @@ def make_dense_substep_kernel(
         return wp.vec2(velocity, inverse_mass)
 
     @wp.func
+    def row_path_velocity(
+        shared: _shared_handle,
+        joint_start: wp.int32,
+        bodies: BodyContainer,
+        body: wp.int32,
+        wrench: wp.spatial_vector,
+    ) -> wp.float32:
+        """Return ``J qd`` of :func:`row_path` for a row whose ``z`` is already formed."""
+        velocity = wp.float32(0.0)
+        leaf = _load_u8(shared, wp.int32(joint_last_dof) + bodies.reduced.body_joint[body] - joint_start) - 1
+        if leaf >= wp.int32(0):
+            path_entry = _load_u16(shared, wp.int32(dof_entry) + leaf)
+            path_length = _load_u16(shared, wp.int32(dof_entry) + leaf + wp.int32(1)) - path_entry
+            for position in range(path_length):
+                k = _load_u8(shared, wp.int32(path) + path_entry + position)
+                value = wp.dot(_load_motion(shared, wp.int32(motion_base) + wp.int32(_MOTION_STRIDE) * k), wrench)
+                velocity += value * _load(shared, wp.int32(qd_base) + k)
+        return velocity
+
+    @wp.func
     def packed_row(chunk: wp.vec4i, point_total: wp.int32, local: wp.int32) -> wp.int32:
         """Return the gathered row of a chunk's local row ``local``."""
         if wp.static(patch):
@@ -1084,6 +1108,9 @@ def make_dense_substep_kernel(
         joint_qd: wp.array[wp.float32],
         point_coupling: wp.array2d[wp.vec3],
         first_visit: wp.bool,
+        row_cache: wp.array2d[wp.float32],
+        cache_row: wp.int32,
+        store_rows: wp.bool,
     ):
         """Sweep one chunk of gathered contact rows and add its velocity change to the shared and global rates.
 
@@ -1212,6 +1239,15 @@ def make_dense_substep_kernel(
         # slot inlined the row paths again and the registers grew with the chunk.
         velocity = wp.float32(0.0)
         inverse_mass = wp.float32(0.0)
+        # A later visit of a chunk in the same kernel finds its rows in the cache: the pose,
+        # factor and wrenches are those of the first visit, only the rates have changed.
+        cached = not first_visit
+        if cached:
+            word = lane
+            while word < wp.int32(row_cache_words):
+                _store(shared, wp.int32(z_base) + word, row_cache[cache_row, word])
+                word += wp.int32(_LANES)
+            _sync_contact_warp()
         row_slot = wp.int32(0)
         while row_slot * wp.int32(_LANES) < row_count:
             row = lane + wp.int32(_LANES) * row_slot
@@ -1225,7 +1261,34 @@ def make_dense_substep_kernel(
                 row_half = _lane_int(point_half, source)
                 row_external_slot = _lane_int(external_slot, source)
             gathered_row = packed_row(chunk, point_total, row)
-            if row < row_count:
+            if row < row_count and cached:
+                body = row_body[packed_articulation, gathered_row]
+                wrench = row_wrench[packed_articulation, gathered_row]
+                row_velocity_value = row_velocity[packed_articulation, gathered_row]
+                row_velocity_value += row_path_velocity(shared, joint_start, bodies, body, wrench)
+                if wp.static(pairs):
+                    body_pair = row_body_pair[packed_articulation, gathered_row]
+                    if body_pair >= wp.int32(0):
+                        row_velocity_value += row_path_velocity(
+                            shared, joint_start, bodies, body_pair, row_wrench_pair[packed_articulation, gathered_row]
+                        )
+                if wp.static(external):
+                    if wp.static(not patch):
+                        row_point = point0[packed_articulation, gathered_row // wp.int32(3)]
+                    if row_external >= wp.int32(0):
+                        direction = -wp.spatial_top(wrench)
+                        moment = wp.cross(row_point - bodies.position[row_external], direction)
+                        linear_velocity = bodies.velocity[row_external]
+                        angular_velocity = bodies.angular_velocity[row_external]
+                        if row_half >= wp.int32(0):
+                            linear_velocity += bodies.reduced.external_delta_linear[row_half]
+                            angular_velocity += bodies.reduced.external_delta_angular[row_half]
+                        row_velocity_value += wp.dot(direction, linear_velocity) + wp.dot(moment, angular_velocity)
+                _store(shared, wp.int32(start_velocity_base) + row, row_velocity_value)
+                if row_slot == wp.int32(0):
+                    velocity = row_velocity_value
+                    inverse_mass = _load(shared, wp.int32(row_mass_base) + row)
+            elif row < row_count:
                 body = row_body[packed_articulation, gathered_row]
                 wrench = row_wrench[packed_articulation, gathered_row]
                 row_velocity_value = row_velocity[packed_articulation, gathered_row]
@@ -1322,6 +1385,11 @@ def make_dense_substep_kernel(
                     )
             row_slot += wp.int32(1)
         _sync_contact_warp()
+        if store_rows:
+            word = lane
+            while word < wp.int32(row_cache_words):
+                row_cache[cache_row, word] = _load(shared, wp.int32(z_base) + word)
+                word += wp.int32(_LANES)
 
         # Each lane keeps w = sum_r lambda_r z_r at its own DOFs in registers: lane l holds DOF l
         # and, in trees beyond a warp, DOF l + 32; with free bodies also their components
@@ -1786,6 +1854,7 @@ def make_dense_substep_kernel(
         patch_lambda: wp.array2d[wp.vec2],
         normal_load: wp.array2d[wp.float32],
         point_coupling: wp.array2d[wp.vec3],
+        row_cache: wp.array2d[wp.float32],
         dof_parameters: wp.array2d[wp.float32],
         bodies: BodyContainer,
     ):
@@ -2154,6 +2223,9 @@ def make_dense_substep_kernel(
                             joint_qd,
                             point_coupling,
                             round_offset == wp.int32(0),
+                            row_cache,
+                            block * wp.int32(row_cache_slots) + chunk_index,
+                            round_offset == wp.int32(0) and rounds + warm_rounds > wp.int32(1),
                         )
 
         if wp.static(relax):
@@ -2455,6 +2527,7 @@ def make_dense_substep_kernel(
             bodies,
         )
 
+    dense_substep_kernel.row_cache_shape = (row_cache_slots, row_cache_words)
     return dense_substep_kernel
 
 
@@ -2566,6 +2639,18 @@ class DenseSubstep:
             device=model.device,
         )
 
+    def _row_cache(self, bucket, shape) -> wp.array:
+        """Return the bucket's cache of formed contact rows, shared by its kernels."""
+        caches = self.__dict__.setdefault("_row_caches", {})
+        rows = int(bucket.articulations.shape[0]) * int(shape[0])
+        key = id(bucket)
+        cache = caches.get(key)
+        if cache is None or cache.shape[0] < rows or cache.shape[1] < int(shape[1]):
+            words = max(int(shape[1]), 0 if cache is None else cache.shape[1])
+            cache = wp.empty((rows, words), dtype=wp.float32, device=self.articulation.model.device)
+            caches[key] = cache
+        return cache
+
     def _launch(self, world, dt: float, *, relax: bool, reuse_factor: bool = False, reuse_rows: bool = False) -> None:
         articulation = self.articulation
         model = articulation.model
@@ -2673,6 +2758,7 @@ class DenseSubstep:
                     contact.patch_lambda,
                     contact.normal_load,
                     contact.point_coupling,
+                    self._row_cache(bucket, kernel.row_cache_shape),
                     self._dof_parameters,
                     articulation.bodies,
                 ],
