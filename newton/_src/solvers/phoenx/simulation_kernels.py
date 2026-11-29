@@ -881,6 +881,48 @@ def _lean_contact_prepare_func(*, patch_friction: bool, has_soft_contact_pd: boo
     return contact_prepare_for_iteration_lean_no_soft_pd
 
 
+@wp.func
+def _joint_frozen(constraints: ConstraintContainer, bodies: BodyContainer, cid: wp.int32) -> bool:
+    """Both endpoints are asleep or not dynamic, so the joint must not change them."""
+    b0 = constraint_get_body1(constraints, cid)
+    b1 = constraint_get_body2(constraints, cid)
+    # Load the four fields together; the short-circuit tests would chain them.
+    motion0 = bodies.motion_type[b0]
+    motion1 = bodies.motion_type[b1]
+    root0 = bodies.island_root[b0]
+    root1 = bodies.island_root[b1]
+    asleep0 = motion0 != MOTION_DYNAMIC or root0 >= 0
+    asleep1 = motion1 != MOTION_DYNAMIC or root1 >= 0
+    return asleep0 and asleep1
+
+
+@functools.cache
+def _make_joint_pgs_enabled_func(*, skip_frozen: bool, prepare: bool):
+    """Build the per-joint PGS gate.
+
+    Prepare phases run joints whose flag is nonzero; iterate phases only those
+    flagged one. ``skip_frozen`` also skips joints whose endpoints are both asleep.
+    """
+
+    @wp.func
+    def _joint_pgs_enabled(
+        cid: wp.int32,
+        joint_pgs_enabled: wp.array[wp.int32],
+        constraints: ConstraintContainer,
+        bodies: BodyContainer,
+    ) -> bool:
+        enabled = joint_pgs_enabled[cid]
+        if wp.static(skip_frozen):
+            # Sleeping islands keep their joint rows; solving them would move frozen bodies.
+            if _joint_frozen(constraints, bodies, cid):
+                return False
+        if wp.static(prepare):
+            return enabled != wp.int32(0)
+        return enabled == wp.int32(1)
+
+    return _joint_pgs_enabled
+
+
 @functools.cache
 def _make_multiworld_rigid_prepare_dispatch_func(
     *,
@@ -894,6 +936,8 @@ def _make_multiworld_rigid_prepare_dispatch_func(
     direct_regular_colors: bool = False,
 ):
     """Generated rigid multi-world prepare dispatch."""
+
+    _joint_pgs_enabled = _make_joint_pgs_enabled_func(skip_frozen=False, prepare=True)
 
     if cached_prepare:
         prepare_func = contact_cached_warmstart_lean
@@ -957,10 +1001,6 @@ def _make_multiworld_rigid_prepare_dispatch_func(
             contact_accumulate_time_us(contact_cols, local_cid, elapsed_us(t0, read_global_timer_ns()))
 
     @wp.func
-    def _joint_pgs_enabled(cid: wp.int32, joint_pgs_enabled: wp.array[wp.int32]) -> bool:
-        return joint_pgs_enabled[cid] != wp.int32(0)
-
-    @wp.func
     def _dispatch_prepare_cid(
         constraints: ConstraintContainer,
         contact_cols: ContactColumnContainer,
@@ -977,11 +1017,11 @@ def _make_multiworld_rigid_prepare_dispatch_func(
     ):
         if wp.static(has_joints and not has_contacts):
             if wp.static(not skip_joint_pgs):
-                if _joint_pgs_enabled(cid, joint_pgs_enabled):
+                if _joint_pgs_enabled(cid, joint_pgs_enabled, constraints, bodies):
                     _dispatch_prepare_joint(constraints, bodies, particles, copy_state, num_bodies, idt, cid)
         elif cid < num_joints:
             if wp.static(not skip_joint_pgs):
-                if _joint_pgs_enabled(cid, joint_pgs_enabled):
+                if _joint_pgs_enabled(cid, joint_pgs_enabled, constraints, bodies):
                     _dispatch_prepare_joint(constraints, bodies, particles, copy_state, num_bodies, idt, cid)
         else:
             local_cid = cid - num_joints
@@ -1015,6 +1055,8 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
     direct_regular_colors: bool = False,
 ):
     """Generated rigid multi-world multi-sweep iterate dispatch."""
+
+    _joint_pgs_enabled = _make_joint_pgs_enabled_func(skip_frozen=False, prepare=False)
 
     if patch_friction:
         iterate_func = contact_iterate_patch_multi if has_soft_contact_pd else contact_iterate_patch_multi_no_soft_pd
@@ -1115,10 +1157,6 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
         return not skip_frozen and not contact_owned_elsewhere(contact_cols, local_cid)
 
     @wp.func
-    def _joint_pgs_enabled(cid: wp.int32, joint_pgs_enabled: wp.array[wp.int32]) -> bool:
-        return joint_pgs_enabled[cid] == wp.int32(1)
-
-    @wp.func
     def _dispatch_iterate_cid(
         constraints: ConstraintContainer,
         contact_cols: ContactColumnContainer,
@@ -1138,13 +1176,13 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
         changed = wp.bool(False)
         if wp.static(has_joints and not has_contacts):
             if wp.static(not skip_joint_pgs):
-                if _joint_pgs_enabled(cid, joint_pgs_enabled):
+                if _joint_pgs_enabled(cid, joint_pgs_enabled, constraints, bodies):
                     changed = _dispatch_iterate_joint(
                         constraints, bodies, particles, copy_state, num_bodies, idt, sor_boost, cid, num_sweeps
                     )
         elif cid < num_joints:
             if wp.static(not skip_joint_pgs):
-                if _joint_pgs_enabled(cid, joint_pgs_enabled):
+                if _joint_pgs_enabled(cid, joint_pgs_enabled, constraints, bodies):
                     changed = _dispatch_iterate_joint(
                         constraints, bodies, particles, copy_state, num_bodies, idt, sor_boost, cid, num_sweeps
                     )
@@ -3597,21 +3635,6 @@ def _make_singleworld_rigid_joint_dispatch_func(
     return _dispatch_rigid_joint
 
 
-@wp.func
-def _joint_frozen(constraints: ConstraintContainer, bodies: BodyContainer, cid: wp.int32) -> bool:
-    """Both endpoints are asleep or not dynamic, so the joint must not change them."""
-    b0 = constraint_get_body1(constraints, cid)
-    b1 = constraint_get_body2(constraints, cid)
-    # Load the four fields together; the short-circuit tests would chain them.
-    motion0 = bodies.motion_type[b0]
-    motion1 = bodies.motion_type[b1]
-    root0 = bodies.island_root[b0]
-    root1 = bodies.island_root[b1]
-    asleep0 = motion0 != MOTION_DYNAMIC or root0 >= 0
-    asleep1 = motion1 != MOTION_DYNAMIC or root1 >= 0
-    return asleep0 and asleep1
-
-
 @functools.cache
 def _make_singleworld_dispatch_func(
     *,
@@ -3658,21 +3681,7 @@ def _make_singleworld_dispatch_func(
         temporal_springs=temporal_springs,
     )
 
-    @wp.func
-    def _joint_pgs_enabled(
-        cid: wp.int32,
-        joint_pgs_enabled: wp.array[wp.int32],
-        constraints: ConstraintContainer,
-        bodies: BodyContainer,
-    ) -> bool:
-        enabled = joint_pgs_enabled[cid]
-        if wp.static(has_sleeping):
-            # Sleeping islands keep their joint rows; solving them would move frozen bodies.
-            if _joint_frozen(constraints, bodies, cid):
-                return False
-        if wp.static(is_prepare or is_cached_prepare):
-            return enabled != wp.int32(0)
-        return enabled == wp.int32(1)
+    _joint_pgs_enabled = _make_joint_pgs_enabled_func(skip_frozen=has_sleeping, prepare=is_prepare or is_cached_prepare)
 
     @wp.func
     def _dispatch_one_cid(
@@ -3996,21 +4005,7 @@ def _make_singleworld_rigid_direct_color_func(
     joint_width = get_bilateral_joint_tile_width(joint_row_capacity)
     cooperative_iterate = get_iterate_bilateral_joint_block(True, row_capacity=joint_row_capacity)
 
-    @wp.func
-    def _joint_pgs_enabled(
-        cid: wp.int32,
-        joint_pgs_enabled: wp.array[wp.int32],
-        constraints: ConstraintContainer,
-        bodies: BodyContainer,
-    ) -> bool:
-        enabled = joint_pgs_enabled[cid]
-        if wp.static(has_sleeping):
-            # Sleeping islands keep their joint rows; solving them would move frozen bodies.
-            if _joint_frozen(constraints, bodies, cid):
-                return False
-        if wp.static(is_prepare or is_cached_prepare):
-            return enabled != wp.int32(0)
-        return enabled == wp.int32(1)
+    _joint_pgs_enabled = _make_joint_pgs_enabled_func(skip_frozen=has_sleeping, prepare=is_prepare or is_cached_prepare)
 
     @wp.func
     def _dispatch_rigid_direct_color(
