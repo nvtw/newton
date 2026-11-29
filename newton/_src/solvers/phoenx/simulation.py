@@ -5322,9 +5322,19 @@ class PhoenXWorld:
             and self._direct_contact_response is None
             and self._maximal_contact_response is None
         )
+        # Only the relaxation solves read this factor unless the direct contact
+        # response or the next substep reuses it, so those factor at once.
+        defer_factor = (
+            self._direct_contact_response is None
+            and not self._reuse_exact_relax_factor
+            and hasattr(direct, "prepare_and_defer_factor")
+        )
         if overlap_factor:
             direct.prepare_and_factor_async(idt)
             self._direct_factor_pending = True
+        elif defer_factor:
+            direct.prepare_and_defer_factor(idt)
+            self._direct_factor_pending = False
         else:
             direct.prepare_and_factor(idt)
             self._direct_factor_pending = False

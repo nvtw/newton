@@ -2639,6 +2639,10 @@ class DirectEqualitySystem:
         self._prefactored = False
         self._factor_issued = False
         self._factor_joined = False
+        # Set by :meth:`prepare_and_defer_factor` until the next substep; the
+        # device flag tells whether the deferred factor is still due.
+        self._factor_deferred = False
+        self._factor_pending = wp.zeros(1, dtype=wp.int32, device=model.device)
         if not self.enabled:
             return
 
@@ -3122,6 +3126,7 @@ class DirectEqualitySystem:
             return
         # Only the substep right after prefactor_async reuses its work.
         self._factor_issued, self._prefactored = self._prefactored, False
+        self._factor_deferred = False
         if not self._factor_issued:
             if not reuse_geometry:
                 self.refresh_geometry(idt)
@@ -3314,6 +3319,11 @@ class DirectEqualitySystem:
         self._factor_issued = False
         if not self.enabled:
             return
+        self._prepare_diagonal(idt)
+        self._assemble_matrix()
+
+    def _prepare_diagonal(self, idt: wp.float32) -> None:
+        """Write the equilibrated diagonal and the row scales that right-hand sides use."""
         # Write already-equilibrated diagonals first so off-diagonal assembly
         # can apply both row scales without a full matrix read/modify/write pass.
         wp.launch(
@@ -3343,6 +3353,8 @@ class DirectEqualitySystem:
             ],
             device=self.model.device,
         )
+
+    def _assemble_matrix(self) -> None:
         wp.launch(
             _assemble_direct_equality_matrix_kernel,
             dim=self.matrix_storage.size,
@@ -3368,6 +3380,8 @@ class DirectEqualitySystem:
         """Factor the prepared equality matrix on the current stream."""
         if not self.enabled:
             return
+        if self._factor_deferred:
+            self._factor_pending.zero_()
         if self.solver.supports_partial_factor:
             # Mechanisms whose matrix is unchanged since their last factor
             # (for example at rest, or between a relax and the next substep)
@@ -3384,6 +3398,33 @@ class DirectEqualitySystem:
             return
         self.prepare_matrix(idt)
         self.factor()
+
+    def prepare_and_defer_factor(self, idt: wp.float32) -> None:
+        """Prepare the rows of velocity relaxation; factor only for a solve that needs it.
+
+        Relaxation solves skip negligible residuals, which at rest are all of
+        them, so their factorization is usually wasted. Until the next
+        :meth:`begin_substep`, the first solve with work assembles and factors
+        the matrix. The caller must not read the factor otherwise.
+        """
+        if self._factor_issued or self._fused_projection is not None:
+            self.prepare_and_factor(idt)
+            return
+        if not self.enabled:
+            return
+        self._prepare_diagonal(idt)
+        self._factor_deferred = True
+        self._factor_pending.fill_(1)
+
+    def _factor_if_deferred(self) -> None:
+        if not self._factor_deferred:
+            return
+
+        def factor() -> None:
+            self._assemble_matrix()
+            self.factor()
+
+        wp.capture_if(self._factor_pending, on_true=factor)
 
     @property
     def supports_async_factor(self) -> bool:
@@ -3640,10 +3681,11 @@ class DirectEqualitySystem:
         active = flag if gate else self._always_active
 
         def solve_active_system() -> None:
+            self._factor_if_deferred()
             self.solver.solve(self.rhs, self.delta, refine=refine, active=active if gate else None)
             self._apply_delta(active)
 
-        if gate or use_bias:
+        if use_bias or (gate and not self._factor_deferred):
             solve_active_system()
         else:
             wp.capture_if(self.solve_active, on_true=solve_active_system)
