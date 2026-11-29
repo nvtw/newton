@@ -730,7 +730,6 @@ def make_dense_substep_kernel(
     # A row against a free rigid body carries that body's six whitened components after its path.
     chunk_capacity = PATCH_CHUNK_POINTS if patch else CHUNK_POINTS
     page_rows = 3 * chunk_capacity
-    row_slots = (page_rows + _LANES - 1) // _LANES
     ext_position = path_capacity * (2 if pairs else 1)
     z_positions = ext_position + (6 if external else 0)
     # Each free body of a chunk takes six components, which lane l keeps at l + 32 g.
@@ -1209,11 +1208,13 @@ def make_dense_substep_kernel(
 
         # Row r: J_r along the root path of its body, its velocity J_r qd plus the gathered
         # external part, then z_r = L^-T J_r^T leaves first, padded with zeros on the spare DOF.
-        # Lane l forms the rows l and l + 32.
+        # Lane l forms the rows l, l + 32, ... in a loop the warp runs in step: unrolled, every
+        # slot inlined the row paths again and the registers grew with the chunk.
         velocity = wp.float32(0.0)
         inverse_mass = wp.float32(0.0)
-        for row_slot in range(row_slots):
-            row = lane + wp.int32(_LANES * row_slot)
+        row_slot = wp.int32(0)
+        while row_slot * wp.int32(_LANES) < row_count:
+            row = lane + wp.int32(_LANES) * row_slot
             # The free body of the row's point and its slot.
             row_external = point_external
             row_half = point_half
@@ -1302,7 +1303,7 @@ def make_dense_substep_kernel(
                         _store_u8(shared, dof_byte(position, row), first_dof + stride * wp.int32(axis + 3))
                 _store(shared, wp.int32(start_velocity_base) + row, row_velocity_value)
                 _store(shared, wp.int32(row_mass_base) + row, row_inverse_mass)
-                if row_slot == 0:
+                if row_slot == wp.int32(0):
                     velocity = row_velocity_value
                     inverse_mass = row_inverse_mass
                 if wp.static(not patch):
@@ -1319,6 +1320,7 @@ def make_dense_substep_kernel(
                         row_inverse_mass,
                         prepare,
                     )
+            row_slot += wp.int32(1)
         _sync_contact_warp()
 
         # Each lane keeps w = sum_r lambda_r z_r at its own DOFs in registers: lane l holds DOF l
