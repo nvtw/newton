@@ -845,7 +845,16 @@ warps per block (46.5-48 / 53-57 ms). Contact column timers
 (`enable_column_timers`) are not recorded on the island path, and Nsight
 Compute cannot replay the island kernels (grid barrier; application
 replay stalls), so the next step is cycle probes inside the contact
-dispatch. The collision passes (~30% of the frame) are bound by a tail of
+dispatch.
+
+A `globaltimer` probe around the moving-surface iterate call (one thread
+per column) measured 48.8 us median, 131 us p99 per column and sweep at
+`--bed 3` (6 rows median), roughly 10k cycles per row against about 1.5k
+on the RTX PRO 6000. An L2 prefetch of each column's rows at column start
+(`derived` / `lambdas` tiles, `impulses` field rows, surface target, gap,
+compliance scale, separation bounds) made it slower (59.6 us median), so
+plain DRAM latency of the row loads is not the explanation; the row
+chain itself remains to be split with finer probes. The collision passes (~30% of the frame) are bound by a tail of
 GJK / MPR overlap refinements (GJK kernel at 0.4% SM throughput).
 
 ## Batched humanoid comparison
