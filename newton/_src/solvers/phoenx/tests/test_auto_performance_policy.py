@@ -3,7 +3,7 @@
 
 import inspect
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import warp as wp
@@ -237,6 +237,7 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
             prepare_matrix=Mock(),
             factor_async=Mock(),
             prepare_and_factor=Mock(),
+            prepare_and_factor_async=Mock(),
         )
         world = SimpleNamespace(
             _active_velocity_iterations=1,
@@ -259,7 +260,7 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
         )
         PhoenXWorld._refresh_owned_relax_geometry(world, wp.float32(1.0))
         direct.refresh_geometry.assert_called_once()
-        direct.factor_async.assert_called_once()
+        direct.prepare_and_factor_async.assert_called_once()
 
     def test_direct_contact_sweeps_share_one_launch(self) -> None:
         """Run all biased direct-contact iterations in one ordered sweep call."""
@@ -276,7 +277,9 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
             velocity_iterations=1,
             substep_dt=0.01,
             sor_boost=1.0,
+            _direct_equality_system=None,
         )
+        world._refresh_direct_contact_response = MethodType(PhoenXWorld._refresh_direct_contact_response, world)
         PhoenXWorld._solve_direct_contacts(world, use_bias=True, refresh_mobility=True)
         schedule.solve.assert_called_once()
         self.assertEqual(schedule.solve.call_args.kwargs["iterations"], 3)
@@ -297,7 +300,9 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
             solver_iterations=2,
             substep_dt=0.01,
             sor_boost=1.0,
+            _direct_equality_system=None,
         )
+        world._refresh_direct_contact_response = MethodType(PhoenXWorld._refresh_direct_contact_response, world)
         PhoenXWorld._solve_direct_contacts(world, use_bias=True, refresh_mobility=True)
         response.compute.assert_not_called()
         self.assertFalse(world._direct_contact_response_current)
