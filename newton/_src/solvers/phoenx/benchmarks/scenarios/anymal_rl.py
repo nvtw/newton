@@ -26,6 +26,7 @@ def build(
     *,
     step_layout: str = "multi_world",
     prepare_refresh_stride: int | str = "auto",
+    joint_mode: str = "maximal_direct",
 ) -> SceneHandle:
     """Build the Anymal C RL training environment for scheduler benchmarks."""
 
@@ -46,6 +47,7 @@ def build(
             reward_mode="dense_command",
             command=(1.0, 0.0, 0.0, 0.0),
             auto_reset=False,
+            joint_mode=joint_mode,
         ),
         device=wp.get_device(),
     )

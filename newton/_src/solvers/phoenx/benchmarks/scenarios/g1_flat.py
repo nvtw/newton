@@ -33,10 +33,14 @@ def build(
     joint_mode: str = "maximal_direct",
     step_layout: str = "multi_world",
     prepare_refresh_stride: int | str = "auto",
+    asset: str = "usd_with_hands",
 ) -> SceneHandle:
     """Build a G1-on-ground scene with ``num_worlds`` replicated
     humanoids driven by ``solver_name`` ('phoenx', 'mujoco', 'steel' or
-    'steel_colored')."""
+    'steel_colored').
+
+    ``asset`` selects the 29-DOF G1 with hands from USD (``"usd_with_hands"``) or
+    the handless MJCF model the RL environments train (``"mjcf_29dof"``)."""
     mem_before = _gpu_used_bytes()
 
     g1 = newton.ModelBuilder()
@@ -50,14 +54,25 @@ def build(
     g1.default_shape_cfg.mu = 0.75
 
     asset_path = newton.utils.download_asset("unitree_g1")
-    g1.add_usd(
-        str(asset_path / "usd_structured" / "g1_29dof_with_hand_rev_1_0.usda"),
-        xform=wp.transform(wp.vec3(0, 0, 0.2)),
-        collapse_fixed_joints=True,
-        enable_self_collisions=False,
-        hide_collision_shapes=True,
-        skip_mesh_approximation=True,
-    )
+    if asset == "usd_with_hands":
+        g1.add_usd(
+            str(asset_path / "usd_structured" / "g1_29dof_with_hand_rev_1_0.usda"),
+            xform=wp.transform(wp.vec3(0, 0, 0.2)),
+            collapse_fixed_joints=True,
+            enable_self_collisions=False,
+            hide_collision_shapes=True,
+            skip_mesh_approximation=True,
+        )
+    elif asset == "mjcf_29dof":
+        g1.add_mjcf(
+            str(asset_path / "mjcf" / "g1_29dof.xml"),
+            enable_self_collisions=False,
+            ignore_names=("floor", "ground"),
+            parse_visuals=False,
+        )
+        g1.joint_q[2] = 0.8
+    else:
+        raise ValueError(f"unknown G1 asset {asset!r}")
     for i in range(6, g1.joint_dof_count):
         g1.joint_target_ke[i] = 500.0
         g1.joint_target_kd[i] = 10.0
