@@ -1420,8 +1420,13 @@ def iterate_maximal_contact_runs_kernel(
     mobility: wp.array2d[wp.float32],
     point_table: wp.array2d[wp.int32],
     use_bias: wp.bool,
+    sweeps: wp.int32,
     tree_width: wp.int32,
 ):
+    """Run ``sweeps`` per-point sweeps of the trees outside contact space.
+
+    Trees touch only their own bodies, so consecutive sweeps need no grid barrier.
+    """
     tid = wp.tid()
     articulation = tid // tree_width
     lane = tid - articulation * tree_width
@@ -1437,79 +1442,97 @@ def iterate_maximal_contact_runs_kernel(
     dt = wp.float32(1.0) / inverse_dt
     _, mass_coeff, impulse_coeff = soft_constraint_coefficients(DEFAULT_HERTZ_CONTACT, DEFAULT_DAMPING_RATIO, dt)
 
-    for scheduled in range(begin, end):
-        column = scheduled_column[scheduled]
-        body0 = contact_get_body1(columns, column)
-        body1 = contact_get_body2(columns, column)
-        friction_static = contact_get_friction(columns, column)
-        friction_dynamic = contact_get_friction_dynamic(columns, column)
-        first = contact_get_contact_first(columns, column)
-        count = contact_get_contact_count(columns, column)
-        impulse_depth = _impulse_depth(tree, response, articulation, body0, body1)
-        # Apply each correction before visiting the next row. Reconstructing
-        # every previous point response costs quadratic work per manifold and
-        # subtracts large common-root terms for internal contacts.
-        for offset in range(count):
-            contact = first + offset
-            _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
-            if lane < wp.int32(3):
-                # Lanes 0-2 walk the normal and tangent rows together.
-                row_velocity = _contact_row_velocity(
-                    tree,
-                    response,
-                    bodies,
-                    body0,
-                    body1,
-                    cc_get_r0(contacts, contact),
-                    cc_get_r1(contacts, contact),
-                    _row_direction(contacts, contact, lane),
-                )
-                _store(scratch, _tree_word(scratch_offset, tree_width, lane), row_velocity)
-            _sync_tree_lanes(tree_width)
-            if lane == wp.int32(0):
-                impulse, _row_impulse = _project_contact_point(
-                    contacts,
-                    contact,
-                    mobility,
-                    _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(0))),
-                    _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(1))),
-                    _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(2))),
-                    use_bias,
-                    mass_coeff,
-                    impulse_coeff,
-                    sor_boost,
-                    friction_static,
-                    friction_dynamic,
-                )
-                r0 = cc_get_r0(contacts, contact)
-                r1 = cc_get_r1(contacts, contact)
-                _store_int(
-                    scratch,
-                    _tree_word(scratch_offset, tree_width, wp.int32(3)),
-                    wp.int32(
-                        impulse[0] != wp.float32(0.0) or impulse[1] != wp.float32(0.0) or impulse[2] != wp.float32(0.0)
-                    ),
-                )
-                _add_spatial_impulse(
-                    scratch, scratch_offset, tree_width, response, articulation, body0, -impulse, -wp.cross(r0, impulse)
-                )
-                _add_spatial_impulse(
-                    scratch, scratch_offset, tree_width, response, articulation, body1, impulse, wp.cross(r1, impulse)
-                )
-            _sync_tree_lanes(tree_width)
-            if _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(3))) != wp.int32(0):
-                _apply_scratch_impulse(
-                    tree,
-                    response,
-                    bodies,
-                    dynamic_accumulated_impulse,
-                    scratch,
-                    scratch_offset,
-                    articulation,
-                    lane,
-                    tree_width,
-                    impulse_depth,
-                )
+    for _sweep in range(sweeps):
+        for scheduled in range(begin, end):
+            column = scheduled_column[scheduled]
+            body0 = contact_get_body1(columns, column)
+            body1 = contact_get_body2(columns, column)
+            friction_static = contact_get_friction(columns, column)
+            friction_dynamic = contact_get_friction_dynamic(columns, column)
+            first = contact_get_contact_first(columns, column)
+            count = contact_get_contact_count(columns, column)
+            impulse_depth = _impulse_depth(tree, response, articulation, body0, body1)
+            # Apply each correction before visiting the next row. Reconstructing
+            # every previous point response costs quadratic work per manifold and
+            # subtracts large common-root terms for internal contacts.
+            for offset in range(count):
+                contact = first + offset
+                _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
+                if lane < wp.int32(3):
+                    # Lanes 0-2 walk the normal and tangent rows together.
+                    row_velocity = _contact_row_velocity(
+                        tree,
+                        response,
+                        bodies,
+                        body0,
+                        body1,
+                        cc_get_r0(contacts, contact),
+                        cc_get_r1(contacts, contact),
+                        _row_direction(contacts, contact, lane),
+                    )
+                    _store(scratch, _tree_word(scratch_offset, tree_width, lane), row_velocity)
+                _sync_tree_lanes(tree_width)
+                if lane == wp.int32(0):
+                    impulse, _row_impulse = _project_contact_point(
+                        contacts,
+                        contact,
+                        mobility,
+                        _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(0))),
+                        _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(1))),
+                        _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(2))),
+                        use_bias,
+                        mass_coeff,
+                        impulse_coeff,
+                        sor_boost,
+                        friction_static,
+                        friction_dynamic,
+                    )
+                    r0 = cc_get_r0(contacts, contact)
+                    r1 = cc_get_r1(contacts, contact)
+                    _store_int(
+                        scratch,
+                        _tree_word(scratch_offset, tree_width, wp.int32(3)),
+                        wp.int32(
+                            impulse[0] != wp.float32(0.0)
+                            or impulse[1] != wp.float32(0.0)
+                            or impulse[2] != wp.float32(0.0)
+                        ),
+                    )
+                    _add_spatial_impulse(
+                        scratch,
+                        scratch_offset,
+                        tree_width,
+                        response,
+                        articulation,
+                        body0,
+                        -impulse,
+                        -wp.cross(r0, impulse),
+                    )
+                    _add_spatial_impulse(
+                        scratch,
+                        scratch_offset,
+                        tree_width,
+                        response,
+                        articulation,
+                        body1,
+                        impulse,
+                        wp.cross(r1, impulse),
+                    )
+                _sync_tree_lanes(tree_width)
+                if _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(3))) != wp.int32(0):
+                    _apply_scratch_impulse(
+                        tree,
+                        response,
+                        bodies,
+                        dynamic_accumulated_impulse,
+                        scratch,
+                        scratch_offset,
+                        articulation,
+                        lane,
+                        tree_width,
+                        impulse_depth,
+                    )
+        _sync_tree_lanes(tree_width)
 
 
 @wp.kernel(enable_backward=False)

@@ -5597,7 +5597,7 @@ class PhoenXWorld:
             ],
             device=self.device,
         )
-        for _ in range(iterations):
+        if iterations > 0:
             wp.launch(
                 iterate_maximal_contact_runs_kernel,
                 dim=projector.contact_launch_dim,
@@ -5616,6 +5616,7 @@ class PhoenXWorld:
                     schedule.mobility,
                     schedule.point_table,
                     wp.bool(use_bias),
+                    wp.int32(iterations),
                     wp.int32(projector.contact_tree_width),
                 ],
                 device=self.device,
