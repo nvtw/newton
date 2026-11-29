@@ -27,6 +27,10 @@ from newton._src.solvers.phoenx.articulations.maximal_projector import (
     _sync_tree_lanes,
 )
 from newton._src.solvers.phoenx.body import BodyContainer
+from newton._src.solvers.phoenx.constraints.constraint_block import (
+    BLOCK_LAMBDA_INF,
+    block_solve_accumulated_inverse_bounded_1,
+)
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
     ContactColumnContainer,
     contact_get_body1,
@@ -964,6 +968,225 @@ def prepare_maximal_contact_space_kernel(
         response.delassus_dirty[articulation] = wp.int32(0)
 
 
+# The contact-space sweep caches each point's constant row data and its
+# three accumulated impulses in words the sweep does not otherwise use: the
+# per-lane scratch (fields below _CACHE_LANE_FIELDS) and the row-wrench words
+# of the Delassus preparation past the points' summed impulses. Field ``f`` of point ``p`` is word ``32 f + p``.
+_CACHE_NORMAL = 0
+_CACHE_TANGENT = 3
+_CACHE_BIAS = 6
+#: 0: the sweep leaves the point alone; 1: soft rows; 2: rigid rows (unit mass, no impulse coefficient).
+_CACHE_MODE = 7
+_CACHE_PD = 8
+_CACHE_SURFACE = 11
+_CACHE_MOBILITY = 14
+_CACHE_TANGENT_BIAS = 20
+_CACHE_FRICTION = 22
+_CACHE_LAMBDA_NORMAL = 24
+_CACHE_LAMBDA_TANGENT = 25
+_CACHE_LANE_FIELDS = _SCRATCH_LANE_WORDS
+assert _CACHE_LAMBDA_NORMAL < _CACHE_LANE_FIELDS and 5 * _DELASSUS_POINTS <= 6 * _DELASSUS_ROWS
+
+
+@wp.func
+def _cache_index(offset: wp.int32, field: wp.int32, point: wp.int32):
+    if field < wp.int32(_CACHE_LANE_FIELDS):
+        return offset + field * wp.int32(CONTACT_SPACE_SWEEP_WIDTH) + point
+    return _tree_word(
+        offset,
+        wp.int32(CONTACT_SPACE_SWEEP_WIDTH),
+        wp.int32(_TREE_ROW_WRENCH + 3 * _DELASSUS_POINTS)
+        + (field - wp.int32(_CACHE_LANE_FIELDS)) * wp.int32(_DELASSUS_POINTS)
+        + point,
+    )
+
+
+@wp.func
+def _cache_vec3(base: _shared_handle, offset: wp.int32, field: wp.int32, point: wp.int32):
+    return wp.vec3f(
+        _load(base, _cache_index(offset, field, point)),
+        _load(base, _cache_index(offset, field + wp.int32(1), point)),
+        _load(base, _cache_index(offset, field + wp.int32(2), point)),
+    )
+
+
+@wp.func
+def _cache_point(
+    base: _shared_handle,
+    offset: wp.int32,
+    point: wp.int32,
+    contacts: ContactContainer,
+    contact: wp.int32,
+    columns: ContactColumnContainer,
+    column: wp.int32,
+    mobility: wp.array2d[wp.float32],
+    use_bias: wp.bool,
+):
+    """Store the sweep-invariant inputs of :func:`_project_contact_point` for one point."""
+    normal = cc_get_normal(contacts, contact)
+    tangent0 = cc_get_tangent1(contacts, contact)
+    for component in range(3):
+        _store(base, _cache_index(offset, wp.int32(_CACHE_NORMAL + component), point), normal[component])
+        _store(base, _cache_index(offset, wp.int32(_CACHE_TANGENT + component), point), tangent0[component])
+    bias = cc_get_bias(contacts, contact)
+    speculative = bias > wp.float32(0.0)
+    if not use_bias:
+        bias = wp.float32(0.0)
+    elif bias < wp.float32(0.0) and mobility[0, contact] > wp.float32(1.0e-12):
+        bias *= wp.min(wp.float32(1.0), cc_get_eff_n(contacts, contact) / mobility[0, contact])
+    _store(base, _cache_index(offset, wp.int32(_CACHE_BIAS), point), bias)
+    mode = wp.float32(0.0)
+    if use_bias or not speculative:
+        mode = wp.where(speculative or not use_bias, wp.float32(2.0), wp.float32(1.0))
+    _store(base, _cache_index(offset, wp.int32(_CACHE_MODE), point), mode)
+    pd_eff = cc_get_pd_eff_soft(contacts, contact)
+    pd_gamma = cc_get_pd_gamma(contacts, contact)
+    if pd_eff > wp.float32(0.0):
+        pd_eff = wp.float32(0.0)
+        if mobility[0, contact] > wp.float32(1.0e-12):
+            projected_inverse_mass = wp.float32(1.0) / mobility[0, contact]
+            pd_eff = wp.float32(1.0) / (projected_inverse_mass + pd_gamma)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_PD), point), pd_eff)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_PD + 1), point), pd_gamma)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_PD + 2), point), cc_get_pd_bias(contacts, contact))
+    surface_target = cc_get_surface_target(contacts, contact)
+    effective0 = mobility[1, contact]
+    effective1 = mobility[2, contact]
+    inverse00 = wp.float32(0.0)
+    inverse11 = wp.float32(0.0)
+    if effective0 > wp.float32(1.0e-12):
+        inverse00 = wp.float32(1.0) / effective0
+    if effective1 > wp.float32(1.0e-12):
+        inverse11 = wp.float32(1.0) / effective1
+    for component in range(3):
+        _store(base, _cache_index(offset, wp.int32(_CACHE_SURFACE + component), point), surface_target[component])
+    _store(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY), point), mobility[0, contact])
+    _store(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 1), point), mobility[3, contact])
+    _store(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 2), point), mobility[4, contact])
+    _store(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 3), point), inverse00)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 4), point), inverse11)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 5), point), mobility[5, contact])
+    bias_t1 = wp.float32(0.0)
+    bias_t2 = wp.float32(0.0)
+    if use_bias:
+        bias_t1 = cc_get_bias_t1(contacts, contact)
+        bias_t2 = cc_get_bias_t2(contacts, contact)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_TANGENT_BIAS), point), bias_t1)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_TANGENT_BIAS + 1), point), bias_t2)
+    _store(base, _cache_index(offset, wp.int32(_CACHE_FRICTION), point), contact_get_friction(columns, column))
+    _store(
+        base,
+        _cache_index(offset, wp.int32(_CACHE_FRICTION + 1), point),
+        contact_get_friction_dynamic(columns, column),
+    )
+    _store(base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_NORMAL), point), cc_get_normal_lambda(contacts, contact))
+    _store(
+        base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_TANGENT), point), cc_get_tangent1_lambda(contacts, contact)
+    )
+    _store(
+        base,
+        _cache_index(offset, wp.int32(_CACHE_LAMBDA_TANGENT + 1), point),
+        cc_get_tangent2_lambda(contacts, contact),
+    )
+
+
+@wp.func
+def _project_cached_point(
+    base: _shared_handle,
+    offset: wp.int32,
+    point: wp.int32,
+    normal_velocity: wp.float32,
+    tangent_velocity0: wp.float32,
+    tangent_velocity1: wp.float32,
+    use_bias: wp.bool,
+    mass_coeff: wp.float32,
+    impulse_coeff: wp.float32,
+    sor_boost: wp.float32,
+):
+    """:func:`_project_contact_point` from the cached point data; updates the cached impulses."""
+    impulse = wp.vec3f(0.0)
+    row_impulse = wp.vec3f(0.0)
+    mode = _load(base, _cache_index(offset, wp.int32(_CACHE_MODE), point))
+    if mode != wp.float32(0.0):
+        normal = _cache_vec3(base, offset, wp.int32(_CACHE_NORMAL), point)
+        tangent0 = _cache_vec3(base, offset, wp.int32(_CACHE_TANGENT), point)
+        tangent1 = wp.cross(normal, tangent0)
+        row_mass_coeff = mass_coeff
+        row_impulse_coeff = impulse_coeff
+        if mode == wp.float32(2.0):
+            row_mass_coeff = wp.float32(1.0)
+            row_impulse_coeff = wp.float32(0.0)
+        surface_target = _cache_vec3(base, offset, wp.int32(_CACHE_SURFACE), point)
+        mobility0 = _load(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY), point))
+        lambda_old = _load(base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_NORMAL), point))
+        normal_impulse = -lambda_old * normal
+        lambda_normal = wp.float32(0.0)
+        if mobility0 > wp.float32(1.0e-12):
+            # contact_project_normal_velocity_update with the cached inputs.
+            inverse_response = mobility0
+            rhs = (normal_velocity + surface_target[2]) + _load(
+                base, _cache_index(offset, wp.int32(_CACHE_BIAS), point)
+            )
+            pd_eff = _load(base, _cache_index(offset, wp.int32(_CACHE_PD), point))
+            if pd_eff > wp.float32(0.0):
+                inverse_response = pd_eff
+                rhs = (
+                    (normal_velocity + surface_target[2])
+                    - _load(base, _cache_index(offset, wp.int32(_CACHE_PD + 2), point))
+                    + _load(base, _cache_index(offset, wp.int32(_CACHE_PD + 1), point)) * lambda_old
+                )
+                row_mass_coeff = wp.float32(1.0)
+                row_impulse_coeff = wp.float32(0.0)
+            update = block_solve_accumulated_inverse_bounded_1(
+                inverse_response,
+                rhs,
+                lambda_old,
+                row_mass_coeff,
+                row_impulse_coeff,
+                sor_boost,
+                wp.float32(0.0),
+                BLOCK_LAMBDA_INF,
+            )
+            lambda_normal = update.lambda_new
+            normal_impulse = update.delta * normal
+        _store(base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_NORMAL), point), lambda_normal)
+        normal_delta = wp.dot(normal_impulse, normal)
+
+        rhs0 = (
+            tangent_velocity0
+            + surface_target[0]
+            + _load(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 1), point)) * normal_delta
+        )
+        rhs1 = (
+            tangent_velocity1
+            + surface_target[1]
+            + _load(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 2), point)) * normal_delta
+        )
+        if use_bias:
+            rhs0 += _load(base, _cache_index(offset, wp.int32(_CACHE_TANGENT_BIAS), point))
+            rhs1 += _load(base, _cache_index(offset, wp.int32(_CACHE_TANGENT_BIAS + 1), point))
+        lambda0 = _load(base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_TANGENT), point))
+        lambda1 = _load(base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_TANGENT + 1), point))
+        tangents = contact_project_friction_metric(
+            _load(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 3), point)),
+            _load(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 5), point)),
+            _load(base, _cache_index(offset, wp.int32(_CACHE_MOBILITY + 4), point)),
+            sor_boost * rhs0,
+            sor_boost * rhs1,
+            lambda0,
+            lambda1,
+            _load(base, _cache_index(offset, wp.int32(_CACHE_FRICTION), point)) * lambda_normal,
+            _load(base, _cache_index(offset, wp.int32(_CACHE_FRICTION + 1), point)) * lambda_normal,
+        )
+        _store(base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_TANGENT), point), tangents[0])
+        _store(base, _cache_index(offset, wp.int32(_CACHE_LAMBDA_TANGENT + 1), point), tangents[1])
+        delta0 = tangents[0] - lambda0
+        delta1 = tangents[1] - lambda1
+        impulse = normal_impulse + delta0 * tangent0 + delta1 * tangent1
+        row_impulse = wp.vec3f(normal_delta, delta0, delta1)
+    return impulse, row_impulse
+
+
 @wp.kernel(enable_backward=False)
 def iterate_maximal_contact_space_kernel(
     tree: MaximalTreeProjectorData,
@@ -1025,6 +1248,17 @@ def iterate_maximal_contact_space_kernel(
         _store(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_ROWS) + row), row_velocity)
     for point in range(lane, points, tree_width):
         _store_point_impulse(scratch, scratch_offset, tree_width, point, wp.vec3f(0.0))
+        _cache_point(
+            scratch,
+            scratch_offset,
+            point,
+            contacts,
+            _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point)),
+            columns,
+            _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_COLUMN) + point)),
+            mobility,
+            use_bias,
+        )
     _sync_tree_lanes(tree_width)
 
     # Consecutive sweeps stay in contact space: the rows keep their velocities
@@ -1032,17 +1266,11 @@ def iterate_maximal_contact_space_kernel(
     for _sweep in range(sweeps):
         for point in range(points):
             if lane == wp.int32(0):
-                contact = _load_int(
-                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point)
-                )
-                column = _load_int(
-                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_COLUMN) + point)
-                )
                 row = wp.int32(_TREE_ROWS) + wp.int32(3) * point
-                impulse, row_impulse = _project_contact_point(
-                    contacts,
-                    contact,
-                    mobility,
+                impulse, row_impulse = _project_cached_point(
+                    scratch,
+                    scratch_offset,
+                    point,
                     _load(scratch, _tree_word(scratch_offset, tree_width, row)),
                     _load(scratch, _tree_word(scratch_offset, tree_width, row + wp.int32(1))),
                     _load(scratch, _tree_word(scratch_offset, tree_width, row + wp.int32(2))),
@@ -1050,8 +1278,6 @@ def iterate_maximal_contact_space_kernel(
                     mass_coeff,
                     impulse_coeff,
                     sor_boost,
-                    contact_get_friction(columns, column),
-                    contact_get_friction_dynamic(columns, column),
                 )
                 for component in range(3):
                     _store(
@@ -1085,6 +1311,24 @@ def iterate_maximal_contact_space_kernel(
                         + delassus[articulation, source + wp.int32(2) * rows + row] * tangent_delta1,
                     )
             _sync_tree_lanes(tree_width)
+
+    # Publish the swept impulses of the points.
+    for point in range(lane, points, tree_width):
+        contact = _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point))
+        if _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_MODE), point)) != wp.float32(0.0):
+            cc_set_normal_lambda(
+                contacts, contact, _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_LAMBDA_NORMAL), point))
+            )
+            cc_set_tangent1_lambda(
+                contacts,
+                contact,
+                _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_LAMBDA_TANGENT), point)),
+            )
+            cc_set_tangent2_lambda(
+                contacts,
+                contact,
+                _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_LAMBDA_TANGENT + 1), point)),
+            )
 
     # Each contact body sums its points' wrenches, in point order, for
     # :func:`apply_maximal_contact_space_kernel`.
