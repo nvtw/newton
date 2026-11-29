@@ -364,7 +364,6 @@ def _project_tree_velocities(
     lane: wp.int32,
     body_count: wp.int32,
     max_depth: wp.int32,
-    include_generalized_mass: wp.bool,
 ):
     """Warp-cooperative tree solve: articulated inertia recursion to ``velocity_out``.
 
@@ -396,12 +395,9 @@ def _project_tree_velocities(
             data.bias[articulation, lane] = body_bias
             if lane != wp.int32(0):
                 joint_motion = data.motion[articulation, lane]
-                generalized_mass = wp.float32(0.0)
-                if include_generalized_mass:
-                    generalized_mass = data.generalized_mass[articulation, lane]
                 u = body_articulated @ joint_motion
                 data.articulated_motion[articulation, lane] = u
-                reciprocal_d = wp.float32(1.0) / (wp.dot(joint_motion, u) + generalized_mass)
+                reciprocal_d = wp.float32(1.0) / wp.dot(joint_motion, u)
                 data.inverse_d[articulation, lane] = reciprocal_d
                 projected = body_articulated - reciprocal_d * wp.outer(u, u)
                 projected_bias = body_bias - reciprocal_d * wp.dot(joint_motion, body_bias) * u
@@ -476,9 +472,53 @@ def _project_maximal_tree_kernel(data: MaximalTreeProjectorData):
         lane,
         body_count,
         max_depth,
-        wp.bool(False),
     )
     _project_tree_reactions(data, articulation, lane, body_count, max_depth)
+
+
+@wp.func
+def _factor_tree_response(
+    data: MaximalTreeProjectorData,
+    articulation: wp.int32,
+    lane: wp.int32,
+    body_count: wp.int32,
+    max_depth: wp.int32,
+):
+    """Warp-cooperative articulated inertia recursion with the joints' generalized mass.
+
+    The inward pass of :func:`_project_tree_velocities` without its bias and
+    outward velocity passes: the contact response reads only ``articulated``,
+    ``articulated_motion`` and ``inverse_d``.
+    """
+    if lane < body_count:
+        data.articulated[articulation, lane] = _make_spatial_mass(
+            data.body_mass[articulation, lane], data.body_inertia[articulation, lane]
+        )
+        data.inverse_d[articulation, lane] = wp.float32(0.0)
+    _sync_tree()
+
+    current_depth = max_depth
+    while current_depth >= wp.int32(0):
+        if lane < body_count and data.depth[articulation, lane] == current_depth:
+            body_articulated = data.articulated[articulation, lane]
+            begin = data.child_start[articulation, lane]
+            end = data.child_start[articulation, lane + wp.int32(1)]
+            for cursor in range(begin, end):
+                body_articulated += data.parent_articulated[articulation, data.child_index[articulation, cursor]]
+            data.articulated[articulation, lane] = body_articulated
+            if lane != wp.int32(0):
+                joint_motion = data.motion[articulation, lane]
+                u = body_articulated @ joint_motion
+                data.articulated_motion[articulation, lane] = u
+                reciprocal_d = wp.float32(1.0) / (wp.dot(joint_motion, u) + data.generalized_mass[articulation, lane])
+                data.inverse_d[articulation, lane] = reciprocal_d
+                projected = body_articulated - reciprocal_d * wp.outer(u, u)
+                joint_transform = _make_spatial_shift_transform(data.shift[articulation, lane])
+                data.parent_articulated[articulation, lane] = (
+                    wp.transpose(joint_transform) @ projected @ joint_transform
+                )
+        _sync_tree()
+        current_depth -= wp.int32(1)
 
 
 @wp.kernel(enable_backward=False)
@@ -488,13 +528,12 @@ def _factor_maximal_tree_response_kernel(data: MaximalTreeProjectorData, skip_un
     lane = tid - articulation * wp.int32(_TREE_WIDTH)
     if skip_unchanged and data.refactor[articulation] == wp.int32(0):
         return
-    _project_tree_velocities(
+    _factor_tree_response(
         data,
         articulation,
         lane,
         data.body_count[articulation],
         data.max_depth[articulation],
-        wp.bool(True),
     )
 
 
@@ -581,7 +620,6 @@ def _project_maximal_tree_positions_kernel(
             lane,
             body_count,
             max_depth,
-            wp.bool(False),
         )
         if lane < body_count:
             _apply_position_lane(bodies, data, articulation, lane)
