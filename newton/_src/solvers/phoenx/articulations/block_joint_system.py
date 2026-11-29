@@ -585,6 +585,10 @@ class BlockJointSystem(DirectEqualitySystem):
         """Local blocks are prepared from the colouring, which is not ready before the substeps."""
         return False
 
+    def prepare_and_defer_factor(self, idt):
+        """Prepare at once: local blocks have no matrix whose factorization a solve could defer."""
+        self.prepare_and_factor(idt)
+
     def prepare_and_factor(self, idt):
         if self.enabled:
             world = self._block_world
