@@ -71,12 +71,16 @@ class MultiWorldDispatcher:
                     direct.solve(use_bias=False)
                     # Test drive bounds only once contact warm starts load the mechanisms.
                     direct.resolve_bounded_drives(idt, use_bias=False)
+                # Temporal sweeps change velocities between sweeps on their own,
+                # so only plain sweeps may skip idle worlds.
+                idle_skip = direct_enabled and not w.temporal_iterations
                 for iteration in range(w.solver_iterations):
                     w._temporal_enter_sweep(iteration, idt)
+                    sweep = iteration if idle_skip else None
                     if block_world:
-                        w._iterate_main_block_world(w._sweep_order(iteration))
+                        w._iterate_main_block_world(w._sweep_order(iteration), sweep=sweep)
                     else:
-                        w._iterate_main(w._sweep_order(iteration))
+                        w._iterate_main(w._sweep_order(iteration), sweep=sweep)
                     if direct_enabled:
                         w._project_direct_after_sweep(direct, iteration, idt)
                     w._temporal_close_sweep(iteration)

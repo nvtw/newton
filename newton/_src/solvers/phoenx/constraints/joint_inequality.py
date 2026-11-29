@@ -32,15 +32,19 @@ def joint_constraint_iterate_inequality(
     sor_boost: wp.float32,
     use_bias: wp.bool,
 ):
-    """Iterate common D6 limit, speed-cap, and friction rows."""
+    """Iterate common D6 limit, speed-cap, and friction rows.
+
+    Returns:
+        Whether any row impulse changed.
+    """
     if constraints.d6.enabled == wp.int32(0):
-        return
+        return wp.bool(False)
     # The row count and the body indices load together.
     count = constraints.d6.row_count[cid]
     body1 = read_int(constraints, _OFF_BODY1, cid)
     body2 = read_int(constraints, _OFF_BODY2, cid)
     if count == wp.int32(0):
-        return
+        return wp.bool(False)
     body_set_access_mode(bodies, body1, ACCESS_MODE_VELOCITY_LEVEL, idt)
     body_set_access_mode(bodies, body2, ACCESS_MODE_VELOCITY_LEVEL, idt)
     (
@@ -63,7 +67,7 @@ def joint_constraint_iterate_inequality(
         parallel_id,
         num_bodies,
     )
-    velocity1, angular_velocity1, velocity2, angular_velocity2 = iterate_d6_inequalities(
+    velocity1, angular_velocity1, velocity2, angular_velocity2, changed = iterate_d6_inequalities(
         constraints.d6,
         cid,
         inverse_mass1,
@@ -92,6 +96,7 @@ def joint_constraint_iterate_inequality(
         velocity2,
         angular_velocity2,
     )
+    return changed
 
 
 __all__ = ["joint_constraint_iterate_inequality"]

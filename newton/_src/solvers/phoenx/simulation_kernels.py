@@ -1070,13 +1070,15 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
         parallel_id = wp.int32(0)
         if wp.static(direct_regular_colors):
             parallel_id = wp.int32(-1)
+        # Whether any row impulse changed; bilateral blocks always count as a change.
+        changed = wp.bool(wp.static(bilateral_joint_blocks))
         sweep = wp.int32(0)
         while sweep < num_sweeps:
             if wp.static(bilateral_joint_blocks):
                 iterate_bilateral_joint_block(
                     constraints, cid, bodies, particles, copy_state, num_bodies, parallel_id, use_bias
                 )
-            joint_constraint_iterate_inequality(
+            row_changed = joint_constraint_iterate_inequality(
                 constraints,
                 cid,
                 bodies,
@@ -1088,11 +1090,13 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
                 sor_boost,
                 use_bias,
             )
+            changed = changed or row_changed
             sweep += wp.int32(1)
         if wp.static(enable_column_timers):
             constraint_accumulate_time_us(
                 constraints, JOINT_CONSTRAINT_TIME_US_OFFSET, cid, elapsed_us(t0, read_global_timer_ns())
             )
+        return changed
 
     @wp.func
     def _dispatch_iterate_contact(
@@ -1187,6 +1191,8 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
                 )
         if wp.static(enable_column_timers):
             contact_accumulate_time_us(contact_cols, local_cid, elapsed_us(t0, read_global_timer_ns()))
+        # A solved contact counts as a change; owned and frozen ones stay untouched.
+        return not skip_frozen and not contact_owned_elsewhere(contact_cols, local_cid)
 
     @wp.func
     def _joint_pgs_enabled(cid: wp.int32, joint_pgs_enabled: wp.array[wp.int32]) -> bool:
@@ -1209,20 +1215,21 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
         joint_pgs_enabled: wp.array[wp.int32],
         num_sweeps: wp.int32,
     ):
+        changed = wp.bool(False)
         if wp.static(has_joints and not has_contacts):
             if wp.static(not skip_joint_pgs):
                 if _joint_pgs_enabled(cid, joint_pgs_enabled):
-                    _dispatch_iterate_joint(
+                    changed = _dispatch_iterate_joint(
                         constraints, bodies, particles, copy_state, num_bodies, idt, sor_boost, cid, num_sweeps
                     )
         elif cid < num_joints:
             if wp.static(not skip_joint_pgs):
                 if _joint_pgs_enabled(cid, joint_pgs_enabled):
-                    _dispatch_iterate_joint(
+                    changed = _dispatch_iterate_joint(
                         constraints, bodies, particles, copy_state, num_bodies, idt, sor_boost, cid, num_sweeps
                     )
         else:
-            _dispatch_iterate_contact(
+            changed = _dispatch_iterate_contact(
                 contact_cols,
                 bodies,
                 particles,
@@ -1235,6 +1242,7 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
                 cid - num_joints,
                 num_sweeps,
             )
+        return changed
 
     return _dispatch_iterate_cid, _dispatch_iterate_joint, _dispatch_iterate_contact
 
@@ -1769,6 +1777,10 @@ def _make_fast_tail_relax_kernel(
         num_soft_hexahedra: wp.int32,
         tpw_buf: wp.array[wp.int32],
         copy_state: CopyStateContainer,
+        idle_skip: wp.bool,
+        sweep_dirty: wp.array[wp.int32],
+        world_changed_in: wp.array[wp.int32],
+        world_changed_out: wp.array[wp.int32],
     ):
         tid = wp.tid()
         if wp.static(fixed_tpw > 0):
@@ -1782,6 +1794,19 @@ def _make_fast_tail_relax_kernel(
         world_id = tid / tpw
         if world_id >= num_worlds:
             return
+
+        # A world whose previous sweep changed no row impulse, with no direct
+        # correction since, is at a fixed point of this sweep: skip it.
+        if idle_skip:
+            if sweep_dirty[0] == wp.int32(0) and world_changed_in[world_id] == wp.int32(0):
+                if local_tid == wp.int32(0):
+                    world_changed_out[world_id] = wp.int32(0)
+                return
+        if local_tid == wp.int32(0) and world_changed_out.shape[0] > 0:
+            world_changed_out[world_id] = wp.int32(0)
+        changed = wp.bool(False)
+        if wp.static(cloth_support):
+            changed = wp.bool(True)
 
         sync_mask = wp.uint32(0xFFFFFFFF)
         if wp.static(fixed_tpw == 8):
@@ -1867,7 +1892,7 @@ def _make_fast_tail_relax_kernel(
                             while base < count_joints:
                                 cid = world_element_ids_by_color[joint_start + base]
                                 if joint_pgs_enabled[cid] == wp.int32(1):
-                                    _dispatch_iterate_joint(
+                                    joint_changed = _dispatch_iterate_joint(
                                         constraints,
                                         bodies,
                                         particles,
@@ -1878,6 +1903,7 @@ def _make_fast_tail_relax_kernel(
                                         cid,
                                         sweeps_per_dispatch,
                                     )
+                                    changed = changed or joint_changed
                                 base += stride
 
                         count_contacts = end - contact_start
@@ -1885,7 +1911,7 @@ def _make_fast_tail_relax_kernel(
                         while base < count_contacts:
                             cid = world_element_ids_by_color[contact_start + base]
                             local_cid = cid - num_joints
-                            _dispatch_iterate_contact(
+                            contact_changed = _dispatch_iterate_contact(
                                 contact_cols,
                                 bodies,
                                 particles,
@@ -1898,6 +1924,7 @@ def _make_fast_tail_relax_kernel(
                                 local_cid,
                                 sweeps_per_dispatch,
                             )
+                            changed = changed or contact_changed
                             base += stride
                 else:
                     count = end - start
@@ -1928,7 +1955,7 @@ def _make_fast_tail_relax_kernel(
                                 wp.int32(0),
                             )
                         else:
-                            _dispatch_iterate_cid(
+                            cid_changed = _dispatch_iterate_cid(
                                 constraints,
                                 contact_cols,
                                 bodies,
@@ -1944,11 +1971,14 @@ def _make_fast_tail_relax_kernel(
                                 joint_pgs_enabled,
                                 sweeps_per_dispatch,
                             )
+                            changed = changed or cid_changed
                         base += stride
 
                 _sync_warp_mask(sync_mask)
                 c += 1
             it += wp.int32(1)
+        if changed and world_changed_out.shape[0] > 0:
+            world_changed_out[world_id] = wp.int32(1)
 
     return kernel
 
@@ -2163,12 +2193,27 @@ def _make_block_world_relax_kernel(
         num_joints: wp.int32,
         joint_pgs_enabled: wp.array[wp.int32],
         copy_state: CopyStateContainer,
+        idle_skip: wp.bool,
+        sweep_dirty: wp.array[wp.int32],
+        world_changed_in: wp.array[wp.int32],
+        world_changed_out: wp.array[wp.int32],
     ):
         tid = wp.tid()
         local_tid = tid % wp.int32(block_dim)
         world_id = tid / wp.int32(block_dim)
         if world_id >= num_worlds:
             return
+
+        # A world whose previous sweep changed no row impulse, with no direct
+        # correction since, is at a fixed point of this sweep: skip it.
+        if idle_skip:
+            if sweep_dirty[0] == wp.int32(0) and world_changed_in[world_id] == wp.int32(0):
+                if local_tid == wp.int32(0):
+                    world_changed_out[world_id] = wp.int32(0)
+                return
+        if local_tid == wp.int32(0) and world_changed_out.shape[0] > 0:
+            world_changed_out[world_id] = wp.int32(0)
+        changed = wp.bool(False)
 
         n_colors = world_num_colors[world_id]
         world_base = world_csr_offsets[world_id]
@@ -2191,7 +2236,7 @@ def _make_block_world_relax_kernel(
                 base = lane
                 while base < count:
                     cid = world_element_ids_by_color[start + base]
-                    _dispatch_iterate_cid(
+                    cid_changed = _dispatch_iterate_cid(
                         constraints,
                         contact_cols,
                         bodies,
@@ -2207,6 +2252,7 @@ def _make_block_world_relax_kernel(
                         joint_pgs_enabled,
                         wp.int32(1),
                     )
+                    changed = changed or cid_changed
                     base += stride
 
                 if wp.static(block_dim == 32):
@@ -2215,6 +2261,8 @@ def _make_block_world_relax_kernel(
                     _sync_threads()
                 c += wp.int32(1)
             it += wp.int32(1)
+        if changed and world_changed_out.shape[0] > 0:
+            world_changed_out[world_id] = wp.int32(1)
 
     return kernel
 

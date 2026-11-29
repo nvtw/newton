@@ -4983,6 +4983,12 @@ class PhoenXWorld:
         # Sized nw+1 so the inclusive scan output lands in world_csr_offsets.
         self._world_totals_shifted: wp.array[wp.int32] = wp.zeros(nw + 1, dtype=wp.int32, device=self.device)
         self._world_num_colors: wp.array[wp.int32] = wp.zeros(nw, dtype=wp.int32, device=self.device)
+        # Per-world "a row impulse changed" flags of the last two biased sweeps; see _sweep_idle_inputs.
+        self._sweep_world_changed: wp.array2d[wp.int32] = wp.ones(
+            (2, max(nw, int(getattr(self, "num_worlds", 0)), 1)), dtype=wp.int32, device=self.device
+        )
+        self._sweep_dirty_none: wp.array[wp.int32] = wp.ones(1, dtype=wp.int32, device=self.device)
+        self._sweep_flags_none: wp.array[wp.int32] = wp.empty(0, dtype=wp.int32, device=self.device)
         self._per_world_element_count: wp.array[wp.int32] = wp.zeros(nw, dtype=wp.int32, device=self.device)
         self._per_world_element_offsets: wp.array[wp.int32] = wp.zeros(nw + 1, dtype=wp.int32, device=self.device)
         scan_count = max(cap, nw + 1) if self._conditional_world_coloring else 1
@@ -5670,8 +5676,8 @@ class PhoenXWorld:
         if direct_enabled and solve_direct:
             direct.solve(use_bias=True)
 
-    def _iterate_main(self, iteration: int) -> None:
-        """Run one biased multi-world inequality sweep."""
+    def _iterate_main(self, iteration: int, *, sweep: int | None = None) -> None:
+        """Run one biased multi-world inequality sweep; ``sweep`` as in :meth:`_iterate_main_block_world`."""
         if self._constraint_capacity == 0:
             return
         idt = wp.float32(1.0 / self.substep_dt)
@@ -5688,7 +5694,9 @@ class PhoenXWorld:
                 contact_views,
                 launch_tpw_bound=fixed_tpw if fixed_tpw > 0 else self._tpw_launch_bound,
                 iteration_offset=iteration,
+                sweep=sweep,
             )
+        self._sweep_idle_done(sweep)
 
     def _relax_velocities(
         self,
@@ -5868,8 +5876,14 @@ class PhoenXWorld:
         if direct_enabled and solve_direct:
             direct.solve(use_bias=True)
 
-    def _iterate_main_block_world(self, iteration: int, block_dim: int | None = None) -> None:
-        """Run one biased inequality sweep with one block per world."""
+    def _iterate_main_block_world(
+        self, iteration: int, block_dim: int | None = None, *, sweep: int | None = None
+    ) -> None:
+        """Run one biased inequality sweep with one block per world.
+
+        ``sweep`` numbers the sweeps of a substep that alternate with exact
+        mechanism projections; see :meth:`_sweep_idle_inputs`.
+        """
         if self._constraint_capacity == 0:
             return
         if not self._block_world_supported():
@@ -5903,9 +5917,11 @@ class PhoenXWorld:
                 wp.int32(self.num_joints),
                 self._joint_pgs_enabled,
                 self._copy_state,
+                *self._sweep_idle_inputs(sweep),
             ],
             device=self.device,
         )
+        self._sweep_idle_done(sweep)
 
     def _relax_velocities_block_world(
         self,
@@ -5952,6 +5968,7 @@ class PhoenXWorld:
                 wp.int32(self.num_joints),
                 self._joint_pgs_enabled,
                 self._copy_state,
+                *self._sweep_idle_inputs(None),
             ],
             device=self.device,
         )
@@ -6860,6 +6877,35 @@ class PhoenXWorld:
             device=self.device,
         )
 
+    def _sweep_idle_inputs(self, sweep: int | None) -> list:
+        """Idle-skip inputs of a multi-world iterate kernel for biased sweep ``sweep``.
+
+        Between the biased sweeps of a substep only the exact mechanism
+        projections change velocities, and the direct system flags each one
+        that does (:attr:`DirectEqualitySystem.sweep_dirty`). A world whose
+        sweep changed no row impulse is then at a fixed point of the next
+        sweep, which skips it; its outcome is unchanged. ``None`` (and the
+        first sweep, which records the flags) never skips.
+        """
+        direct = getattr(self, "_direct_equality_system", None)
+        flags = self._sweep_world_changed
+        if sweep is None or flags is None or direct is None or getattr(direct, "sweep_dirty", None) is None:
+            return [wp.bool(False), self._sweep_dirty_none, self._sweep_flags_none, self._sweep_flags_none]
+        return [
+            wp.bool(sweep > 0),
+            direct.sweep_dirty,
+            flags[(sweep + 1) % 2],
+            flags[sweep % 2],
+        ]
+
+    def _sweep_idle_done(self, sweep: int | None) -> None:
+        """Start collecting the direct projections that follow biased sweep ``sweep``."""
+        direct = getattr(self, "_direct_equality_system", None)
+        if sweep is not None and self._sweep_world_changed is not None and direct is not None:
+            dirty = getattr(direct, "sweep_dirty", None)
+            if dirty is not None:
+                dirty.zero_()
+
     def _launch_fast_iter(
         self,
         kernel,
@@ -6868,6 +6914,7 @@ class PhoenXWorld:
         contact_views: ContactViews,
         launch_tpw_bound: int | None = None,
         iteration_offset: int = 0,
+        sweep: int | None = None,
     ) -> None:
         """Launch an iterate/relax kernel running ``num_iterations`` sweeps internally."""
         wp.launch(
@@ -6900,6 +6947,7 @@ class PhoenXWorld:
                 wp.int32(self.num_soft_hexahedra),
                 self._tpw_choice,
                 self._copy_state,
+                *self._sweep_idle_inputs(sweep),
             ],
             device=self.device,
         )

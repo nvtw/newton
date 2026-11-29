@@ -290,8 +290,13 @@ def iterate_d6_inequalities(
     sor_boost: wp.float32,
     use_bias: wp.bool,
 ):
-    """Solve predictive hard bounds, speed caps, and Coulomb friction."""
+    """Solve predictive hard bounds, speed caps, and Coulomb friction.
+
+    Also returns whether any row impulse changed; when none did, the joint
+    left the bodies and its own state untouched.
+    """
     count = data.row_count[cid]
+    changed = wp.bool(False)
     for row in range(D6_AXIS_COUNT):
         if wp.int32(row) < count:
             # Load the whole row before solving it: the impulse stores below
@@ -326,6 +331,7 @@ def iterate_d6_inequalities(
                         old_impulse - sor_boost * (relative_velocity - upper_velocity) / effective_mass_inverse,
                     )
                     delta = new_impulse - old_impulse
+                    changed = changed or delta != wp.float32(0.0)
                     data.upper_impulse[cid, row] = new_impulse
                     v0, w0, v1, w1 = _d6_apply_row_impulse(
                         wrench0,
@@ -357,6 +363,7 @@ def iterate_d6_inequalities(
                         old_impulse - sor_boost * (relative_velocity - lower_velocity) / effective_mass_inverse,
                     )
                     delta = new_impulse - old_impulse
+                    changed = changed or delta != wp.float32(0.0)
                     data.lower_impulse[cid, row] = new_impulse
                     v0, w0, v1, w1 = _d6_apply_row_impulse(
                         wrench0,
@@ -387,6 +394,7 @@ def iterate_d6_inequalities(
                         impulse_limit,
                     )
                     delta = new_impulse - old_impulse
+                    changed = changed or delta != wp.float32(0.0)
                     data.friction_impulse[cid, row] = new_impulse
                     v0, w0, v1, w1 = _d6_apply_row_impulse(
                         wrench0,
@@ -402,5 +410,6 @@ def iterate_d6_inequalities(
                         w1,
                     )
                 else:
+                    changed = changed or friction_impulse != wp.float32(0.0)
                     data.friction_impulse[cid, row] = wp.float32(0.0)
-    return v0, w0, v1, w1
+    return v0, w0, v1, w1, changed

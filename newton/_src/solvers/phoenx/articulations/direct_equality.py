@@ -1463,6 +1463,7 @@ def _build_direct_equality_rhs_kernel(
     rhs: wp.array[wp.float32],
     solve_active: wp.array[wp.int32],
     row_limit_state: wp.array[wp.int32],
+    sweep_dirty: wp.array[wp.int32],
 ):
     row = wp.tid()
     value = _direct_equality_row_rhs(
@@ -1490,6 +1491,7 @@ def _build_direct_equality_rhs_kernel(
     # large mass. Only skip negligible repeat relaxation corrections.
     if not use_bias and wp.abs(value) > wp.float32(_DIRECT_RELAX_RESIDUAL_TOLERANCE):
         wp.atomic_max(solve_active, wp.int32(0), wp.int32(1))
+        wp.atomic_max(sweep_dirty, wp.int32(0), wp.int32(1))
 
 
 @wp.func
@@ -2827,6 +2829,9 @@ class DirectEqualitySystem:
         self.bias_delta = wp.zeros(row_count, dtype=wp.float32, device=device)
         self.bias_velocity = wp.zeros(int(model.body_count) + 1, dtype=wp.spatial_vector, device=device)
         self.solve_active = wp.zeros(1, dtype=wp.int32, device=device)
+        #: Set whenever a solve changes body velocities; inequality sweeps clear
+        #: and read it to skip worlds at a fixed point (see PhoenXWorld._sweep_idle_inputs).
+        self.sweep_dirty = wp.ones(1, dtype=wp.int32, device=device)
         self._always_active = wp.ones(1, dtype=wp.int32, device=device)
         self.row_scale = wp.ones(row_count, dtype=wp.float32, device=device)
         self._fused_projection = None
@@ -3597,6 +3602,8 @@ class DirectEqualitySystem:
             return
         if average_copies and (copy_state is None or not self.fuses_copy_average):
             raise ValueError("average_copies requires copy_state and a fused projection over all dynamic bodies")
+        if self._fused_projection is not None or use_bias:
+            self.sweep_dirty.fill_(1)
         if self._fused_projection is not None:
             # Each subgroup decides whether its own unbiased correction is
             # negligible, so no global activity flag or conditional node is needed.
@@ -3670,6 +3677,7 @@ class DirectEqualitySystem:
                 self.rhs,
                 flag,
                 self.row_limit_state,
+                self.sweep_dirty,
             ],
             device=self.model.device,
         )
