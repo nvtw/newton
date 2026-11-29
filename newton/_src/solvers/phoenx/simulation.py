@@ -5459,6 +5459,9 @@ class PhoenXWorld:
             return
         if refresh_mobility:
             response.compute_mobility(skip_unchanged=skip_unchanged)
+        if refresh_mobility and not self._direct_tree_contacts:
+            # With direct tree contacts the prepare pass below writes the
+            # effective masses of the trees it rebuilds.
             wp.launch(
                 refresh_maximal_contact_mobility_kernel,
                 dim=projector.contact_launch_dim,
@@ -5513,6 +5516,7 @@ class PhoenXWorld:
             inputs=[
                 projector.data,
                 response.data,
+                self.bodies,
                 self._contact_cols,
                 self._contact_container,
                 schedule.columns,
@@ -5520,6 +5524,8 @@ class PhoenXWorld:
                 schedule.delassus,
                 schedule.delassus_pairs,
                 schedule.point_table,
+                schedule.mobility,
+                wp.bool(refresh_mobility and self._direct_tree_contacts),
                 wp.int32(projector.contact_tree_width),
             ],
             device=self.device,

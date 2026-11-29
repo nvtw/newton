@@ -785,6 +785,7 @@ def _lane_wrench_cross_mobility(
 def prepare_maximal_contact_space_kernel(
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
+    bodies: BodyContainer,
     columns: ContactColumnContainer,
     contacts: ContactContainer,
     scheduled_column: wp.array[wp.int32],
@@ -792,6 +793,8 @@ def prepare_maximal_contact_space_kernel(
     delassus: wp.array2d[wp.float32],
     delassus_pairs: wp.array2d[wp.spatial_matrixf],
     point_table: wp.array2d[wp.int32],
+    mobility: wp.array2d[wp.float32],
+    write_mobility: wp.bool,
     tree_width: wp.int32,
 ):
     tid = wp.tid()
@@ -925,6 +928,40 @@ def prepare_maximal_contact_space_kernel(
                 delassus[articulation, row_i * rows + row_j] = value
                 delassus[articulation, row_j * rows + row_i] = value
     _sync_tree_lanes(tree_width)
+    if write_mobility:
+        # The points' effective masses: the diagonal 3x3 blocks of the Delassus
+        # block in contact space, the refresh pass's tree walks otherwise.
+        if contact_space and points > wp.int32(0):
+            rows = wp.int32(3) * points
+            for point in range(lane, points, tree_width):
+                contact = _load_int(
+                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point)
+                )
+                base = wp.int32(3) * point * (rows + wp.int32(1))
+                for component in range(3):
+                    inverse = delassus[articulation, base + wp.int32(component) * (rows + wp.int32(1))]
+                    effective = wp.float32(0.0)
+                    if inverse > wp.float32(1.0e-12):
+                        effective = wp.float32(1.0) / inverse
+                    mobility[component, contact] = effective
+                mobility[3, contact] = delassus[articulation, base + wp.int32(1)]
+                mobility[4, contact] = delassus[articulation, base + wp.int32(2)]
+                mobility[5, contact] = delassus[articulation, base + rows + wp.int32(2)]
+        else:
+            for scheduled in range(begin, end):
+                column = scheduled_column[scheduled]
+                first = contact_get_contact_first(columns, column)
+                for offset in range(lane, contact_get_contact_count(columns, column), tree_width):
+                    _write_exact_contact_mobility(
+                        tree,
+                        response,
+                        bodies,
+                        contacts,
+                        contact_get_body1(columns, column),
+                        contact_get_body2(columns, column),
+                        first + offset,
+                        mobility,
+                    )
     if lane == wp.int32(0):
         point_table[articulation, wp.int32(_TABLE_POINTS)] = points
         point_table[articulation, wp.int32(_TABLE_STATE)] = wp.where(
