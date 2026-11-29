@@ -12,6 +12,7 @@ import warp as wp
 from newton._src.solvers.phoenx.articulations.direct_contact_gs import (
     _accumulate_direct_contact_row_impulses_kernel,
     _fill_direct_contact_rhs_tasks_kernel,
+    _record_t,
 )
 from newton._src.solvers.phoenx.articulations.direct_contact_response import (
     DirectContactResponse,
@@ -315,7 +316,14 @@ class TestDirectBodyResponse(unittest.TestCase):
             wp.launch(
                 _accumulate_direct_contact_row_impulses_kernel,
                 9,
-                [response.data, wp.array(basis_wrench, dtype=wp.spatial_vector), response.basis_slot_capacity],
+                [
+                    response.data,
+                    wp.array(basis_wrench, dtype=wp.spatial_vector),
+                    # A shared body basis indexes slots by mechanism body; no schedule is read.
+                    wp.zeros(1, dtype=wp.int32),
+                    wp.zeros(1, dtype=wp.int32),
+                    wp.zeros(1, dtype=_record_t),
+                ],
                 device=self.device,
             )
             inverse = direct.dense_inverse_mass
