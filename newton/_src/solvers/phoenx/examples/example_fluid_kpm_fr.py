@@ -143,23 +143,6 @@ def _apply_inflow(
 
 
 @wp.func
-def _point_index(gx: int, gy: int, gz: int, resolution: wp.vec3i, order: int):
-    nx = resolution[0] * order
-    ny = resolution[1] * order
-    nz = resolution[2] * order
-    x = (gx + nx) % nx
-    y = (gy + ny) % ny
-    z = (gz + nz) % nz
-    i = x / order
-    j = y / order
-    k = z / order
-    sx = x % order
-    sy = y % order
-    sz = z % order
-    return ((i * resolution[1] + j) * resolution[2] + k) * order * order * order + sx + sy * order + sz * order * order
-
-
-@wp.func
 def _sample_velocity(
     state: wp.array2d[float],
     position: wp.vec3,

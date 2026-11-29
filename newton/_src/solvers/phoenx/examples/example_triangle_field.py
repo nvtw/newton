@@ -7,12 +7,10 @@
 # A scene built almost entirely out of the first-class
 # :data:`newton.GeoType.TRIANGLE` primitive:
 #
-# * a 6x6 grid of static "fin" triangles standing up off the ground, each
-#   one tilted at a random angle (the obstacle field);
-# * a small grid of dynamic spheres dropping onto the field so contacts
-#   accumulate over time;
-# * a separate stack of dynamic triangles falling through the obstacles
-#   to exercise triangle-vs-triangle collision via GJK / MPR.
+# * a small grid of dynamic spheres dropping onto the ground plane so
+#   contacts accumulate over time;
+# * a separate stack of dynamic triangles falling onto the spheres and
+#   the ground to exercise triangle-vs-triangle collision via GJK / MPR.
 #
 # All shapes use ``margin=0.01`` and ``gap=0.03`` per the request:
 # the margin keeps PhoenX's contact warm-start happy on the very thin
@@ -54,19 +52,7 @@ SHAPE_MARGIN = 0.01
 #: closing velocity at 60 Hz with gravity.
 SHAPE_GAP = 0.03
 
-#: Static obstacle field: 6x6 grid of upright triangle fins.
-#: Each fin's edge_ab (base length) and vertex C are sampled from the
-#: ranges below so no two fins are identical.
-FIN_GRID_X = 6
-FIN_GRID_Y = 6
-FIN_SPACING = 1.2
-FIN_GRID_OFFSET = (-3.0, -3.0)
-FIN_BASE_LENGTH_RANGE = (0.4, 0.9)  # |AB| -- base edge along local +Z.
-FIN_HEIGHT_RANGE = (0.45, 1.0)  # vertex C "height" above the base.
-FIN_C_OFFSET_RANGE = (-0.25, 0.25)  # along-base offset of vertex C, as a fraction of |AB|.
-FIN_TILT_RANGE = (-0.35, 0.35)  # radians; small random tilt around world +Z.
-
-#: Dynamic spheres raining onto the field.
+#: Dynamic spheres raining onto the ground.
 RAIN_GRID_X = 4
 RAIN_GRID_Y = 4
 RAIN_SPACING = 1.0
@@ -74,7 +60,7 @@ RAIN_OFFSET = (-1.5, -1.5, 4.0)
 SPHERE_RADIUS = 0.18
 RAIN_JITTER = 0.1
 
-#: Dynamic triangle stack falling through the field. Triangles are
+#: Dynamic triangle stack falling onto the spheres. Triangles are
 #: thin shells, so most of the contact testing here is sphere-vs-tri
 #: and tri-vs-tri at oblique angles. Each falling triangle's base
 #: length and vertex-C position are sampled per-instance.
@@ -89,37 +75,10 @@ DYN_TRI_PITCH_RANGE = (-0.4, 0.4)  # radians; pitch around world +X.
 RNG_SEED = 4242
 
 
-def _fin_triangle_xform(x: float, y: float, tilt: float) -> wp.transform:
-    """Build the world transform that places one upright fin triangle.
-
-    Canonical triangle frame: vertex A at origin, edge AB along local +Z,
-    vertex C in the local YZ plane. We want the fin to stand vertically:
-
-    1. Rotate the canonical +Z (edge AB) onto world +X via a -90 deg
-       rotation about world +Y so the base edge runs along world +X.
-    2. Add a small random twist about world +Z (``tilt``) so the fins
-       aren't all parallel.
-    3. Translate to the grid cell, lifting vertex A off the ground by
-       ``2 * SHAPE_MARGIN`` so the fin's collision margin envelope and
-       the ground's collision margin envelope don't start interpenetrating
-       at frame 0 (PhoenX warm-start would otherwise see persistent
-       contact noise on every static fin).
-
-    Vertex A ends up at ``(x, y, 2*margin)``, B at the same height
-    along world +X, and C up in the air -- giving a near-vertical fin
-    that sits a hair above the ground.
-    """
-    align = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -np.pi / 2.0)
-    twist = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(tilt))
-    rot = wp.mul(twist, align)
-    z_lift = 2.0 * SHAPE_MARGIN
-    return wp.transform(p=wp.vec3(float(x), float(y), z_lift), q=rot)
-
-
 def _dynamic_triangle_xform(z: float, yaw: float, pitch: float) -> wp.transform:
     """Randomized transform for one dynamic triangle. ``yaw`` rotates
     around world +Z and ``pitch`` rotates around world +X, so each
-    falling triangle hits the obstacle field at a different orientation
+    falling triangle lands at a different orientation
     and exercises GJK / MPR over a range of relative poses rather than
     just the canonical one."""
     yaw_q = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(yaw))
@@ -129,8 +88,8 @@ def _dynamic_triangle_xform(z: float, yaw: float, pitch: float) -> wp.transform:
 
 
 class Example(PortedExample):
-    """Triangle-heavy PhoenX scene: fin obstacle field + raining
-    spheres + stacked dynamic triangles.
+    """Triangle-heavy PhoenX scene: raining spheres + stacked dynamic
+    triangles on a ground plane.
 
     Demonstrates that the first-class :data:`newton.GeoType.TRIANGLE`
     primitive routes through PhoenX with no solver-side changes, and
