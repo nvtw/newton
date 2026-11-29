@@ -351,6 +351,18 @@ def _warp_any(value: wp.bool) -> wp.bool: ...
 @wp.func_native(
     """
 #if defined(__CUDA_ARCH__)
+    return (int)__ballot_sync(0xffffffffu, value);
+#else
+    return value ? 1 : 0;
+#endif
+"""
+)
+def _warp_ballot(value: wp.bool) -> wp.int32: ...
+
+
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
     for (int offset = 16; offset > 0; offset >>= 1) {
         value += __shfl_xor_sync(0xffffffffu, value, offset);
     }
@@ -1111,6 +1123,7 @@ def make_dense_substep_kernel(
         row_cache: wp.array2d[wp.float32],
         cache_row: wp.int32,
         store_rows: wp.bool,
+        total_sweeps: wp.int32,
     ):
         """Sweep one chunk of gathered contact rows and add its velocity change to the shared and global rates.
 
@@ -1520,10 +1533,24 @@ def make_dense_substep_kernel(
                 )
         for sweep in range(sweeps):
             iteration = first_sweep + sweep
+            # Active set: between the first and the last sweep, skip the points that are apart
+            # (positive bias) and carry no normal impulse. The last sweep projects every point
+            # again, so a point that closes in still acts.
+            resting = wp.int32(0)
+            if wp.static(not patch):
+                if iteration > wp.int32(0) and iteration < total_sweeps - wp.int32(1):
+                    resting = _warp_ballot(
+                        lane < chunk_points
+                        and point_state.skip == wp.int32(0)
+                        and point_state.bias > wp.float32(0.0)
+                        and point_lam[0] == wp.float32(0.0)
+                    )
             for point_offset in range(chunk_points):
                 point = wp.int32(point_offset)
                 if (iteration & wp.int32(1)) != wp.int32(0):
                     point = chunk_points - wp.int32(1) - wp.int32(point_offset)
+                if ((resting >> point) & wp.int32(1)) != wp.int32(0):
+                    continue
                 if wp.static(patch):
                     delta_n = wp.float32(0.0)
                     entries = row_entries(shared, point, positions, dofs)
@@ -2226,6 +2253,7 @@ def make_dense_substep_kernel(
                             row_cache,
                             block * wp.int32(row_cache_slots) + chunk_index,
                             round_offset == wp.int32(0) and rounds + warm_rounds > wp.int32(1),
+                            iterations,
                         )
 
         if wp.static(relax):
