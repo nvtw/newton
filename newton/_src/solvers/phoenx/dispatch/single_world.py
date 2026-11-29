@@ -103,7 +103,7 @@ class SingleWorldDispatcher:
         if w._constraint_capacity == 0 or w._active_velocity_iterations <= 0:
             return
         direct = getattr(w, "_direct_equality_system", None)
-        if w._regular_pgs_active_this_step and w._active_velocity_iterations > 0:
+        if w._regular_pgs_active_this_step:
             _, _, _, _, relax_head, relax_fused = w._singleworld_kernels()
             for _ in range(w._active_velocity_iterations):
                 if self._island_schedule is None:
@@ -112,16 +112,14 @@ class SingleWorldDispatcher:
                 if direct is not None and direct.enabled:
                     direct.solve(use_bias=False)
                     direct.resolve_bounded_drives(idt, use_bias=False)
-        elif direct is not None and direct.enabled and w._active_velocity_iterations > 0:
+        elif direct is not None and direct.enabled:
             direct.solve(use_bias=False)
             direct.resolve_bounded_drives(idt, use_bias=False)
-        if w._active_velocity_iterations > 0:
-            w._solve_direct_contacts(use_bias=False, refresh_mobility=False)
+        w._solve_direct_contacts(use_bias=False, refresh_mobility=False)
         if w._maximal_tree_projector is not None:
             if not w._direct_tree_contacts:
                 w._maximal_tree_projector.project(use_bias=False, idt=idt)
-            if w._active_velocity_iterations > 0:
-                w._solve_maximal_articulated_contacts(use_bias=False, refresh_mobility=False)
+            w._solve_maximal_articulated_contacts(use_bias=False, refresh_mobility=False)
         if w._reduced_constraints_active_this_step:
             w._reduced_articulation.solve_constraints(w, idt, relax=True)
 

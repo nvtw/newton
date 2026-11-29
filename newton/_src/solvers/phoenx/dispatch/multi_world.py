@@ -100,37 +100,36 @@ class MultiWorldDispatcher:
             w._reduced_articulation.solve_constraints(w, idt, relax=False)
 
     def relax(self, idt: wp.float32) -> None:
-        if self._world._active_velocity_iterations <= 0:
+        w = self._world
+        if w._active_velocity_iterations <= 0:
             return
-        direct = getattr(self._world, "_direct_equality_system", None)
-        if self._world._regular_pgs_active_this_step:
-            block_world = self._world._multi_world_scheduler == "block_world" and self._world._block_world_supported()
+        direct = getattr(w, "_direct_equality_system", None)
+        if w._regular_pgs_active_this_step:
+            block_world = w._multi_world_scheduler == "block_world" and w._block_world_supported()
             if direct is not None and direct.enabled:
-                for iteration in range(self._world._active_velocity_iterations):
+                for iteration in range(w._active_velocity_iterations):
                     if block_world:
-                        self._world._relax_velocities_block_world(
+                        w._relax_velocities_block_world(
                             num_iterations=1, solve_direct=False, iteration_offset=iteration
                         )
                     else:
-                        self._world._relax_velocities(num_iterations=1, solve_direct=False, iteration_offset=iteration)
+                        w._relax_velocities(num_iterations=1, solve_direct=False, iteration_offset=iteration)
                     direct.solve(use_bias=False)
                     direct.resolve_bounded_drives(idt, use_bias=False)
             elif block_world:
-                self._world._relax_velocities_block_world()
+                w._relax_velocities_block_world()
             else:
-                self._world._relax_velocities()
-        elif direct is not None and direct.enabled and self._world._active_velocity_iterations > 0:
+                w._relax_velocities()
+        elif direct is not None and direct.enabled:
             direct.solve(use_bias=False)
             direct.resolve_bounded_drives(idt, use_bias=False)
-        if self._world._active_velocity_iterations > 0:
-            self._world._solve_direct_contacts(use_bias=False, refresh_mobility=False)
-        if self._world._maximal_tree_projector is not None:
-            if not self._world._direct_tree_contacts:
-                self._world._maximal_tree_projector.project(use_bias=False, idt=idt)
-            if self._world._active_velocity_iterations > 0:
-                self._world._solve_maximal_articulated_contacts(use_bias=False, refresh_mobility=False)
-        if self._world._reduced_constraints_active_this_step:
-            self._world._reduced_articulation.solve_constraints(self._world, idt, relax=True)
+        w._solve_direct_contacts(use_bias=False, refresh_mobility=False)
+        if w._maximal_tree_projector is not None:
+            if not w._direct_tree_contacts:
+                w._maximal_tree_projector.project(use_bias=False, idt=idt)
+            w._solve_maximal_articulated_contacts(use_bias=False, refresh_mobility=False)
+        if w._reduced_constraints_active_this_step:
+            w._reduced_articulation.solve_constraints(w, idt, relax=True)
 
 
 __all__ = ["MultiWorldDispatcher"]
