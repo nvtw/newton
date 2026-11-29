@@ -53,6 +53,7 @@ class MultiWorldDispatcher:
                 direct.prepare_and_factor(idt)
         if w._regular_pgs_active_this_step:
             block_world = w._multi_world_scheduler == "block_world" and w._block_world_supported()
+            solve_main = w._solve_main_block_world if block_world else w._solve_main
             direct_enabled = direct is not None and direct.enabled
             if direct_enabled or w.temporal_iterations:
                 # Prepare once, then run the biased sweeps one at a time: exact
@@ -60,10 +61,7 @@ class MultiWorldDispatcher:
                 # contact substep.
                 if direct_enabled and not w._combine_direct_prepare_projection:
                     direct.solve(use_bias=False)
-                if block_world:
-                    w._solve_main_block_world(num_iterations=0, solve_direct=False)
-                else:
-                    w._solve_main(num_iterations=0, solve_direct=False)
+                solve_main(num_iterations=0, solve_direct=False)
                 if direct_enabled:
                     if overlap_factor:
                         direct.wait_factor()
@@ -84,10 +82,8 @@ class MultiWorldDispatcher:
                     if direct_enabled:
                         w._project_direct_after_sweep(direct, iteration, idt, after_idle_sweep=idle_skip)
                     w._temporal_close_sweep(iteration)
-            elif block_world:
-                w._solve_main_block_world()
             else:
-                w._solve_main()
+                solve_main()
         elif direct is not None and direct.enabled:
             w._warm_start_owned_contacts()
             direct.solve(use_bias=True)
@@ -101,20 +97,14 @@ class MultiWorldDispatcher:
         direct = getattr(w, "_direct_equality_system", None)
         if w._regular_pgs_active_this_step:
             block_world = w._multi_world_scheduler == "block_world" and w._block_world_supported()
+            relax_velocities = w._relax_velocities_block_world if block_world else w._relax_velocities
             if direct is not None and direct.enabled:
                 for iteration in range(w._active_velocity_iterations):
-                    if block_world:
-                        w._relax_velocities_block_world(
-                            num_iterations=1, solve_direct=False, iteration_offset=iteration
-                        )
-                    else:
-                        w._relax_velocities(num_iterations=1, solve_direct=False, iteration_offset=iteration)
+                    relax_velocities(num_iterations=1, solve_direct=False, iteration_offset=iteration)
                     direct.solve(use_bias=False)
                     direct.resolve_bounded_drives(idt, use_bias=False)
-            elif block_world:
-                w._relax_velocities_block_world()
             else:
-                w._relax_velocities()
+                relax_velocities()
         elif direct is not None and direct.enabled:
             direct.solve(use_bias=False)
             direct.resolve_bounded_drives(idt, use_bias=False)

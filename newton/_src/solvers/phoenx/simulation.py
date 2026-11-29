@@ -5638,8 +5638,6 @@ class PhoenXWorld:
         idt = wp.float32(1.0 / self.substep_dt)
         contact_views = self._active_contact_views()
         cached_prepare = self._prepare_multi_world_contacts(idt)
-        direct = getattr(self, "_direct_equality_system", None)
-        direct_enabled = direct is not None and direct.enabled
         for fixed_tpw in self._fast_tail_auto_fixed_choices():
             kernel = get_fast_tail_kernel(
                 kind="prepare_plus_iterate",
@@ -5677,8 +5675,7 @@ class PhoenXWorld:
                 ],
                 device=self.device,
             )
-        if direct_enabled and solve_direct:
-            direct.solve(use_bias=True)
+        self._solve_direct_after_sweeps(solve_direct, use_bias=True)
 
     def _iterate_main(self, iteration: int, *, sweep: int | None = None) -> None:
         """Run one biased multi-world inequality sweep; ``sweep`` as in :meth:`_iterate_main_block_world`."""
@@ -5715,8 +5712,6 @@ class PhoenXWorld:
             return
         idt = wp.float32(1.0 / self.substep_dt)
         contact_views = self._active_contact_views()
-        direct = getattr(self, "_direct_equality_system", None)
-        direct_enabled = direct is not None and direct.enabled
         for fixed_tpw in self._fast_tail_auto_fixed_choices():
             kernel = get_fast_tail_kernel(
                 kind="relax",
@@ -5730,8 +5725,13 @@ class PhoenXWorld:
                 launch_tpw_bound=fixed_tpw if fixed_tpw > 0 else self._tpw_launch_bound,
                 iteration_offset=iteration_offset,
             )
-        if direct_enabled and solve_direct:
-            direct.solve(use_bias=False)
+        self._solve_direct_after_sweeps(solve_direct, use_bias=False)
+
+    def _solve_direct_after_sweeps(self, solve_direct: bool, *, use_bias: bool) -> None:
+        """Project the direct equality system after a multi-world sweep phase when requested."""
+        direct = getattr(self, "_direct_equality_system", None)
+        if solve_direct and direct is not None and direct.enabled:
+            direct.solve(use_bias=use_bias)
 
     def _parse_multi_world_scheduler_policy(self, policy: str) -> tuple[str, int]:
         """Normalize a construction-time multi-world scheduler policy."""
@@ -5828,6 +5828,12 @@ class PhoenXWorld:
             raise ValueError(f"block_world block_dim must be one of (32, 64, 128), got {block_dim}")
         return block_dim
 
+    def _block_world_dim(self, block_dim: int | None) -> int:
+        """Check that the block-world scheduler can run this scene and resolve its block size."""
+        if not self._block_world_supported():
+            raise NotImplementedError("block-world scheduler currently supports rigid multi-world scenes only")
+        return self._validate_block_world_dim(self._multi_world_block_dim if block_dim is None else block_dim)
+
     def _solve_main_block_world(
         self,
         block_dim: int | None = None,
@@ -5838,13 +5844,9 @@ class PhoenXWorld:
         """Run the block-world prepare and biased iterate phase."""
         if self._constraint_capacity == 0:
             return
-        if not self._block_world_supported():
-            raise NotImplementedError("block-world scheduler currently supports rigid multi-world scenes only")
-        block_dim = self._validate_block_world_dim(self._multi_world_block_dim if block_dim is None else block_dim)
+        block_dim = self._block_world_dim(block_dim)
         contact_views = self._active_contact_views()
         cached_prepare = self._prepare_multi_world_contacts(wp.float32(1.0 / self.substep_dt))
-        direct = getattr(self, "_direct_equality_system", None)
-        direct_enabled = direct is not None and direct.enabled
         kernel = get_block_world_kernel(
             kind="prepare_plus_iterate",
             **self._block_world_kernel_flags(
@@ -5878,8 +5880,7 @@ class PhoenXWorld:
             ],
             device=self.device,
         )
-        if direct_enabled and solve_direct:
-            direct.solve(use_bias=True)
+        self._solve_direct_after_sweeps(solve_direct, use_bias=True)
 
     def _iterate_main_block_world(
         self, iteration: int, block_dim: int | None = None, *, sweep: int | None = None
@@ -5891,14 +5892,32 @@ class PhoenXWorld:
         """
         if self._constraint_capacity == 0:
             return
-        if not self._block_world_supported():
-            raise NotImplementedError("block-world scheduler currently supports rigid multi-world scenes only")
-        block_dim = self._validate_block_world_dim(self._multi_world_block_dim if block_dim is None else block_dim)
-        kernel = get_block_world_kernel(
-            kind="iterate",
-            **self._block_world_kernel_flags(block_dim),
-        )
+        block_dim = self._block_world_dim(block_dim)
         self._sweep_idle_begin(sweep)
+        self._launch_block_world_iter("iterate", block_dim, 1, iteration, sweep)
+        self._sweep_idle_done(sweep)
+
+    def _relax_velocities_block_world(
+        self,
+        block_dim: int | None = None,
+        *,
+        num_iterations: int | None = None,
+        solve_direct: bool = True,
+        iteration_offset: int = 0,
+    ) -> None:
+        """Run the block-world bias-off iterate phase."""
+        if self._constraint_capacity == 0 or self._active_velocity_iterations <= 0:
+            return
+        block_dim = self._block_world_dim(block_dim)
+        num_iterations = self._active_velocity_iterations if num_iterations is None else num_iterations
+        self._launch_block_world_iter("relax", block_dim, num_iterations, iteration_offset, None)
+        self._solve_direct_after_sweeps(solve_direct, use_bias=False)
+
+    def _launch_block_world_iter(
+        self, kind: str, block_dim: int, num_iterations: int, iteration_offset: int, sweep: int | None
+    ) -> None:
+        """Launch a block-world iterate or relax kernel running ``num_iterations`` sweeps."""
+        kernel = get_block_world_kernel(kind=kind, **self._block_world_kernel_flags(block_dim))
         wp.launch(
             kernel,
             dim=self._block_world_launch_dim(block_dim),
@@ -5917,8 +5936,8 @@ class PhoenXWorld:
                 self._world_num_colors,
                 self._contact_container,
                 self._active_contact_views(),
-                wp.int32(1),
-                wp.int32(iteration),
+                wp.int32(num_iterations),
+                wp.int32(iteration_offset),
                 wp.int32(self._partition_count),
                 wp.int32(self.num_joints),
                 self._joint_pgs_enabled,
@@ -5927,59 +5946,6 @@ class PhoenXWorld:
             ],
             device=self.device,
         )
-        self._sweep_idle_done(sweep)
-
-    def _relax_velocities_block_world(
-        self,
-        block_dim: int | None = None,
-        *,
-        num_iterations: int | None = None,
-        solve_direct: bool = True,
-        iteration_offset: int = 0,
-    ) -> None:
-        """Run the block-world bias-off iterate phase."""
-        if self._constraint_capacity == 0 or self._active_velocity_iterations <= 0:
-            return
-        if not self._block_world_supported():
-            raise NotImplementedError("block-world scheduler currently supports rigid multi-world scenes only")
-        block_dim = self._validate_block_world_dim(self._multi_world_block_dim if block_dim is None else block_dim)
-        contact_views = self._active_contact_views()
-        direct = getattr(self, "_direct_equality_system", None)
-        direct_enabled = direct is not None and direct.enabled
-        kernel = get_block_world_kernel(
-            kind="relax",
-            **self._block_world_kernel_flags(block_dim),
-        )
-        wp.launch(
-            kernel,
-            dim=self._block_world_launch_dim(block_dim),
-            block_dim=block_dim,
-            inputs=[
-                self.constraints,
-                self._contact_cols,
-                self.bodies,
-                self._particles_or_sentinel(),
-                wp.int32(self.num_bodies),
-                wp.float32(1.0 / self.substep_dt),
-                wp.float32(self.sor_boost),
-                self._world_element_ids_by_color,
-                self._world_color_starts,
-                self._world_csr_offsets,
-                self._world_num_colors,
-                self._contact_container,
-                contact_views,
-                wp.int32(self._active_velocity_iterations if num_iterations is None else num_iterations),
-                wp.int32(iteration_offset),
-                wp.int32(self._partition_count),
-                wp.int32(self.num_joints),
-                self._joint_pgs_enabled,
-                self._copy_state,
-                *self._sweep_idle_inputs(None),
-            ],
-            device=self.device,
-        )
-        if direct_enabled and solve_direct:
-            direct.solve(use_bias=False)
 
     # Single-world dispatch over the global colour CSR.
 
