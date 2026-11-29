@@ -245,9 +245,9 @@ class TestTemporalLayouts(unittest.TestCase):
                     name = "_iterate_main_block_world" if scheduler == "block_world" else "_iterate_main"
                     original = getattr(world, name)
 
-                    def record(iteration, *args, original=original, orders=orders):
+                    def record(iteration, *args, original=original, orders=orders, **kwargs):
                         orders.append(iteration)
-                        return original(iteration, *args)
+                        return original(iteration, *args, **kwargs)
 
                     state, control = model.state(), model.control()
                     contacts = model._collision_pipeline.contacts()
