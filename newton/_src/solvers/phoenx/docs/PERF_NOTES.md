@@ -779,8 +779,10 @@ instructions per scheduler cycle, memory throughput a few percent.
 | `5c36a979b` | Direct-equality apply and bias gathers on 8 lanes per body, 16 bodies per block (was one 32-lane tile per body, 33% occupancy) | descriptor apply 11.0 -> 1.5 ms, G1 1024 +6.4% |
 | `bf501ae50` | All biased contact-space sweeps of a substep in one launch (rows stay in shared memory, one tree pass at the end) | G1 1024 +9% |
 | `0abb74e7a` | Post-sweep tree refactor and mobility only for trees whose generalized mass changed | G1 1024 +3.9% |
+| `fb783f27d` | Effective masses from the Delassus diagonal blocks (refresh pass removed for direct tree contacts) | G1 1024 +3.6% |
+| `53dbc1b42` | Contact-space sweep on one warp per tree (two per block), wrenches applied in a separate tree pass | G1 1024 +9.8%, H1 +5%, Anymal +7% |
 
-G1 4096: 11.5k -> 31.9k env-steps/s (513.5 ms per frame); G1 512 from
+G1 4096: 11.5k -> 35.6k env-steps/s (460.8 ms per frame); G1 512 from
 4.3k. Same harness, 1024 worlds, pre-session code against `0abb74e7a`:
 G1 837.4 -> 142.4 ms, H1 477.4 -> 73.1 ms, Anymal (`anymal_rl`)
 276-457 -> 43.6 ms. Quality over 90 frames at 256 worlds (root height, drift, speeds,
@@ -798,6 +800,10 @@ Measured and not kept:
 | Bottle bed: 6 merged island warps per block instead of 4 | bed 3 46-48 -> 53-57 ms |
 | Delassus entries filled row-wise per lane (mapped wrench per slot, coalesced column stores) | rebuild 11.8 -> 12.5 ms |
 | Contact-space final tree pass in its own kernel (sweep 31.3 -> 25.9 ms) | frame unchanged (142.4 vs 142.9 ms) |
+| Direct-equality matrix assembly from per-row endpoint responses (precomputed `M^-1 J^T`) | assembly + precompute 5.7 ms, unchanged |
+| Delassus prepare on one warp per tree (two trees per block) | 12.31 -> 12.36 ms |
+| `launch_bounds` 12 / 16 blocks per SM on the one-warp contact-space sweep | 12.5 -> 18.7 / 24.2 ms |
+| One-warp-per-mechanism panel factor (native, padded shared tiles, 2x4 register-blocked GEMM, split triangular solve) instead of MathDx | 3.26 -> 4.15-4.36 ms per launch (G1 1024); 111k warp instructions per mechanism, the serial Cholesky / solve / load chains dominate on one warp |
 
 Remaining at G1 4096 (eager kernel sums, 623 ms): contact-space sweep
 156 ms, direct-equality cooperative factor 103 ms (MathDx potrf/gemm/trsm
