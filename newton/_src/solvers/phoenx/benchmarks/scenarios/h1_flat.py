@@ -45,6 +45,9 @@ def build(
     # and MuJoCo maps them to solref, so authored springs would give each solver
     # a different scene.
     h1.default_shape_cfg.mu = 0.75
+    # No speculative contact gap, as in the PhoenX RL environments: every solver of
+    # this scene solves the same touching Newton contacts.
+    h1.rigid_gap = 0.0
 
     asset_path = newton.utils.download_asset("unitree_h1")
     asset_file = str(asset_path / "usd_structured" / "h1.usda")
@@ -61,7 +64,8 @@ def build(
 
     builder = newton.ModelBuilder()
     builder.replicate(h1, num_worlds)
-    # Default (rigid) ground material, like the robot above.
+    # Default (rigid) ground material and no gap, like the robot above.
+    builder.rigid_gap = 0.0
     builder.add_ground_plane()
 
     model = builder.finalize()
@@ -87,6 +91,8 @@ def build(
     elif solver_name == "mujoco":
         solver = newton.solvers.SolverMuJoCo(
             model,
+            # The Newton contacts every solver of this scene receives.
+            use_mujoco_contacts=False,
             iterations=solver_iterations,
             ls_iterations=50,
             njmax=100,
