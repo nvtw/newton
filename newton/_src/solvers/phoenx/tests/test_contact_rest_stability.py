@@ -506,7 +506,8 @@ class TestSealedCartonStack(unittest.TestCase):
             control.joint_target_q.assign(targets)
             bodies = wp.array(np.asarray(groups)[:, :5], dtype=int)
             joint_ids = wp.full((2, 4), -1, dtype=int)
-            requests = wp.ones(2, dtype=int)
+            # One pending station request per case, holding the case index.
+            requests = wp.array([0, 1], dtype=int)
             sealed = wp.zeros(2, dtype=int)
             hinge_ids = wp.array(np.asarray(hinges).reshape(2, 4), dtype=int)
             wp.launch(
