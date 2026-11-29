@@ -1040,6 +1040,252 @@ def _make_sparse_warp_solve_kernel(max_rows: int, rhs_count: int = 1):
     return solve
 
 
+@functools.cache
+def _make_streamed_factor_kernel(masked: bool):
+    """Factor 16-wide panel mechanisms on one warp each, four warps per block.
+
+    The cooperative MathDx factor runs one mechanism per one-warp block, so an
+    SM holds only 16 mechanisms. Here each warp streams its mechanism's stored
+    panels from global memory in the order of the cooperative factor: lane
+    ``l`` keeps row ``l % 16`` and columns ``8 (l / 16) .. 8 (l / 16) + 7`` of
+    the panel being updated in registers, and every product ``L_a L_b^T``
+    stages ``L_b`` in padded shared rows. The diagonal block is factored in
+    shared memory (padded rows and columns as identity, like the cooperative
+    factor), its upper triangle cleared, and each panel below solves its
+    rows against it on one lane per row; rows past the dimension stay zero.
+    """
+    snippet = f"""
+#if defined(__CUDA_ARCH__)
+    constexpr int B = 16;
+    constexpr int S = B + 1;
+    constexpr int P = B * B;
+    constexpr int W = {SPARSE_WARP_SOLVE_WARPS};
+    constexpr int T = B + 4;
+    __shared__ __align__(16) float right_all[W][B * T];
+    __shared__ float diagonal_all[W][B * S];
+    __shared__ float panel_all[W][B * S];
+    __shared__ float inverse_all[W][B];
+    const int warp = (threadIdx.x >> 5) % W;
+    // right[t * T + c] holds L_b[c][t]: a lane reads its eight columns with two vector loads.
+    float* right = right_all[warp];
+    float* diagonal = diagonal_all[warp];
+    float* panel = panel_all[warp];
+    float* inverse_diagonal = inverse_all[warp];
+    const float* source = matrix.data;
+    float* target = factor.data;
+    const int r = lane & 15;
+    const int h = lane >> 4;
+    float acc[8];
+    for (int tile = 0; tile < tiles; ++tile) {{
+        const int slot = adjacency + tile;
+        const int diagonal_panel = panel_index.data[table_offset + tile * tiles + tile];
+        {{
+            const float4* a = reinterpret_cast<const float4*>(source + diagonal_panel * P + r * B + h * 8);
+            const float4 x = a[0];
+            const float4 y = a[1];
+            acc[0] = x.x; acc[1] = x.y; acc[2] = x.z; acc[3] = x.w;
+            acc[4] = y.x; acc[5] = y.y; acc[6] = y.z; acc[7] = y.w;
+        }}
+        // A_kk - sum_j L_kj L_kj^T.
+        const int forward_end = forward_start.data[slot + 1];
+        for (int entry = forward_start.data[slot]; entry < forward_end; ++entry) {{
+            const float4* a = reinterpret_cast<const float4*>(target + forward_panel.data[entry] * P + r * B);
+            float left[B];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {{
+                const float4 v = a[q];
+                left[4 * q] = v.x; left[4 * q + 1] = v.y; left[4 * q + 2] = v.z; left[4 * q + 3] = v.w;
+            }}
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 8; ++i) right[(h * 8 + i) * T + r] = left[h * 8 + i];
+            __syncwarp();
+#pragma unroll
+            for (int t = 0; t < B; ++t) {{
+                const float4 u = *reinterpret_cast<const float4*>(right + t * T + h * 8);
+                const float4 v = *reinterpret_cast<const float4*>(right + t * T + h * 8 + 4);
+                acc[0] -= left[t] * u.x; acc[1] -= left[t] * u.y; acc[2] -= left[t] * u.z; acc[3] -= left[t] * u.w;
+                acc[4] -= left[t] * v.x; acc[5] -= left[t] * v.y; acc[6] -= left[t] * v.z; acc[7] -= left[t] * v.w;
+            }}
+        }}
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {{
+            const int c = h * 8 + i;
+            const bool inside = tile * B + r < dimension && tile * B + c < dimension;
+            diagonal[r * S + c] = inside ? acc[i] : (r == c ? 1.0f : 0.0f);
+        }}
+        __syncwarp();
+        // Right-looking Cholesky in registers: lane l holds row l % 16 (both halves
+        // redundantly) and receives each pivot column by shuffles.
+        float d[B];
+#pragma unroll
+        for (int c = 0; c < B; ++c) d[c] = diagonal[r * S + c];
+#pragma unroll
+        for (int j = 0; j < B; ++j) {{
+            const float pivot = sqrtf(__shfl_sync(0xffffffffu, d[j], j));
+            const float inverse = 1.0f / pivot;
+            d[j] = r > j ? d[j] * inverse : (r == j ? pivot : 0.0f);
+            if (lane == j) inverse_diagonal[j] = inverse;
+#pragma unroll
+            for (int c = j + 1; c < B; ++c) {{
+                const float lower = __shfl_sync(0xffffffffu, d[j], c);
+                if (r >= c) d[c] -= d[j] * lower;
+            }}
+        }}
+        __syncwarp();
+#pragma unroll
+        for (int c = 0; c < B; ++c) {{
+            if (c > r) d[c] = 0.0f;
+            if (h == 0) diagonal[r * S + c] = d[c];
+        }}
+        {{
+            float4* a = reinterpret_cast<float4*>(target + diagonal_panel * P + r * B + h * 8);
+            float out[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) out[i] = h == 0 ? d[i] : d[8 + i];
+            a[0] = make_float4(out[0], out[1], out[2], out[3]);
+            a[1] = make_float4(out[4], out[5], out[6], out[7]);
+        }}
+        __syncwarp();
+        // Panels below: L_ik = (A_ik - sum_j L_ij L_kj^T) L_kk^-T.
+        const int backward_end = backward_start.data[slot + 1];
+        for (int entry = backward_start.data[slot]; entry < backward_end; ++entry) {{
+            const int below_tile = backward_tile.data[entry];
+            const int below_panel = backward_panel.data[entry];
+            {{
+                const float4* a = reinterpret_cast<const float4*>(source + below_panel * P + r * B + h * 8);
+                const float4 x = a[0];
+                const float4 y = a[1];
+                acc[0] = x.x; acc[1] = x.y; acc[2] = x.z; acc[3] = x.w;
+                acc[4] = y.x; acc[5] = y.y; acc[6] = y.z; acc[7] = y.w;
+            }}
+            const int update_end = offdiag_update_start.data[entry + 1];
+            for (int update = offdiag_update_start.data[entry]; update < update_end; ++update) {{
+                const float4* b = reinterpret_cast<const float4*>(target + offdiag_update_right.data[update] * P + r * B + h * 8);
+                const float4 x = b[0];
+                const float4 y = b[1];
+                const float4* a = reinterpret_cast<const float4*>(target + offdiag_update_left.data[update] * P + r * B);
+                float left[B];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {{
+                    const float4 v = a[q];
+                    left[4 * q] = v.x; left[4 * q + 1] = v.y; left[4 * q + 2] = v.z; left[4 * q + 3] = v.w;
+                }}
+                __syncwarp();
+                right[(h * 8 + 0) * T + r] = x.x; right[(h * 8 + 1) * T + r] = x.y;
+                right[(h * 8 + 2) * T + r] = x.z; right[(h * 8 + 3) * T + r] = x.w;
+                right[(h * 8 + 4) * T + r] = y.x; right[(h * 8 + 5) * T + r] = y.y;
+                right[(h * 8 + 6) * T + r] = y.z; right[(h * 8 + 7) * T + r] = y.w;
+                __syncwarp();
+#pragma unroll
+                for (int t = 0; t < B; ++t) {{
+                    const float4 u = *reinterpret_cast<const float4*>(right + t * T + h * 8);
+                    const float4 v = *reinterpret_cast<const float4*>(right + t * T + h * 8 + 4);
+                    acc[0] -= left[t] * u.x; acc[1] -= left[t] * u.y; acc[2] -= left[t] * u.z; acc[3] -= left[t] * u.w;
+                    acc[4] -= left[t] * v.x; acc[5] -= left[t] * v.y; acc[6] -= left[t] * v.z; acc[7] -= left[t] * v.w;
+                }}
+            }}
+            __syncwarp();
+            {{
+                float* row = panel + r * S + h * 8;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) row[i] = acc[i];
+            }}
+            __syncwarp();
+            if (h == 0) {{
+                const bool valid = below_tile * B + r < dimension;
+                // Column by column: each solved entry updates the later ones, so the
+                // dependent chain is one multiply and one multiply-add per column.
+                float x[B];
+#pragma unroll
+                for (int c = 0; c < B; ++c) x[c] = panel[r * S + c];
+#pragma unroll
+                for (int c = 0; c < B; ++c) {{
+                    x[c] *= inverse_diagonal[c];
+#pragma unroll
+                    for (int later = c + 1; later < B; ++later) x[later] -= diagonal[later * S + c] * x[c];
+                }}
+                float4* a = reinterpret_cast<float4*>(target + below_panel * P + r * B);
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    a[q] = valid ? make_float4(x[4 * q], x[4 * q + 1], x[4 * q + 2], x[4 * q + 3])
+                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }}
+            __syncwarp();
+        }}
+        __syncwarp();
+    }}
+#endif
+"""
+
+    @wp.func_native(snippet)
+    def streamed_factor(
+        matrix: wp.array[wp.float32],
+        factor: wp.array[wp.float32],
+        panel_index: wp.array[wp.int32],
+        forward_start: wp.array[wp.int32],
+        forward_panel: wp.array[wp.int32],
+        backward_start: wp.array[wp.int32],
+        backward_tile: wp.array[wp.int32],
+        backward_panel: wp.array[wp.int32],
+        offdiag_update_start: wp.array[wp.int32],
+        offdiag_update_left: wp.array[wp.int32],
+        offdiag_update_right: wp.array[wp.int32],
+        table_offset: wp.int32,
+        adjacency: wp.int32,
+        tiles: wp.int32,
+        dimension: wp.int32,
+        lane: wp.int32,
+    ): ...
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def factor_streamed(
+        mechanisms: wp.array[wp.int32],
+        mechanism_dirty: wp.array[wp.int32],
+        dimensions: wp.array[wp.int32],
+        panel_table_offset: wp.array[wp.int32],
+        tile_counts: wp.array[wp.int32],
+        panel_index: wp.array[wp.int32],
+        tile_adjacency_offset: wp.array[wp.int32],
+        forward_start: wp.array[wp.int32],
+        forward_panel: wp.array[wp.int32],
+        backward_start: wp.array[wp.int32],
+        backward_tile: wp.array[wp.int32],
+        backward_panel: wp.array[wp.int32],
+        offdiag_update_start: wp.array[wp.int32],
+        offdiag_update_left: wp.array[wp.int32],
+        offdiag_update_right: wp.array[wp.int32],
+        matrix: wp.array[wp.float32],
+        factor: wp.array[wp.float32],
+    ):
+        tid = wp.tid()
+        mechanism = mechanisms[tid >> wp.int32(5)]
+        if wp.static(masked):
+            if mechanism_dirty[mechanism] == 0:
+                return
+        streamed_factor(
+            matrix,
+            factor,
+            panel_index,
+            forward_start,
+            forward_panel,
+            backward_start,
+            backward_tile,
+            backward_panel,
+            offdiag_update_start,
+            offdiag_update_left,
+            offdiag_update_right,
+            panel_table_offset[mechanism],
+            tile_adjacency_offset[mechanism],
+            tile_counts[mechanism],
+            dimensions[mechanism],
+            tid & wp.int32(31),
+        )
+
+    return factor_streamed
+
+
 def _make_cooperative_solve_kernel(block_size: int):
     tile_elements = block_size * block_size
 
@@ -1805,11 +2051,17 @@ class FixedPatternPanelLLT:
             else np.empty(0, dtype=np.int32)
         )
         self.subgroup_factor_mechanism = wp.array(subgroup_factor_mechanisms, dtype=wp.int32, device=self.device)
-        self._tile_factor_mechanism = wp.array(
-            np.setdiff1d(cooperative_factor_mechanisms, subgroup_factor_mechanisms, assume_unique=True),
-            dtype=wp.int32,
-            device=self.device,
+        tile_factor_mechanisms = np.setdiff1d(
+            cooperative_factor_mechanisms, subgroup_factor_mechanisms, assume_unique=True
         )
+        # Multi-panel 16-wide mechanisms factor on one warp each, four per block.
+        streamed = (
+            (np.asarray(self.symbolic.tile_counts, dtype=np.int32)[tile_factor_mechanisms] > 1)
+            & (block_size == 16)
+            & self.device.is_cuda
+        )
+        self._streamed_factor_mechanism = wp.array(tile_factor_mechanisms[streamed], dtype=wp.int32, device=self.device)
+        self._tile_factor_mechanism = wp.array(tile_factor_mechanisms[~streamed], dtype=wp.int32, device=self.device)
         # When both use the same task order, solves read the factor kernel's
         # packed lower triangles, about half the bytes of full panels.
         self.subgroup_packed = subgroup_mechanisms.size > 0 and np.array_equal(
@@ -1955,6 +2207,32 @@ class FixedPatternPanelLLT:
                     wp.bool(self._write_subgroup_panels or self._grouped_rhs_factor_required),
                 ],
                 block_dim=128,
+                device=self.device,
+            )
+        if self._streamed_factor_mechanism.size > 0:
+            wp.launch(
+                _make_streamed_factor_kernel(self._masked_cooperative_factor),
+                dim=self._streamed_factor_mechanism.size * 32,
+                inputs=[
+                    self._streamed_factor_mechanism,
+                    self.mechanism_dirty,
+                    self.dimension,
+                    self.panel_table_offset,
+                    self.tile_count,
+                    self.panel_index,
+                    self.tile_adjacency_offset,
+                    self.forward_start,
+                    self.forward_panel,
+                    self.backward_start,
+                    self.backward_tile,
+                    self.backward_panel,
+                    self.offdiag_update_start,
+                    self.offdiag_update_left,
+                    self.offdiag_update_right,
+                    self.matrix,
+                    self.factor,
+                ],
+                block_dim=32 * SPARSE_WARP_SOLVE_WARPS,
                 device=self.device,
             )
         factor_mechanisms = [self._tile_factor_mechanism]

@@ -18,6 +18,7 @@ def _factor_storage(panel: FixedPatternPanelLLT, subgroup: bool, rhs: wp.array) 
     if not subgroup:
         # Reference: tile factor and full-panel subgroup solves.
         panel._tile_factor_mechanism = panel.cooperative_factor_mechanism
+        panel._streamed_factor_mechanism = wp.zeros(0, dtype=wp.int32, device=device)
         panel.subgroup_factor_mechanism = wp.zeros(0, dtype=wp.int32, device=device)
         panel.subgroup_packed = False
         panel._solve_subgroup = _make_subgroup_solve_kernel(panel.block_size)
