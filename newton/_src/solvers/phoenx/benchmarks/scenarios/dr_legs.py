@@ -66,6 +66,7 @@ def build(
     armature: float = 0.001,
     step_layout: str = "multi_world",
     prepare_refresh_stride: int | str = "auto",
+    joint_mode: str = "maximal_direct",
 ) -> SceneHandle:
     """Build a DR-Legs-on-ground PhoenX scene."""
     if solver_name != "phoenx":
@@ -128,6 +129,7 @@ def build(
         velocity_iterations=velocity_iterations,
         step_layout=step_layout,
         prepare_refresh_stride=prepare_refresh_stride,
+        joint_mode=joint_mode,
     )
 
     state_0 = model.state()
