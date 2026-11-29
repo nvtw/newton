@@ -83,9 +83,10 @@ def build(
         friction=1e-5,
         armature=armature,
     )
-    dr_legs.default_shape_cfg.ke = 2.0e3
-    dr_legs.default_shape_cfg.kd = 1.0e2
-    dr_legs.default_shape_cfg.kf = 1.0e3
+    # Default (rigid) contact material: PhoenX maximal joint modes honor authored
+    # shape ke/kd as a literal contact spring, reduced mode and Steel ignore them,
+    # and MuJoCo maps them to solref, so authored springs would give each solver
+    # a different scene.
     dr_legs.default_shape_cfg.mu = 0.75
 
     # Pinned like example_robot_dr_legs_phoenx: newer revisions renamed the USD prims.
@@ -116,8 +117,7 @@ def build(
 
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(dr_legs, num_worlds)
-    builder.default_shape_cfg.ke = 1.0e3
-    builder.default_shape_cfg.kd = 1.0e2
+    # Default (rigid) ground material, like the robot above.
     builder.add_ground_plane()
 
     model = builder.finalize()

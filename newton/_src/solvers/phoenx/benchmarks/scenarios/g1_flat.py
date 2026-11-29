@@ -35,16 +35,18 @@ def build(
     prepare_refresh_stride: int | str = "auto",
 ) -> SceneHandle:
     """Build a G1-on-ground scene with ``num_worlds`` replicated
-    humanoids driven by ``solver_name`` ('phoenx' or 'mujoco')."""
+    humanoids driven by ``solver_name`` ('phoenx', 'mujoco', 'steel' or
+    'steel_colored')."""
     mem_before = _gpu_used_bytes()
 
     g1 = newton.ModelBuilder()
     if solver_name == "mujoco":
         newton.solvers.SolverMuJoCo.register_custom_attributes(g1)
     g1.default_joint_cfg = newton.ModelBuilder.JointDofConfig(limit_ke=1.0e3, limit_kd=1.0e1, friction=1e-5)
-    g1.default_shape_cfg.ke = 1.0e3
-    g1.default_shape_cfg.kd = 2.0e2
-    g1.default_shape_cfg.kf = 1.0e3
+    # Default (rigid) contact material: PhoenX maximal joint modes honor authored
+    # shape ke/kd as a literal contact spring, reduced mode and Steel ignore them,
+    # and MuJoCo maps them to solref, so authored springs would give each solver
+    # a different scene.
     g1.default_shape_cfg.mu = 0.75
 
     asset_path = newton.utils.download_asset("unitree_g1")
@@ -64,8 +66,7 @@ def build(
 
     builder = newton.ModelBuilder()
     builder.replicate(g1, num_worlds)
-    builder.default_shape_cfg.ke = 1.0e3
-    builder.default_shape_cfg.kd = 2.0e2
+    # Default (rigid) ground material, like the robot above.
     builder.add_ground_plane()
 
     model = builder.finalize()
@@ -100,6 +101,16 @@ def build(
             impratio=100,
             iterations=solver_iterations,
             ls_iterations=50,
+        )
+        outer_steps = substeps
+        call_dt = frame_dt / substeps
+    elif solver_name in ("steel", "steel_colored"):
+        # Same outer loop as the others: one SolverSteel step per substep.
+        solver = newton.solvers.SolverSteel(
+            model,
+            solve_mode="colored" if solver_name == "steel_colored" else "serial",
+            articulated_contact_response="propagation" if solver_name == "steel_colored" else "immediate",
+            iterations=solver_iterations,
         )
         outer_steps = substeps
         call_dt = frame_dt / substeps
