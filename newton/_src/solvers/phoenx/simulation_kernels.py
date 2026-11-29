@@ -870,6 +870,17 @@ def get_per_world_greedy_coloring_kernel(
 # Multi-world fast-tail kernels.
 
 
+def _lean_contact_prepare_func(*, patch_friction: bool, has_soft_contact_pd: bool):
+    """Select the lean (no mass splitting, unpacked) contact prepare function."""
+    if patch_friction:
+        if has_soft_contact_pd:
+            return contact_prepare_for_iteration_patch_lean
+        return contact_prepare_for_iteration_patch_lean_no_soft_pd
+    if has_soft_contact_pd:
+        return contact_prepare_for_iteration_lean
+    return contact_prepare_for_iteration_lean_no_soft_pd
+
+
 @functools.cache
 def _make_multiworld_rigid_prepare_dispatch_func(
     *,
@@ -883,6 +894,13 @@ def _make_multiworld_rigid_prepare_dispatch_func(
     direct_regular_colors: bool = False,
 ):
     """Generated rigid multi-world prepare dispatch."""
+
+    if cached_prepare:
+        prepare_func = contact_cached_warmstart_lean
+    else:
+        prepare_func = _lean_contact_prepare_func(
+            patch_friction=patch_friction, has_soft_contact_pd=has_soft_contact_pd
+        )
 
     @wp.func
     def _dispatch_prepare_joint(
@@ -923,72 +941,18 @@ def _make_multiworld_rigid_prepare_dispatch_func(
         t0 = wp.uint64(0)
         if wp.static(enable_column_timers):
             t0 = read_global_timer_ns()
-        if wp.static(cached_prepare):
-            contact_cached_warmstart_lean(
-                contact_cols,
-                local_cid,
-                bodies,
-                particles,
-                num_bodies,
-                idt,
-                cc,
-                contacts,
-                copy_state,
-                wp.int32(0),
-            )
-        else:
-            if wp.static(patch_friction and has_soft_contact_pd):
-                contact_prepare_for_iteration_patch_lean(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    copy_state,
-                    wp.int32(0),
-                )
-            elif wp.static(patch_friction):
-                contact_prepare_for_iteration_patch_lean_no_soft_pd(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    copy_state,
-                    wp.int32(0),
-                )
-            elif wp.static(has_soft_contact_pd):
-                contact_prepare_for_iteration_lean(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    copy_state,
-                    wp.int32(0),
-                )
-            else:
-                contact_prepare_for_iteration_lean_no_soft_pd(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    copy_state,
-                    wp.int32(0),
-                )
+        prepare_func(
+            contact_cols,
+            local_cid,
+            bodies,
+            particles,
+            num_bodies,
+            idt,
+            cc,
+            contacts,
+            copy_state,
+            wp.int32(0),
+        )
         if wp.static(enable_column_timers):
             contact_accumulate_time_us(contact_cols, local_cid, elapsed_us(t0, read_global_timer_ns()))
 
@@ -1051,6 +1015,11 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
     direct_regular_colors: bool = False,
 ):
     """Generated rigid multi-world multi-sweep iterate dispatch."""
+
+    if patch_friction:
+        iterate_func = contact_iterate_patch_multi if has_soft_contact_pd else contact_iterate_patch_multi_no_soft_pd
+    else:
+        iterate_func = contact_iterate_multi if has_soft_contact_pd else contact_iterate_multi_no_soft_pd
 
     @wp.func
     def _dispatch_iterate_joint(
@@ -1125,70 +1094,21 @@ def _make_multiworld_rigid_iterate_dispatch_funcs(
                 if fr1 and fr2:
                     skip_frozen = True
         if not skip_frozen:
-            if wp.static(patch_friction and has_soft_contact_pd):
-                contact_iterate_patch_multi(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    use_bias,
-                    num_sweeps,
-                    copy_state,
-                    wp.int32(0),
-                    sor_boost,
-                )
-            elif wp.static(patch_friction):
-                contact_iterate_patch_multi_no_soft_pd(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    use_bias,
-                    num_sweeps,
-                    copy_state,
-                    wp.int32(0),
-                    sor_boost,
-                )
-            elif wp.static(has_soft_contact_pd):
-                contact_iterate_multi(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    use_bias,
-                    num_sweeps,
-                    copy_state,
-                    wp.int32(0),
-                    sor_boost,
-                )
-            else:
-                contact_iterate_multi_no_soft_pd(
-                    contact_cols,
-                    local_cid,
-                    bodies,
-                    particles,
-                    num_bodies,
-                    idt,
-                    cc,
-                    contacts,
-                    use_bias,
-                    num_sweeps,
-                    copy_state,
-                    wp.int32(0),
-                    sor_boost,
-                )
+            iterate_func(
+                contact_cols,
+                local_cid,
+                bodies,
+                particles,
+                num_bodies,
+                idt,
+                cc,
+                contacts,
+                use_bias,
+                num_sweeps,
+                copy_state,
+                wp.int32(0),
+                sor_boost,
+            )
         if wp.static(enable_column_timers):
             contact_accumulate_time_us(contact_cols, local_cid, elapsed_us(t0, read_global_timer_ns()))
         # A solved contact counts as a change; owned and frozen ones stay untouched.
@@ -3429,11 +3349,9 @@ def _make_singleworld_rigid_contact_dispatch_func(
     patch_friction: bool = False,
 ):
     if is_prepare:
-        if patch_friction:
-            prepare_func = (
-                contact_prepare_for_iteration_patch_lean
-                if has_soft_contact_pd
-                else contact_prepare_for_iteration_patch_lean_no_soft_pd
+        if patch_friction or not (has_mass_splitting or packed_contact_headers):
+            prepare_func = _lean_contact_prepare_func(
+                patch_friction=patch_friction, has_soft_contact_pd=has_soft_contact_pd
             )
         elif has_mass_splitting:
             if packed_contact_headers:
@@ -3446,17 +3364,11 @@ def _make_singleworld_rigid_contact_dispatch_func(
                 prepare_func = (
                     contact_prepare_for_iteration if has_soft_contact_pd else contact_prepare_for_iteration_no_soft_pd
                 )
-        elif packed_contact_headers:
+        else:
             prepare_func = (
                 contact_prepare_for_iteration_packed_rows_lean
                 if has_soft_contact_pd
                 else contact_prepare_for_iteration_packed_rows_lean_no_soft_pd
-            )
-        else:
-            prepare_func = (
-                contact_prepare_for_iteration_lean
-                if has_soft_contact_pd
-                else contact_prepare_for_iteration_lean_no_soft_pd
             )
 
         @wp.func
