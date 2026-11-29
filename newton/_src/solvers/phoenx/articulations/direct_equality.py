@@ -2834,6 +2834,11 @@ class DirectEqualitySystem:
         self.bias_delta = wp.zeros(row_count, dtype=wp.float32, device=device)
         self.bias_velocity = wp.zeros(int(model.body_count) + 1, dtype=wp.spatial_vector, device=device)
         self.solve_active = wp.zeros(1, dtype=wp.int32, device=device)
+        # Biased solves also solve the bias right-hand side when the factor
+        # shares one pass between both; the flag tells compute_bias_velocity
+        # whether that solution still matches the factor and the rows.
+        self._pairs_bias_solve = False
+        self._bias_delta_current = wp.zeros(1, dtype=wp.int32, device=device)
         #: Set whenever a solve changes body velocities; inequality sweeps clear
         #: and read it to skip worlds at a fixed point (see PhoenXWorld._sweep_idle_inputs).
         self.sweep_dirty = wp.ones(1, dtype=wp.int32, device=device)
@@ -2920,6 +2925,7 @@ class DirectEqualitySystem:
             # Free bodies have no equality impulse, even when awake.
             endpoints = np.flatnonzero(np.diff(self.topology.body_row_start))
             self._apply_bodies = wp.array(endpoints, dtype=wp.int32, device=device)
+            self._pairs_bias_solve = solver.supports_paired_solve
 
     @property
     def fuses_copy_average(self) -> bool:
@@ -3071,6 +3077,8 @@ class DirectEqualitySystem:
         """Refresh body-space rows without changing impulses or drive references."""
         if not self.enabled:
             return
+        if self._pairs_bias_solve:
+            self._bias_delta_current.zero_()
         wp.launch(
             self._prepare_rows_kernel,
             dim=len(self.topology.joints),
@@ -3341,6 +3349,8 @@ class DirectEqualitySystem:
 
     def _prepare_diagonal(self, idt: wp.float32) -> None:
         """Write the equilibrated diagonal and the row scales that right-hand sides use."""
+        if self._pairs_bias_solve:
+            self._bias_delta_current.zero_()
         # Write already-equilibrated diagonals first so off-diagonal assembly
         # can apply both row scales without a full matrix read/modify/write pass.
         wp.launch(
@@ -3399,6 +3409,8 @@ class DirectEqualitySystem:
             return
         if self._factor_deferred:
             self._factor_pending.zero_()
+        if self._pairs_bias_solve:
+            self._bias_delta_current.zero_()
         if self.solver.supports_partial_factor:
             # Mechanisms whose matrix is unchanged since their last factor
             # (for example at rest, or between a relax and the next substep)
@@ -3514,21 +3526,16 @@ class DirectEqualitySystem:
         """Extract positional recovery without changing physical velocity or impulses."""
         if not self.enabled:
             return
-        wp.launch(
-            _build_direct_bias_rhs_kernel,
-            dim=len(self.topology.row_joint),
-            inputs=[
-                self.row_joint,
-                self.row_local,
-                self.row_dynamic,
-                self.joint_to_structural,
-                self.row_bias,
-                self.row_scale,
-                self.bias_rhs,
-            ],
-            device=self.model.device,
-        )
-        self.solver.solve(self.bias_rhs, self.bias_delta)
+
+        def solve_bias() -> None:
+            self._build_bias_rhs()
+            self.solver.solve(self.bias_rhs, self.bias_delta)
+
+        if self._pairs_bias_solve:
+            # The last biased solve already solved it unless rows or the factor changed since.
+            wp.capture_if(self._bias_delta_current, on_false=solve_bias)
+        else:
+            solve_bias()
         self._launch_body_gather(
             _compute_direct_bias_velocity_lanes_kernel,
             _compute_direct_bias_velocity_tiled_kernel,
@@ -3543,6 +3550,22 @@ class DirectEqualitySystem:
                 self.bodies,
                 self.bias_velocity,
             ],
+        )
+
+    def _build_bias_rhs(self) -> None:
+        wp.launch(
+            _build_direct_bias_rhs_kernel,
+            dim=len(self.topology.row_joint),
+            inputs=[
+                self.row_joint,
+                self.row_local,
+                self.row_dynamic,
+                self.joint_to_structural,
+                self.row_bias,
+                self.row_scale,
+                self.bias_rhs,
+            ],
+            device=self.model.device,
         )
 
     def _launch_body_gather(self, lanes_kernel, tiled_kernel, inputs: list) -> None:
@@ -3708,7 +3731,13 @@ class DirectEqualitySystem:
 
         def solve_active_system() -> None:
             self._factor_if_deferred()
-            self.solver.solve(self.rhs, self.delta, refine=refine, active=active if gate else None)
+            if use_bias and self._pairs_bias_solve:
+                # Share the factor pass with the bias right-hand side of compute_bias_velocity.
+                self._build_bias_rhs()
+                self.solver.solve_pair(self.rhs, self.delta, self.bias_rhs, self.bias_delta)
+                self._bias_delta_current.fill_(1)
+            else:
+                self.solver.solve(self.rhs, self.delta, refine=refine, active=active if gate else None)
             self._apply_delta(active)
 
         if use_bias or (gate and not self._factor_deferred):
