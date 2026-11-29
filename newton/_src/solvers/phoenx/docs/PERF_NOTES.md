@@ -1038,6 +1038,25 @@ twists are bitwise unchanged; exact) - G1 with hands 64.3 -> 63.8, but
 loads and stores. The hand limits of G1 stay active, and the sweep chain
 is bound by the body loads that the skip still needs.
 
+Fourth round (base `b1e32d575`, all bitwise equal on the 29-DOF G1):
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `b14233ba2` | Contact-space sweep caches each point's sweep-invariant inputs and impulses in unused shared words; lane 0 projects from the cache | Anymal (12 points per tree) 27.7 -> 25.2, 29-DOF G1 39.6 -> 38.1 ms |
+| `17c00b733` | Sweep kernels compiled without the contact solve when the trees own every possible contact | G1 with hands -1.5% (three A/Bs) |
+| `cab9183bc` | Per-point tree contact sweeps loop inside one launch instead of one launch per iteration | Anymal -1%, H1 -0.7% |
+| `04a22db88` | Streamed factor solves two panels per warp, one per half warp | G1 with hands -1.4% |
+
+Round totals: G1 with hands 64.4 -> 61.5, 29-DOF G1 39.5 -> 37.7, H1 28.8
+-> 27.9, Anymal 27.6 -> 24.8, DR Legs 121.5 -> 120.9 ms. Nsight on the
+Anymal contact-space sweep before the cache: 4.6 active threads per warp
+(the lane-0 point chain), 136 registers, 25% occupancy.
+
+Measured and not kept: walking the Delassus upper triangle in contiguous
+lane chunks to reuse loaded 6x6 cross mobilities (Anymal 25.2 -> 25.4,
+others flat); prefetching each point's Delassus columns into registers
+ahead of the projection (Anymal 24.9 -> 25.5, others flat).
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
