@@ -2956,17 +2956,21 @@ class PhoenXWorld:
         """Biased sweeps per substep; islands that request fewer skip the later ones."""
         return max(self.solver_iterations, self._body_sweep_request)
 
-    def _project_direct_after_sweep(self, direct, iteration: int, idt: wp.float32) -> None:
+    def _project_direct_after_sweep(
+        self, direct, iteration: int, idt: wp.float32, *, after_idle_sweep: bool = False
+    ) -> None:
         """Project exact mechanisms after biased sweep ``iteration`` of a single- or multi-world substep.
 
         Every temporal sweep is a contact substep whose motion enters the integrated
         positions, so each one carries the joint recovery bias. Limits and contacts
-        react to capped motors during iteration.
+        react to capped motors during iteration. ``after_idle_sweep`` marks a
+        sweep that recorded :attr:`_sweep_changed`; see :meth:`_sweep_idle_begin`.
         """
         use_bias = self.temporal_iterations or iteration == self.max_solver_iterations - 1
-        direct.solve(use_bias=use_bias)
+        gate = {"skip_unless": self._sweep_changed} if after_idle_sweep and not use_bias else {}
+        direct.solve(use_bias=use_bias, **gate)
         if not self._owned_contacts_resolve_bounds():
-            direct.resolve_bounded_drives(idt, use_bias=use_bias)
+            direct.resolve_bounded_drives(idt, use_bias=use_bias, **gate)
 
     def _owned_contacts_resolve_bounds(self) -> bool:
         """Whether each temporal sweep's owned contact pass tests the motor caps.
@@ -4988,6 +4992,7 @@ class PhoenXWorld:
             (2, max(nw, int(getattr(self, "num_worlds", 0)), 1)), dtype=wp.int32, device=self.device
         )
         self._sweep_dirty_none: wp.array[wp.int32] = wp.ones(1, dtype=wp.int32, device=self.device)
+        self._sweep_changed: wp.array[wp.int32] = wp.ones(1, dtype=wp.int32, device=self.device)
         self._sweep_flags_none: wp.array[wp.int32] = wp.empty(0, dtype=wp.int32, device=self.device)
         self._per_world_element_count: wp.array[wp.int32] = wp.zeros(nw, dtype=wp.int32, device=self.device)
         self._per_world_element_offsets: wp.array[wp.int32] = wp.zeros(nw + 1, dtype=wp.int32, device=self.device)
@@ -5328,17 +5333,16 @@ class PhoenXWorld:
             and self._direct_contact_response is None
             and self._maximal_contact_response is None
         )
-        # Only the relaxation solves read this factor unless the direct contact
-        # response or the next substep reuses it, so those factor at once.
-        defer_factor = (
-            self._direct_contact_response is None
-            and not self._reuse_exact_relax_factor
-            and hasattr(direct, "prepare_and_defer_factor")
-        )
         if overlap_factor:
             direct.prepare_and_factor_async(idt)
             self._direct_factor_pending = True
-        elif defer_factor:
+        elif (
+            # Only the relaxation solves read this factor unless the direct contact
+            # response or the next substep reuses it, so those factor at once.
+            self._direct_contact_response is None
+            and not self._reuse_exact_relax_factor
+            and hasattr(direct, "prepare_and_defer_factor")
+        ):
             direct.prepare_and_defer_factor(idt)
             self._direct_factor_pending = False
         else:
@@ -5682,6 +5686,7 @@ class PhoenXWorld:
             return
         idt = wp.float32(1.0 / self.substep_dt)
         contact_views = self._active_contact_views()
+        self._sweep_idle_begin(sweep)
         for fixed_tpw in self._fast_tail_auto_fixed_choices():
             kernel = get_fast_tail_kernel(
                 kind="iterate",
@@ -5893,6 +5898,7 @@ class PhoenXWorld:
             kind="iterate",
             **self._block_world_kernel_flags(block_dim),
         )
+        self._sweep_idle_begin(sweep)
         wp.launch(
             kernel,
             dim=self._block_world_launch_dim(block_dim),
@@ -6890,13 +6896,25 @@ class PhoenXWorld:
         direct = getattr(self, "_direct_equality_system", None)
         flags = self._sweep_world_changed
         if sweep is None or flags is None or direct is None or getattr(direct, "sweep_dirty", None) is None:
-            return [wp.bool(False), self._sweep_dirty_none, self._sweep_flags_none, self._sweep_flags_none]
+            none = self._sweep_flags_none
+            return [wp.bool(False), self._sweep_dirty_none, none, none, none]
         return [
             wp.bool(sweep > 0),
             direct.sweep_dirty,
             flags[(sweep + 1) % 2],
             flags[sweep % 2],
+            self._sweep_changed,
         ]
+
+    def _sweep_idle_begin(self, sweep: int | None) -> None:
+        """Clear :attr:`_sweep_changed` before biased sweep ``sweep`` records it.
+
+        It ends up one when the sweep changed a row impulse or a projection
+        changed velocities since the previous sweep; the projection after the
+        sweep skips its right-hand side and bound scan otherwise.
+        """
+        if sweep is not None and self._sweep_world_changed is not None:
+            self._sweep_changed.zero_()
 
     def _sweep_idle_done(self, sweep: int | None) -> None:
         """Start collecting the direct projections that follow biased sweep ``sweep``."""

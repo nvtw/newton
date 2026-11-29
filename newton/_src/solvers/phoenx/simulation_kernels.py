@@ -1781,6 +1781,7 @@ def _make_fast_tail_relax_kernel(
         sweep_dirty: wp.array[wp.int32],
         world_changed_in: wp.array[wp.int32],
         world_changed_out: wp.array[wp.int32],
+        sweep_changed: wp.array[wp.int32],
     ):
         tid = wp.tid()
         if wp.static(fixed_tpw > 0):
@@ -1979,6 +1980,9 @@ def _make_fast_tail_relax_kernel(
             it += wp.int32(1)
         if changed and world_changed_out.shape[0] > 0:
             world_changed_out[world_id] = wp.int32(1)
+        # Whether anything a direct right-hand side reads changed since the previous one.
+        if sweep_changed.shape[0] > 0 and (changed or sweep_dirty[0] != wp.int32(0)):
+            sweep_changed[0] = wp.int32(1)
 
     return kernel
 
@@ -2197,6 +2201,7 @@ def _make_block_world_relax_kernel(
         sweep_dirty: wp.array[wp.int32],
         world_changed_in: wp.array[wp.int32],
         world_changed_out: wp.array[wp.int32],
+        sweep_changed: wp.array[wp.int32],
     ):
         tid = wp.tid()
         local_tid = tid % wp.int32(block_dim)
@@ -2263,6 +2268,9 @@ def _make_block_world_relax_kernel(
             it += wp.int32(1)
         if changed and world_changed_out.shape[0] > 0:
             world_changed_out[world_id] = wp.int32(1)
+        # Whether anything a direct right-hand side reads changed since the previous one.
+        if sweep_changed.shape[0] > 0 and (changed or sweep_dirty[0] != wp.int32(0)):
+            sweep_changed[0] = wp.int32(1)
 
     return kernel
 

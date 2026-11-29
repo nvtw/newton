@@ -1464,8 +1464,12 @@ def _build_direct_equality_rhs_kernel(
     solve_active: wp.array[wp.int32],
     row_limit_state: wp.array[wp.int32],
     sweep_dirty: wp.array[wp.int32],
+    gate: wp.array[wp.int32],
 ):
     row = wp.tid()
+    if gate[0] == wp.int32(0):
+        # Nothing changed since the previous right-hand side, which was negligible.
+        return
     value = _direct_equality_row_rhs(
         row,
         row_joint,
@@ -1893,9 +1897,10 @@ def _activate_bounded_direct_drives_kernel(
     row_limit_state: wp.array[wp.int32],
     target_start: wp.float32,
     microstep: wp.int32,
+    gate: wp.array[wp.int32],
 ):
     row = wp.tid()
-    if not row_bounded_drive[row]:
+    if gate[0] == wp.int32(0) or not row_bounded_drive[row]:
         return
 
     joint = row_joint[row]
@@ -3217,20 +3222,24 @@ class DirectEqualitySystem:
             device=self.model.device,
         )
 
-    def resolve_bounded_drives(self, idt: wp.float32, *, use_bias: bool, after_change=None) -> None:
+    def resolve_bounded_drives(
+        self, idt: wp.float32, *, use_bias: bool, after_change=None, skip_unless: wp.array | None = None
+    ) -> None:
         """Activate finite effort bounds and correct the direct solution.
 
         ``after_change`` runs after a correction, only when a bound changed.
+        ``skip_unless`` is as in :meth:`solve`: when it holds zero the scan's
+        inputs equal the previous scan's, so the scan returns at once.
         """
         if not self.enabled or not self.has_bounded_drives:
             return
         # A newly clamped drive can expose another bound in a coupled
         # mechanism. Nested conditionals keep the common unsaturated path to
         # one row scan and only perform extra scans after an actual refactor.
-        self._find_new_bounds(idt, self.drive_active_set_flag)
+        self._find_new_bounds(idt, self.drive_active_set_flag, skip_unless)
         self._correct_new_bounds(idt, use_bias=use_bias, after_change=after_change)
 
-    def _find_new_bounds(self, idt: wp.float32, any_flag: wp.array) -> None:
+    def _find_new_bounds(self, idt: wp.float32, any_flag: wp.array, skip_unless: wp.array | None = None) -> None:
         """Scan bounded drive rows; ``drive_active_set_flag`` and ``any_flag`` mark a change.
 
         The scan flags are zero between scans: only a correction, which consumes them,
@@ -3276,6 +3285,7 @@ class DirectEqualitySystem:
                 self.row_limit_state,
                 wp.float32(self.drive_target_start),
                 wp.int32(self._microstep_index),
+                self._always_active if skip_unless is None else skip_unless,
             ],
             device=self.model.device,
         )
@@ -3296,6 +3306,8 @@ class DirectEqualitySystem:
                 )
 
         def correct() -> None:
+            # A correction changes drive state; later gated passes must not skip.
+            self.sweep_dirty.fill_(1)
             activate_and_correct(3)
             if self.after_factor_change is not None:
                 self.after_factor_change(use_bias)
@@ -3590,8 +3602,13 @@ class DirectEqualitySystem:
         refine: bool = True,
         copy_state: CopyStateContainer | None = None,
         average_copies: bool = False,
+        skip_unless: wp.array | None = None,
     ) -> None:
         """Project joint velocities.
+
+        ``skip_unless`` is a one-element device flag of the caller: when an
+        unbiased solve finds it zero, nothing changed since the previous
+        unbiased right-hand side, which was negligible, so the solve skips.
 
         With ``average_copies`` the fused projection first reduces the
         mass-splitting overflow copies in ``copy_state`` into their bodies;
@@ -3678,6 +3695,7 @@ class DirectEqualitySystem:
                 flag,
                 self.row_limit_state,
                 self.sweep_dirty,
+                skip_unless if skip_unless is not None and not use_bias else self._always_active,
             ],
             device=self.model.device,
         )

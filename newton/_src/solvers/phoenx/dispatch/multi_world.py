@@ -82,7 +82,7 @@ class MultiWorldDispatcher:
                     else:
                         w._iterate_main(w._sweep_order(iteration), sweep=sweep)
                     if direct_enabled:
-                        w._project_direct_after_sweep(direct, iteration, idt)
+                        w._project_direct_after_sweep(direct, iteration, idt, after_idle_sweep=idle_skip)
                     w._temporal_close_sweep(iteration)
             elif block_world:
                 w._solve_main_block_world()
