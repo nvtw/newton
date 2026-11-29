@@ -854,7 +854,16 @@ on the RTX PRO 6000. An L2 prefetch of each column's rows at column start
 (`derived` / `lambdas` tiles, `impulses` field rows, surface target, gap,
 compliance scale, separation bounds) made it slower (59.6 us median), so
 plain DRAM latency of the row loads is not the explanation; the row
-chain itself remains to be split with finer probes. The collision passes (~30% of the frame) are bound by a tail of
+chain itself remains to be split with finer probes.
+
+Splitting that probe: the column prologue (header, body velocities,
+masses, inertia, relaxation and separation setup) alone takes 13.4 us
+median, so a few dependent load rounds cost microseconds each; the
+clocks are normal under load (P0, 1545 MHz SM, 7001 MHz memory, 48 W).
+Solver options on the bed (captured frames, `--bed 3`, base 46-48 ms):
+`island_parallel_iterations=False` 44.4-45.0 ms, `contact_chunk_size`
+8 / 16 56.1-56.8 / 45.9-48.6 ms, `enable_body_pair_grouping=False`
+113.8-114.7 ms, `parallel_contact_prepare=False` 51.4-53.9 ms. The collision passes (~30% of the frame) are bound by a tail of
 GJK / MPR overlap refinements (GJK kernel at 0.4% SM throughput).
 
 ## Batched humanoid comparison
