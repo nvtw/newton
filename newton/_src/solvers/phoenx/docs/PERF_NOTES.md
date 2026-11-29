@@ -776,9 +776,14 @@ instructions per scheduler cycle, memory throughput a few percent.
 | `c1c7a08b2` | Contact-space sweep with a cached Delassus block (W = J M^-1 J^T, entries `w_i^T K_ab w_j` from per-body-pair 6x6 cross mobilities) | G1 4096: 940 -> 721 ms; H1 1024: 212 -> 94 ms |
 | `87f576c2e` | Warm start: all points' wrenches in one tree pass | G1 1024 +4.3% |
 | `9f6ddfbbb` | Prepare / contact-space / per-point kernels split (254 -> fewer registers, cached point table) | G1 1024 +11% |
+| `5c36a979b` | Direct-equality apply and bias gathers on 8 lanes per body, 16 bodies per block (was one 32-lane tile per body, 33% occupancy) | descriptor apply 11.0 -> 1.5 ms, G1 1024 +6.4% |
+| `bf501ae50` | All biased contact-space sweeps of a substep in one launch (rows stay in shared memory, one tree pass at the end) | G1 1024 +9% |
+| `0abb74e7a` | Post-sweep tree refactor and mobility only for trees whose generalized mass changed | G1 1024 +3.9% |
 
-G1 4096: 11.5k -> 26.3k env-steps/s (623.8 ms per frame); G1 512 from
-4.3k. Quality over 90 frames at 256 worlds (root height, drift, speeds,
+G1 4096: 11.5k -> 31.9k env-steps/s (513.5 ms per frame); G1 512 from
+4.3k. Same harness, 1024 worlds, pre-session code against `0abb74e7a`:
+G1 837.4 -> 142.4 ms, H1 477.4 -> 73.1 ms, Anymal (`anymal_rl`)
+276-457 -> 43.6 ms. Quality over 90 frames at 256 worlds (root height, drift, speeds,
 falls, NaNs) matches the per-point sweep to four decimals.
 
 Measured and not kept:
@@ -791,6 +796,8 @@ Measured and not kept:
 | Transposed panels loaded row-major for the cooperative factor's matmuls | 26.05 -> 26.96 ms |
 | `enable_mathdx_gemm=False` (and `_solver`) on `fixed_pattern_llt` | factor 27 -> 28.6 (50.8) ms |
 | Bottle bed: 6 merged island warps per block instead of 4 | bed 3 46-48 -> 53-57 ms |
+| Delassus entries filled row-wise per lane (mapped wrench per slot, coalesced column stores) | rebuild 11.8 -> 12.5 ms |
+| Contact-space final tree pass in its own kernel (sweep 31.3 -> 25.9 ms) | frame unchanged (142.4 vs 142.9 ms) |
 
 Remaining at G1 4096 (eager kernel sums, 623 ms): contact-space sweep
 156 ms, direct-equality cooperative factor 103 ms (MathDx potrf/gemm/trsm
