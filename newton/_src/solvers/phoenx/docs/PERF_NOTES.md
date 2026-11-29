@@ -863,7 +863,20 @@ clocks are normal under load (P0, 1545 MHz SM, 7001 MHz memory, 48 W).
 Solver options on the bed (captured frames, `--bed 3`, base 46-48 ms):
 `island_parallel_iterations=False` 44.4-45.0 ms, `contact_chunk_size`
 8 / 16 56.1-56.8 / 45.9-48.6 ms, `enable_body_pair_grouping=False`
-113.8-114.7 ms, `parallel_contact_prepare=False` 51.4-53.9 ms. The collision passes (~30% of the frame) are bound by a tail of
+113.8-114.7 ms, `parallel_contact_prepare=False` 51.4-53.9 ms.
+
+With `island_parallel_iterations=False` the sweep runs
+`phoenx_singleworld_one_launch_iterate`, which Nsight Compute can replay
+(the island kernels cannot). One launch at `--bed 3`: 389 us, 16.7%
+occupancy, stalls barrier 65% / wait 10% / long scoreboard 9%; per-line
+samples put about half of all stalls in the colour loop's wait for the
+slowest column, and the contact arithmetic at about a quarter. It
+executes 31.2M thread instructions per launch for about 74k rows, about
+420 per row, of which 30% are `array.h` indexing and 12% the contact
+solve proper. A colour step is therefore one column's single-thread
+chain of a few hundred dependent instructions per row; halving it means
+restructuring the contact field accesses of the row solve, not tuning
+the launch. The collision passes (~30% of the frame) are bound by a tail of
 GJK / MPR overlap refinements (GJK kernel at 0.4% SM throughput).
 
 ## Batched humanoid comparison
