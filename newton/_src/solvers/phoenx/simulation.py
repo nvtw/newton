@@ -5360,8 +5360,8 @@ class PhoenXWorld:
             self._maximal_tree_projector.factor_contact_response()
             # The relax sweep keeps the biased call's effective masses and
             # contact-space coupling; the tree pass that applies its impulses
-            # uses this refactor and the rebased levers.
-            self._maximal_contact_response.compute_mobility(mark_delassus=False)
+            # uses this refactor, its root mobility and the rebased levers.
+            self._maximal_contact_response.compute_mobility(root_only=True)
 
     def _wait_direct_factor(self) -> None:
         """Wait once for an asynchronously prepared direct factor."""

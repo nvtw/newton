@@ -276,12 +276,16 @@ def _compute_maximal_contact_mobility_kernel(
     tree: MaximalTreeProjectorData,
     response: MaximalContactResponseData,
     skip_unchanged: wp.bool,
-    mark_delassus: wp.bool,
+    root_only: wp.bool,
 ):
     tid = wp.tid()
     articulation = tid // wp.int32(_TREE_WIDTH)
     lane = tid - articulation * wp.int32(_TREE_WIDTH)
     if skip_unchanged and tree.refactor[articulation] == wp.int32(0):
+        return
+    if root_only:
+        if lane == wp.int32(0):
+            response.mobility[articulation, lane] = _inverse_spd6(tree.articulated[articulation, lane])
         return
     body_count = tree.body_count[articulation]
     max_depth = tree.max_depth[articulation]
@@ -289,7 +293,7 @@ def _compute_maximal_contact_mobility_kernel(
     identity = wp.spatial_matrixf(0.0)
     for diagonal in range(6):
         identity[diagonal, diagonal] = wp.float32(1.0)
-    if lane == wp.int32(0) and mark_delassus:
+    if lane == wp.int32(0):
         response.delassus_dirty[articulation] = wp.int32(1)
         response.mobility[articulation, lane] = _inverse_spd6(tree.articulated[articulation, lane])
         response.conditional_map[articulation, lane] = identity
@@ -414,19 +418,23 @@ class MaximalContactResponse:
         data.delassus_dirty = wp.ones(shape[0], dtype=wp.int32, device=device)
         self.data = data
 
-    def compute_mobility(self, *, skip_unchanged: bool = False, mark_delassus: bool = True) -> None:
+    def compute_mobility(self, *, skip_unchanged: bool = False, root_only: bool = False) -> None:
         """Compute exact diagonal and path-factor mobility from tree factors.
 
         Args:
             skip_unchanged: Skip the trees that
                 :meth:`MaximalTreeProjector.factor_contact_response` with
                 ``skip_unchanged`` left unfactored.
+            root_only: Update only the root mobility, which the tree impulse
+                pass reads, and keep the cached Delassus blocks, path
+                mobilities and conditional maps (and their effective masses)
+                of the last full update.
         """
         wp.launch(
             _compute_maximal_contact_mobility_kernel,
             dim=self.projector.launch_dim,
             block_dim=self.projector.block_dim,
-            inputs=[self.projector.data, self.data, wp.bool(skip_unchanged), wp.bool(mark_delassus)],
+            inputs=[self.projector.data, self.data, wp.bool(skip_unchanged), wp.bool(root_only)],
             device=self.projector.model.device,
         )
 
