@@ -562,6 +562,49 @@ def _accumulate_articulation_schur_tile(
         wp.tile_store(schur_matrix[loop, row], current_schur + contribution)
 
 
+@wp.func
+def _store_loop_couplings_tile(
+    bodies: BodyContainer,
+    articulation: wp.int32,
+    loop: wp.int32,
+    loop_joint: wp.array[wp.int32],
+    joint_parent: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    loop_tree: wp.array[wp.int32],
+    tree_start: wp.array[wp.int32],
+    tree_loops: wp.array[wp.int32],
+    max_tree_loops: wp.int32,
+    row_wrench0: wp.array2d[wp.spatial_vector],
+    row_wrench1: wp.array2d[wp.spatial_vector],
+    body_response: wp.array2d[wp.spatial_vector],
+    coupling: wp.array3d[wp.float32],
+):
+    """Store how the rows of every loop of ``loop``'s tree answer ``loop``'s six unit impulses.
+
+    The products mirror the Schur block of :func:`_accumulate_articulation_schur_tile`, whose
+    traversal left the responses of all of the tree's bodies in ``body_response``.
+    """
+    data = bodies.reduced
+    origin = data.articulation_origin[articulation]
+    first = tree_start[loop_tree[loop]]
+    for slot in range(tree_start[loop_tree[loop] + wp.int32(1)] - first):
+        other = tree_loops[first + slot]
+        joint = loop_joint[other]
+        body0 = joint_parent[joint] + wp.int32(1)
+        body1 = joint_child[joint] + wp.int32(1)
+        for row in range(_MAX_ROWS):
+            contribution = wp.tile_zeros(shape=_MAX_ROWS, dtype=wp.float32, storage="register")
+            if data.body_articulation[body0] == articulation:
+                response0 = wp.tile_load(body_response[body0 - wp.int32(1)], shape=_MAX_ROWS, storage="register")
+                local_wrench0 = _tile_wrench_about_origin(row_wrench0[other, row], origin)
+                contribution += wp.tile_map(_tile_spatial_dot, response0, local_wrench0)
+            if data.body_articulation[body1] == articulation:
+                response1 = wp.tile_load(body_response[body1 - wp.int32(1)], shape=_MAX_ROWS, storage="register")
+                local_wrench1 = _tile_wrench_about_origin(row_wrench1[other, row], origin)
+                contribution += wp.tile_map(_tile_spatial_dot, response1, local_wrench1)
+            wp.tile_store(coupling[loop * max_tree_loops + slot, row], contribution)
+
+
 @wp.kernel(enable_backward=False)
 def _prepare_reduced_loop_rows_flat_kernel(
     loop_joint: wp.array[wp.int32],
@@ -617,6 +660,12 @@ def _assemble_reduced_loop_schur_tile_kernel(
     body_work: wp.array2d[wp.spatial_vector],
     joint_work: wp.array2d[wp.float32],
     body_response: wp.array2d[wp.spatial_vector],
+    contact_space: wp.bool,
+    loop_tree: wp.array[wp.int32],
+    tree_start: wp.array[wp.int32],
+    tree_loops: wp.array[wp.int32],
+    max_tree_loops: wp.int32,
+    coupling: wp.array3d[wp.float32],
 ):
     loop = scheduled_loops[schedule_start + wp.tid()]
     joint = loop_joint[loop]
@@ -665,6 +714,23 @@ def _assemble_reduced_loop_schur_tile_kernel(
                 joint_work,
                 body_response,
             )
+    if contact_space:
+        _store_loop_couplings_tile(
+            bodies,
+            wp.max(articulation0, articulation1),
+            loop,
+            loop_joint,
+            joint_parent,
+            joint_child,
+            loop_tree,
+            tree_start,
+            tree_loops,
+            max_tree_loops,
+            row_wrench0,
+            row_wrench1,
+            body_response,
+            coupling,
+        )
 
 
 @wp.func
@@ -779,6 +845,138 @@ def _iterate_reduced_loops_kernel(
     _apply_loop_delta(loop, count, body0, body1, delta, row_wrench0, row_wrench1, bodies)
 
 
+@wp.func
+def _couple_loop_impulse(
+    loop: wp.int32,
+    impulse: _vec6,
+    first: wp.int32,
+    tree_count: wp.int32,
+    tree_loops: wp.array[wp.int32],
+    max_tree_loops: wp.int32,
+    coupling: wp.array3d[wp.float32],
+    row_velocity: wp.array2d[wp.float32],
+):
+    """Add the row velocity changes of ``loop``'s impulse to every loop of its tree."""
+    for slot in range(tree_count):
+        other = tree_loops[first + slot]
+        block = loop * max_tree_loops + slot
+        for row in range(_MAX_ROWS):
+            change = wp.float32(0.0)
+            for column in range(_MAX_ROWS):
+                change += coupling[block, row, column] * impulse[column]
+            row_velocity[other, row] += change
+
+
+@wp.kernel(enable_backward=False)
+def _iterate_reduced_loop_trees_kernel(
+    tree_start: wp.array[wp.int32],
+    tree_loops: wp.array[wp.int32],
+    max_tree_loops: wp.int32,
+    loop_joint: wp.array[wp.int32],
+    joint_parent: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    bodies: BodyContainer,
+    idt: wp.float32,
+    sor_boost: wp.float32,
+    use_bias: wp.bool,
+    warmstart: wp.bool,
+    iterations: wp.int32,
+    row_count: wp.array[wp.int32],
+    row_wrench0: wp.array2d[wp.spatial_vector],
+    row_wrench1: wp.array2d[wp.spatial_vector],
+    row_bias: wp.array2d[wp.float32],
+    inverse_mass: wp.array3d[wp.float32],
+    coupling: wp.array3d[wp.float32],
+    multiplier: wp.array2d[wp.float32],
+    row_velocity: wp.array2d[wp.float32],
+    row_total: wp.array2d[wp.float32],
+):
+    """Sweep one tree's loops like :func:`_iterate_reduced_loops_kernel`, in row space.
+
+    The tree's response is linear in the loop impulses at this pose, so each impulse
+    updates the loops' row velocities through the stored couplings instead of a tree
+    traversal; the swept impulses reach the bodies once, after all sweeps.
+    """
+    tree = wp.tid()
+    first = tree_start[tree]
+    tree_count = tree_start[tree + wp.int32(1)] - first
+    for slot in range(tree_count):
+        loop = tree_loops[first + slot]
+        joint = loop_joint[loop]
+        twist0 = _body_origin_twist(bodies, joint_parent[joint] + wp.int32(1))
+        twist1 = _body_origin_twist(bodies, joint_child[joint] + wp.int32(1))
+        count = row_count[loop]
+        for row in range(_MAX_ROWS):
+            velocity = wp.float32(0.0)
+            if wp.int32(row) < count:
+                velocity = wp.dot(row_wrench0[loop, row], twist0) + wp.dot(row_wrench1[loop, row], twist1)
+            row_velocity[loop, row] = velocity
+            row_total[loop, row] = wp.float32(0.0)
+    if warmstart:
+        for slot in range(tree_count):
+            loop = tree_loops[first + slot]
+            count = row_count[loop]
+            accumulated = _vec6(0.0)
+            for row in range(_MAX_ROWS):
+                if wp.int32(row) < count:
+                    accumulated[row] = multiplier[loop, row]
+                    row_total[loop, row] = accumulated[row]
+            _couple_loop_impulse(
+                loop, accumulated, first, tree_count, tree_loops, max_tree_loops, coupling, row_velocity
+            )
+    _bias_rate, mass_coeff, impulse_coeff = soft_constraint_coefficients(
+        DEFAULT_HERTZ_LINEAR,
+        DEFAULT_DAMPING_RATIO,
+        wp.float32(1.0) / idt,
+    )
+    for iteration in range(iterations):
+        for offset in range(tree_count):
+            slot = offset
+            if (iteration & wp.int32(1)) != wp.int32(0):
+                slot = tree_count - wp.int32(1) - offset
+            loop = tree_loops[first + slot]
+            count = row_count[loop]
+            rhs = _vec6(0.0)
+            old_multiplier = _vec6(0.0)
+            for row in range(_MAX_ROWS):
+                if wp.int32(row) < count:
+                    rhs[row] = row_velocity[loop, row]
+                    if use_bias:
+                        rhs[row] += row_bias[loop, row]
+                    old_multiplier[row] = multiplier[loop, row]
+            delta_unsoftened = _vec6(0.0)
+            for row in range(_MAX_ROWS):
+                if wp.int32(row) < count:
+                    for column in range(_MAX_ROWS):
+                        if wp.int32(column) < count:
+                            delta_unsoftened[row] -= inverse_mass[loop, row, column] * rhs[column]
+            delta = _vec6(0.0)
+            for row in range(_MAX_ROWS):
+                if wp.int32(row) < count:
+                    delta[row] = sor_boost * (mass_coeff * delta_unsoftened[row] - impulse_coeff * old_multiplier[row])
+                    multiplier[loop, row] = old_multiplier[row] + delta[row]
+                    row_total[loop, row] += delta[row]
+            _couple_loop_impulse(loop, delta, first, tree_count, tree_loops, max_tree_loops, coupling, row_velocity)
+    for slot in range(tree_count):
+        loop = tree_loops[first + slot]
+        joint = loop_joint[loop]
+        count = row_count[loop]
+        total = _vec6(0.0)
+        for row in range(_MAX_ROWS):
+            if wp.int32(row) < count:
+                total[row] = row_total[loop, row]
+        _apply_loop_delta(
+            loop,
+            count,
+            joint_parent[joint] + wp.int32(1),
+            joint_child[joint] + wp.int32(1),
+            total,
+            row_wrench0,
+            row_wrench1,
+            bodies,
+        )
+
+
 class ReducedLoopSystem:
     """Graph-stable dense block solver for loop joints touching reduced trees."""
 
@@ -876,6 +1074,56 @@ class ReducedLoopSystem:
         )
         self.tile_body_response = wp.zeros_like(self.tile_body_work)
 
+        # Loops whose bodies all belong to one reduced tree sweep in row space, one thread
+        # per tree, see _iterate_reduced_loop_trees_kernel; other loops keep the color
+        # sweeps through the bodies.
+        loop_tree_articulation = np.full(self.count, -1, dtype=np.int32)
+        contact_space = self.count > 0
+        for loop, joint in enumerate(self.joint_indices_np):
+            touched = set()
+            for body in (int(parent[joint]), int(child[joint])):
+                if body < 0:
+                    continue
+                if not bool(body_is_reduced[body]) or int(body_articulation[body]) < 0:
+                    contact_space = False
+                touched.add(int(body_articulation[body]))
+            if len(touched) != 1:
+                contact_space = False
+            else:
+                loop_tree_articulation[loop] = touched.pop()
+        self.contact_space = contact_space
+        if contact_space:
+            trees = sorted(set(loop_tree_articulation.tolist()))
+            tree_of_articulation = {articulation: index for index, articulation in enumerate(trees)}
+            members: list[list[int]] = [[] for _ in trees]
+            # A tree sweeps its loops in the color order of the color sweeps.
+            for loop in scheduled_loops.tolist():
+                members[tree_of_articulation[int(loop_tree_articulation[loop])]].append(int(loop))
+            tree_start = np.zeros(len(trees) + 1, dtype=np.int32)
+            for index, tree_members in enumerate(members):
+                tree_start[index + 1] = tree_start[index] + len(tree_members)
+            loop_tree = np.zeros(self.count, dtype=np.int32)
+            for loop in range(self.count):
+                loop_tree[loop] = tree_of_articulation[int(loop_tree_articulation[loop])]
+            self.tree_count = len(trees)
+            self.max_tree_loops = max(len(tree_members) for tree_members in members)
+            self.tree_start = wp.array(tree_start, dtype=wp.int32, device=self.device)
+            self.tree_loops = wp.array(np.concatenate(members).astype(np.int32), dtype=wp.int32, device=self.device)
+            self.loop_tree = wp.array(loop_tree, dtype=wp.int32, device=self.device)
+        else:
+            self.tree_count = 0
+            self.max_tree_loops = 1
+            self.tree_start = wp.zeros(1, dtype=wp.int32, device=self.device)
+            self.tree_loops = wp.zeros(1, dtype=wp.int32, device=self.device)
+            self.loop_tree = wp.zeros(capacity, dtype=wp.int32, device=self.device)
+        self.coupling = wp.zeros(
+            (capacity * self.max_tree_loops if contact_space else 1, _MAX_ROWS, _MAX_ROWS),
+            dtype=wp.float32,
+            device=self.device,
+        )
+        self.row_velocity = wp.zeros((capacity, _MAX_ROWS), dtype=wp.float32, device=self.device)
+        self.row_total = wp.zeros((capacity, _MAX_ROWS), dtype=wp.float32, device=self.device)
+
     def solve(
         self,
         model: Model,
@@ -933,6 +1181,12 @@ class ReducedLoopSystem:
                     self.tile_body_work,
                     self.tile_joint_work,
                     self.tile_body_response,
+                    wp.bool(self.contact_space),
+                    self.loop_tree,
+                    self.tree_start,
+                    self.tree_loops,
+                    wp.int32(self.max_tree_loops),
+                    self.coupling,
                 ],
                 block_dim=_SCHUR_BLOCK_DIM,
                 device=self.device,
@@ -950,7 +1204,8 @@ class ReducedLoopSystem:
                     model.joint_parent,
                     model.joint_child,
                     bodies,
-                    wp.bool(warmstart),
+                    # Row-space sweeps apply the warm start through the couplings.
+                    wp.bool(warmstart and not self.contact_space),
                     self.row_count,
                     self.row_wrench0,
                     self.row_wrench1,
@@ -959,6 +1214,36 @@ class ReducedLoopSystem:
                 ],
                 device=self.device,
             )
+        if self.contact_space:
+            wp.launch(
+                _iterate_reduced_loop_trees_kernel,
+                dim=self.tree_count,
+                inputs=[
+                    self.tree_start,
+                    self.tree_loops,
+                    wp.int32(self.max_tree_loops),
+                    self.loop_joint,
+                    model.joint_parent,
+                    model.joint_child,
+                    bodies,
+                    idt,
+                    wp.float32(sor_boost),
+                    wp.bool(use_bias),
+                    wp.bool(warmstart),
+                    wp.int32(iterations),
+                    self.row_count,
+                    self.row_wrench0,
+                    self.row_wrench1,
+                    self.row_bias,
+                    self.inverse_mass,
+                    self.coupling,
+                    self.multiplier,
+                    self.row_velocity,
+                    self.row_total,
+                ],
+                device=self.device,
+            )
+            return
         for iteration in range(iterations):
             for color_offset in range(self.color_count):
                 color = color_offset if (iteration & 1) == 0 else self.color_count - 1 - color_offset
