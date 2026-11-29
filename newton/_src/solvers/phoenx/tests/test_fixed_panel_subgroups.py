@@ -100,7 +100,8 @@ class TestFixedPanelSubgroups(unittest.TestCase):
         rows = tuple(frozenset((r, r + 1) if chain else (0, 1)) for r in range(starts[-1]))
         solver = FixedPatternPanelLLT(dimensions, starts, permutation, rows, block_size=width, device="cuda:0")
         multi_panel = [m for m, d in enumerate(dimensions) if d > width]
-        np.testing.assert_array_equal(np.sort(solver._warp_solve_mechanism.numpy()), multi_panel)
+        warp_mechanisms = solver._sparse_warp_solve_mechanism if width == 16 else solver._warp_solve_mechanism
+        np.testing.assert_array_equal(np.sort(warp_mechanisms.numpy()), multi_panel)
         tables = solver.panel_index.numpy()
         offsets = solver.panel_table_offset.numpy()
         packed = np.zeros(solver.factor.shape, dtype=np.float32)
@@ -132,6 +133,7 @@ class TestFixedPanelSubgroups(unittest.TestCase):
             if not warp_path:
                 solver._tiled_solve_mechanism = solver.cooperative_mechanism
                 solver._warp_solve_mechanism = wp.empty(0, dtype=wp.int32, device="cuda:0")
+                solver._sparse_warp_solve_mechanism = wp.empty(0, dtype=wp.int32, device="cuda:0")
             with wp.ScopedCapture(device="cuda:0") as capture:
                 solver.solve(rhs, result)
             sample_rng = np.random.default_rng(7)

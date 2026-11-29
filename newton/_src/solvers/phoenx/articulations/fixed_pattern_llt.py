@@ -1765,19 +1765,25 @@ class FixedPatternPanelLLT:
             _make_subgroup_solve_kernel(block_size, self.subgroup_packed) if subgroup_mechanisms.size else None
         )
         self.cooperative_mechanism = wp.array(cooperative_mechanisms, dtype=wp.int32, device=self.device)
-        # Multi-panel mechanisms up to WARP_SOLVE_MAX_ROWS rows solve on one warp
-        # from shared memory; one-panel ones keep the tile solve's rounding.
+        # Multi-panel 16-wide mechanisms stream their stored panels on one warp
+        # each (RTX 3080 Laptop, 1024 worlds: H1 frames 40.7 -> 33.3 ms against
+        # the dense warp solve below). Other multi-panel mechanisms up to
+        # WARP_SOLVE_MAX_ROWS rows solve on one warp from shared memory;
+        # one-panel ones keep the tile solve's rounding.
         tile_counts = np.asarray(self.symbolic.tile_counts, dtype=np.int32)[cooperative_mechanisms]
-        fits_warp = (tile_counts > 1) & (tile_counts * block_size <= WARP_SOLVE_MAX_ROWS) & self.device.is_cuda
-        self._warp_solve_mechanism = wp.array(cooperative_mechanisms[fits_warp], dtype=wp.int32, device=self.device)
-        # Longer 16-wide mechanisms stream their stored panels on one warp each.
         fits_sparse_warp = (
-            ~fits_warp
-            & (tile_counts > 1)
+            (tile_counts > 1)
             & (tile_counts * block_size <= SPARSE_WARP_SOLVE_MAX_ROWS)
             & (block_size == 16)
             & self.device.is_cuda
         )
+        fits_warp = (
+            ~fits_sparse_warp
+            & (tile_counts > 1)
+            & (tile_counts * block_size <= WARP_SOLVE_MAX_ROWS)
+            & self.device.is_cuda
+        )
+        self._warp_solve_mechanism = wp.array(cooperative_mechanisms[fits_warp], dtype=wp.int32, device=self.device)
         self._sparse_warp_solve_mechanism = wp.array(
             cooperative_mechanisms[fits_sparse_warp], dtype=wp.int32, device=self.device
         )
