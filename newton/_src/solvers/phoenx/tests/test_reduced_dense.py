@@ -1167,10 +1167,10 @@ class TestReducedDenseBackend(unittest.TestCase):
         """Fused point and patch substeps over one or two contact chunks track the unfused dense backend.
 
         Twelve legs' points take one chunk with point friction and two with patch friction;
-        24 legs' points take two chunks with either.
+        28 legs' points take two chunks with point friction and three with patch friction.
         """
         device = _require_cuda(self)
-        for legs in (12, 24):
+        for legs in (12, 28):
             with self.subTest(legs=legs):
                 self._check_fused_substep_tracks_dense_operator(_make_centipede_fleet(device, worlds=3, legs=legs))
 

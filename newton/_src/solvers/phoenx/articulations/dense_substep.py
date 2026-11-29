@@ -281,13 +281,13 @@ def _solve_point_sweep(
     return result
 
 
-CHUNK_POINTS = 20
+CHUNK_POINTS = 24
 """Contact points one chunk solves at once with point friction.
 
-A point's lane projects it, and each lane forms the rows ``lane`` and ``lane + 32`` of the
-chunk's three rows per point. Two flat feet with a carried object on them make up to
-eighteen points: in smaller chunks such robots formed every chunk's rows on every round, and
-set the kernels' time.
+A point's lane projects it, and the lanes form the chunk's three rows per point 32 at a time.
+A humanoid standing on two flat feet reports up to 24 points with the speculative ones of its
+shins: in smaller chunks such robots swept two chunks in alternating rounds, which set the
+kernels' time. Larger chunks cost shared memory, and with it blocks per SM, for every tree.
 """
 
 PATCH_CHUNK_POINTS = 10
