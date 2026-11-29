@@ -879,6 +879,69 @@ restructuring the contact field accesses of the row solve, not tuning
 the launch. The collision passes (~30% of the frame) are bound by a tail of
 GJK / MPR overlap refinements (GJK kernel at 0.4% SM throughput).
 
+## Reduced RL robots against MuJoCo Warp and Steel on a laptop GPU (2026-11-29)
+
+RTX 3080 Laptop (48 SMs, sm_86, 4 MB L2), CUDA graphs, 4 substeps x 8
+iterations, env-steps/s. The scenes give every solver the same model and the
+same Newton contacts: rigid contact material (`121b35e20`), zero contact gap
+and `use_mujoco_contacts=False` (`533741a9f`), rotor armature on the MJCF G1
+(`835ffd7b4`), and PhoenX told that each substep continues the last
+(`130ab3b3e`), as the PhoenX RL environments already do. Every solver then
+rests the G1s at 0.791 m and collapses H1 alike.
+
+| scene | worlds | PhoenX reduced | MuJoCo Warp | Steel colored |
+|-------|--------|----------------|-------------|---------------|
+| G1 29-DOF MJCF | 1024 | 274k | 259k | 96k |
+| G1 29-DOF MJCF | 4096 | 342k | 344k | 134k |
+| H1 | 1024 | 437k | 380k | 132k |
+| H1 | 4096 | 572k | 569k | 187k |
+| G1 with hands (44 joints) | 1024 | 106k | 177k | 72k |
+| G1 with hands (44 joints) | 4096 | 132k | 212k | 97k |
+
+`maximal_direct` runs these robots 3-4x slower than `reduced`.
+
+Fused dense substep (trees of at most 32 joints), each commit measured on
+the matched scenes and physics-checked:
+
+| commit | change | effect |
+|--------|--------|--------|
+| `8e140dfc0` | point friction state in the owning lane's registers | Anymal 9.3 -> 8.7 ms, G1 bitwise |
+| `2d3e0f7cb` | rolled row-formation loop (unrolled slots inlined the row paths per slot) | G1, H1 -4.5%, bitwise |
+| `5c1d07b32` | cache a chunk's formed rows between its visits of a kernel | G1 -6%, H1 -5%, bitwise |
+| `9c69894a2` | skip separated unloaded points between the first and last sweep | G1 -8%, H1 -12%, Anymal -10% |
+| `eb6704468` | 24-point chunks | G1 (24 points) -17%, others neutral |
+
+Findings:
+
+- Nsight on the biased kernel: 8.8 warps/SM (168 registers, about 10 KB of
+  shared memory per one-warp block), issue slots 34% busy, 6.8 cycles
+  between a warp's instructions: latency bound. 32-thread blocks cap sm_86
+  at 16 warps/SM whatever the registers.
+- In-kernel `clock64` probes (articulation 0, eager): with 24 points per G1
+  the contact phase was 75-80% of both kernels, a 20-point chunk costing
+  about 25k cycles to form and 22k per sweep (1100 per point: three warp
+  reductions, the projection, a broadcast). With 8 touching points the biased
+  kernel splits about frames 14%, factor 12%, forces 5%, contacts 45%,
+  dynamics 10%, integration 14%; iterations 8 -> 2 save only 8%.
+- `wp.ScopedTimer` kernel sums miss CUB sorts and scans: the ABA G1 with
+  hands summed 20 ms eagerly against 50 ms eager wall time and 42 ms in the
+  graph. Compare modes by wall time or nsys.
+- Speculative contacts dominated before the gap fix: 67% of a standing G1's
+  points and 86% of a lying H1's were 5-15 mm apart.
+
+Refuted or deferred:
+
+| idea | result |
+|------|--------|
+| several one-warp trees per block (2-4) with 12-24 warps/SM bounds | 9.25 -> 9.5-10.3 ms (Anymal) |
+| contact-space (Delassus) sweep in the chunk: A = Z Z^T, lane-owned row velocities | sweep -35% per point, but forming A costs a sweep and its 7.5 KB cut occupancy: G1 30.5 -> 42.8, Anymal 8.8 -> 12.0 ms |
+| 32-point chunks | worse on every scene |
+| skipping whole chunk visits whose points all rest | never triggers: a G1's touching points spread over both chunks |
+| removing Warp's negative-index wrap from `array.h` (diagnostic) | Anymal unchanged, G1 maximal -4% |
+| compiling out the midpoint integrator | unchanged; no tree took it |
+| ABA contact tile with the register point solve (`c75d52a85`) | G1 with hands 38.6 -> 38.05 ms: the tile is bound by per-point row loads and DOF-wide tile reductions |
+| fused substep for 33-64 joints (two joint slots per lane or two warps per tree) | feasible, but about 15 per-joint values live across phases and a 49-DOF tree needs about 16 KB of shared memory: estimated 25-32 ms for G1 with hands against 38 ms, for a large change |
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
