@@ -1046,13 +1046,15 @@ def _make_streamed_factor_kernel(masked: bool):
 
     The cooperative MathDx factor runs one mechanism per one-warp block, so an
     SM holds only 16 mechanisms. Here each warp streams its mechanism's stored
-    panels from global memory in the order of the cooperative factor: lane
-    ``l`` keeps row ``l % 16`` and columns ``8 (l / 16) .. 8 (l / 16) + 7`` of
-    the panel being updated in registers, and every product ``L_a L_b^T``
-    stages ``L_b`` in padded shared rows. The diagonal block is factored in
-    shared memory (padded rows and columns as identity, like the cooperative
-    factor), its upper triangle cleared, and each panel below solves its
-    rows against it on one lane per row; rows past the dimension stay zero.
+    panels from global memory in the order of the cooperative factor. For the
+    diagonal block, lane ``l`` keeps row ``l % 16`` and columns
+    ``8 (l / 16) .. 8 (l / 16) + 7`` in registers; every product ``L_a L_b^T``
+    stages ``L_b`` transposed in shared memory for vector loads. The block is
+    factored in registers with shuffled pivot columns (padded rows and columns
+    as identity, like the cooperative factor, upper triangle cleared). The
+    panels below go two at a time, one per half warp with a whole row per
+    lane, and solve against the block column by column; rows past the
+    dimension stay zero.
     """
     snippet = f"""
 #if defined(__CUDA_ARCH__)
@@ -1061,15 +1063,13 @@ def _make_streamed_factor_kernel(masked: bool):
     constexpr int P = B * B;
     constexpr int W = {SPARSE_WARP_SOLVE_WARPS};
     constexpr int T = B + 4;
-    __shared__ __align__(16) float right_all[W][B * T];
+    __shared__ __align__(16) float right_all[W][2 * B * T];
     __shared__ float diagonal_all[W][B * S];
-    __shared__ float panel_all[W][B * S];
     __shared__ float inverse_all[W][B];
     const int warp = (threadIdx.x >> 5) % W;
     // right[t * T + c] holds L_b[c][t]: a lane reads its eight columns with two vector loads.
     float* right = right_all[warp];
     float* diagonal = diagonal_all[warp];
-    float* panel = panel_all[warp];
     float* inverse_diagonal = inverse_all[warp];
     const float* source = matrix.data;
     float* target = factor.data;
@@ -1148,68 +1148,80 @@ def _make_streamed_factor_kernel(masked: bool):
             a[1] = make_float4(out[4], out[5], out[6], out[7]);
         }}
         __syncwarp();
-        // Panels below: L_ik = (A_ik - sum_j L_ij L_kj^T) L_kk^-T.
+        // Panels below: L_ik = (A_ik - sum_j L_ij L_kj^T) L_kk^-T, two at a time:
+        // half h of the warp takes panel pair + h, lane l its row l % 16 whole.
         const int backward_end = backward_start.data[slot + 1];
-        for (int entry = backward_start.data[slot]; entry < backward_end; ++entry) {{
-            const int below_tile = backward_tile.data[entry];
-            const int below_panel = backward_panel.data[entry];
-            {{
-                const float4* a = reinterpret_cast<const float4*>(source + below_panel * P + r * B + h * 8);
-                const float4 x = a[0];
-                const float4 y = a[1];
-                acc[0] = x.x; acc[1] = x.y; acc[2] = x.z; acc[3] = x.w;
-                acc[4] = y.x; acc[5] = y.y; acc[6] = y.z; acc[7] = y.w;
-            }}
-            const int update_end = offdiag_update_start.data[entry + 1];
-            for (int update = offdiag_update_start.data[entry]; update < update_end; ++update) {{
-                const float4* b = reinterpret_cast<const float4*>(target + offdiag_update_right.data[update] * P + r * B + h * 8);
-                const float4 x = b[0];
-                const float4 y = b[1];
-                const float4* a = reinterpret_cast<const float4*>(target + offdiag_update_left.data[update] * P + r * B);
-                float left[B];
+        float* half_right = right + h * B * T;
+        for (int pair = backward_start.data[slot]; pair < backward_end; pair += 2) {{
+            const int entry = pair + h;
+            const bool live = entry < backward_end;
+            int below_tile = 0;
+            int below_panel = 0;
+            int update_begin = 0;
+            int update_count = 0;
+            float row[B];
+#pragma unroll
+            for (int c = 0; c < B; ++c) row[c] = 0.0f;
+            if (live) {{
+                below_tile = backward_tile.data[entry];
+                below_panel = backward_panel.data[entry];
+                update_begin = offdiag_update_start.data[entry];
+                update_count = offdiag_update_start.data[entry + 1] - update_begin;
+                const float4* a = reinterpret_cast<const float4*>(source + below_panel * P + r * B);
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {{
                     const float4 v = a[q];
-                    left[4 * q] = v.x; left[4 * q + 1] = v.y; left[4 * q + 2] = v.z; left[4 * q + 3] = v.w;
-                }}
-                __syncwarp();
-                right[(h * 8 + 0) * T + r] = x.x; right[(h * 8 + 1) * T + r] = x.y;
-                right[(h * 8 + 2) * T + r] = x.z; right[(h * 8 + 3) * T + r] = x.w;
-                right[(h * 8 + 4) * T + r] = y.x; right[(h * 8 + 5) * T + r] = y.y;
-                right[(h * 8 + 6) * T + r] = y.z; right[(h * 8 + 7) * T + r] = y.w;
-                __syncwarp();
-#pragma unroll
-                for (int t = 0; t < B; ++t) {{
-                    const float4 u = *reinterpret_cast<const float4*>(right + t * T + h * 8);
-                    const float4 v = *reinterpret_cast<const float4*>(right + t * T + h * 8 + 4);
-                    acc[0] -= left[t] * u.x; acc[1] -= left[t] * u.y; acc[2] -= left[t] * u.z; acc[3] -= left[t] * u.w;
-                    acc[4] -= left[t] * v.x; acc[5] -= left[t] * v.y; acc[6] -= left[t] * v.z; acc[7] -= left[t] * v.w;
+                    row[4 * q] = v.x; row[4 * q + 1] = v.y; row[4 * q + 2] = v.z; row[4 * q + 3] = v.w;
                 }}
             }}
-            __syncwarp();
-            {{
-                float* row = panel + r * S + h * 8;
+            const int updates = max(update_count, __shfl_xor_sync(0xffffffffu, update_count, 16));
+            for (int u = 0; u < updates; ++u) {{
+                const bool active = u < update_count;
+                float left[B];
+                float column[B];
+                if (active) {{
+                    const float4* a = reinterpret_cast<const float4*>(target + offdiag_update_left.data[update_begin + u] * P + r * B);
+                    const float4* b = reinterpret_cast<const float4*>(target + offdiag_update_right.data[update_begin + u] * P + r * B);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) row[i] = acc[i];
+                    for (int q = 0; q < 4; ++q) {{
+                        const float4 v = a[q];
+                        left[4 * q] = v.x; left[4 * q + 1] = v.y; left[4 * q + 2] = v.z; left[4 * q + 3] = v.w;
+                        const float4 w = b[q];
+                        column[4 * q] = w.x; column[4 * q + 1] = w.y; column[4 * q + 2] = w.z; column[4 * q + 3] = w.w;
+                    }}
+                }}
+                __syncwarp();
+                if (active) {{
+#pragma unroll
+                    for (int c = 0; c < B; ++c) half_right[c * T + r] = column[c];
+                }}
+                __syncwarp();
+                if (active) {{
+#pragma unroll
+                    for (int t = 0; t < B; ++t) {{
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {{
+                            const float4 v = *reinterpret_cast<const float4*>(half_right + t * T + 4 * q);
+                            row[4 * q] -= left[t] * v.x; row[4 * q + 1] -= left[t] * v.y;
+                            row[4 * q + 2] -= left[t] * v.z; row[4 * q + 3] -= left[t] * v.w;
+                        }}
+                    }}
+                }}
             }}
-            __syncwarp();
-            if (h == 0) {{
+            if (live) {{
                 const bool valid = below_tile * B + r < dimension;
                 // Column by column: each solved entry updates the later ones, so the
                 // dependent chain is one multiply and one multiply-add per column.
-                float x[B];
-#pragma unroll
-                for (int c = 0; c < B; ++c) x[c] = panel[r * S + c];
 #pragma unroll
                 for (int c = 0; c < B; ++c) {{
-                    x[c] *= inverse_diagonal[c];
+                    row[c] *= inverse_diagonal[c];
 #pragma unroll
-                    for (int later = c + 1; later < B; ++later) x[later] -= diagonal[later * S + c] * x[c];
+                    for (int later = c + 1; later < B; ++later) row[later] -= diagonal[later * S + c] * row[c];
                 }}
                 float4* a = reinterpret_cast<float4*>(target + below_panel * P + r * B);
 #pragma unroll
                 for (int q = 0; q < 4; ++q)
-                    a[q] = valid ? make_float4(x[4 * q], x[4 * q + 1], x[4 * q + 2], x[4 * q + 3])
+                    a[q] = valid ? make_float4(row[4 * q], row[4 * q + 1], row[4 * q + 2], row[4 * q + 3])
                                  : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }}
             __syncwarp();
