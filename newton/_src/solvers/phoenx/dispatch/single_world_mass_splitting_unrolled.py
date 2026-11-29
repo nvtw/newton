@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 import warp as wp
 
-from newton._src.solvers.phoenx.dispatch.mass_splitting_common import solve_auxiliary_constraints
+from newton._src.solvers.phoenx.dispatch.auxiliary import solve_auxiliary_constraints
 
 if TYPE_CHECKING:
     from newton._src.solvers.phoenx.simulation import PhoenXWorld

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import warp as wp
 
+from newton._src.solvers.phoenx.dispatch.auxiliary import solve_auxiliary_constraints
 from newton._src.solvers.phoenx.islands.iteration_schedule import IslandIterationSchedule
 
 if TYPE_CHECKING:
@@ -85,18 +86,7 @@ class SingleWorldDispatcher:
             w._warm_start_owned_contacts()
             direct.solve(use_bias=True)
             direct.resolve_bounded_drives(idt, use_bias=True)
-        w._solve_owned_contacts_after_sweeps()
-        if w._maximal_tree_projector is not None:
-            # The owned-contact warm start factored the trees at these poses; a
-            # bounded drive may have changed some trees' generalized mass since.
-            skip_unchanged = bool(w._direct_tree_contacts and w._tree_response_factored)
-            if w._direct_tree_contacts:
-                w._maximal_tree_projector.factor_contact_response(skip_unchanged=skip_unchanged)
-            else:
-                w._maximal_tree_projector.project(use_bias=True, idt=idt)
-            w._solve_maximal_articulated_contacts(use_bias=True, refresh_mobility=True, skip_unchanged=skip_unchanged)
-        if w._reduced_constraints_active_this_step:
-            w._reduced_articulation.solve_constraints(w, idt, relax=False)
+        solve_auxiliary_constraints(w, idt, relax=False)
 
     def relax(self, idt: wp.float32) -> None:
         w = self._world
@@ -115,13 +105,7 @@ class SingleWorldDispatcher:
         elif direct is not None and direct.enabled:
             direct.solve(use_bias=False)
             direct.resolve_bounded_drives(idt, use_bias=False)
-        w._solve_direct_contacts(use_bias=False, refresh_mobility=False)
-        if w._maximal_tree_projector is not None:
-            if not w._direct_tree_contacts:
-                w._maximal_tree_projector.project(use_bias=False, idt=idt)
-            w._solve_maximal_articulated_contacts(use_bias=False, refresh_mobility=False)
-        if w._reduced_constraints_active_this_step:
-            w._reduced_articulation.solve_constraints(w, idt, relax=True)
+        solve_auxiliary_constraints(w, idt, relax=True)
 
 
 __all__ = ["SingleWorldDispatcher"]
