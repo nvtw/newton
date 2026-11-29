@@ -1589,7 +1589,13 @@ class FixedPatternPanelLLT:
         self._factor_cooperative = _make_cooperative_factor_kernel(block_size, self._masked_cooperative_factor)
         self._solve_cooperative = _make_cooperative_solve_kernel(block_size)
         self._solve_grouped_rhs_batch = _make_grouped_rhs_batch_solve_kernel(block_size)
-        self._cooperative_solve_block_dim = 128 if block_size == 32 else 64
+        # One warp per mechanism for 16-wide panels: the MathDx tile steps of
+        # these small panels wait on block barriers and shared-memory replays,
+        # and one-warp blocks keep more mechanisms in flight (RTX 3080 Laptop,
+        # G1: factor 26.1 -> 12.2 ms and solve 15.2 -> 13.6 ms per frame at
+        # 1024 worlds, against 128- and 64-thread blocks).
+        self._cooperative_factor_block_dim = 128 if block_size == 32 else 32
+        self._cooperative_solve_block_dim = 128 if block_size == 32 else 32
         # Chains reduced by PCR are independent of the panel LLT mechanisms;
         # a side stream forks them into a parallel graph branch.
         self._pcr_stream = (
@@ -1688,7 +1694,7 @@ class FixedPatternPanelLLT:
             wp.launch_tiled(
                 self._factor_cooperative,
                 dim=mechanisms.size,
-                block_dim=128,
+                block_dim=self._cooperative_factor_block_dim,
                 inputs=[
                     mechanisms,
                     self.mechanism_dirty,
