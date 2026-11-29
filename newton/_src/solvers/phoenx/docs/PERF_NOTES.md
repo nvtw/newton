@@ -781,11 +781,14 @@ instructions per scheduler cycle, memory throughput a few percent.
 | `0abb74e7a` | Post-sweep tree refactor and mobility only for trees whose generalized mass changed | G1 1024 +3.9% |
 | `fb783f27d` | Effective masses from the Delassus diagonal blocks (refresh pass removed for direct tree contacts) | G1 1024 +3.6% |
 | `53dbc1b42` | Contact-space sweep on one warp per tree (two per block), wrenches applied in a separate tree pass | G1 1024 +9.8%, H1 +5%, Anymal +7% |
+| `749657fd5` | Relax sweep keeps the biased Delassus block (approximation, like its effective masses) | G1 1024 +2.5% |
+| `38ba0a68d` | 16-wide panel LLT factor and solve on one warp per mechanism (MathDx compiled for 32 threads) | factor 26.1 -> 12.2 ms, solve 15.2 -> 13.6 ms, G1 1024 +17% |
 
-G1 4096: 11.5k -> 35.6k env-steps/s (460.8 ms per frame); G1 512 from
-4.3k. Same harness, 1024 worlds, pre-session code against `0abb74e7a`:
-G1 837.4 -> 142.4 ms, H1 477.4 -> 73.1 ms, Anymal (`anymal_rl`)
-276-457 -> 43.6 ms. Quality over 90 frames at 256 worlds (root height, drift, speeds,
+G1 4096: 11.5k -> 43.5k env-steps/s (376.8 ms per frame; 2048: 42.1k,
+8192: 43.8k), 10.1x the 4.3k of G1 at 512 worlds before this round. Same harness, 1024 worlds, pre-session code against `38ba0a68d`:
+G1 837.4 -> 104.6 ms, H1 477.4 -> 60.8 ms, Anymal (`anymal_rl`)
+276-457 -> 34.5 ms. The bottle bed (`bench_bottle_bed --bed 3`, single
+world, island sweep) is unchanged at 46-48 ms. Quality over 90 frames at 256 worlds (root height, drift, speeds,
 falls, NaNs) matches the per-point sweep to four decimals.
 
 Measured and not kept:
@@ -803,6 +806,9 @@ Measured and not kept:
 | Direct-equality matrix assembly from per-row endpoint responses (precomputed `M^-1 J^T`) | assembly + precompute 5.7 ms, unchanged |
 | Delassus prepare on one warp per tree (two trees per block) | 12.31 -> 12.36 ms |
 | `launch_bounds` 12 / 16 blocks per SM on the one-warp contact-space sweep | 12.5 -> 18.7 / 24.2 ms |
+| Direct relax factor overlapped on its side stream (multi-world join before the relax solve) | G1 1024 125.2 -> 127.4 ms |
+| `launch_bounds` on the block-world relax kernel (24 / 32 blocks per SM), prepare-rows block size 64 / 128 | unchanged |
+| Bottle bed: island kernels at two blocks per SM (`launch_bounds`) / 2 merged warps per block | 51.5-55 ms / 46.5-48 ms against 46-48 ms |
 | One-warp-per-mechanism panel factor (native, padded shared tiles, 2x4 register-blocked GEMM, split triangular solve) instead of MathDx | 3.26 -> 4.15-4.36 ms per launch (G1 1024); 111k warp instructions per mechanism, the serial Cholesky / solve / load chains dominate on one warp |
 
 Remaining at G1 4096 (eager kernel sums, 623 ms): contact-space sweep
