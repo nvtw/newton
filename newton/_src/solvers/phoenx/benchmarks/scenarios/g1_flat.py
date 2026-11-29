@@ -153,11 +153,19 @@ def build(
     # can swap ``state_0`` / ``state_1`` in place across substeps.
     box = {"state_0": state_0, "state_1": state_1}
 
+    # PhoenX keeps its articulation state between the steps of this loop, which never
+    # edits the state it hands back: every step after the first continues the last.
+    continuation = {"state_is_continuation": False, "state_kinematics_valid": True} if solver_name == "phoenx" else None
+
     def simulate_one_frame() -> None:
         for _ in range(outer_steps):
             model.collide(box["state_0"], contacts)
             box["state_0"].clear_forces()
-            solver.step(box["state_0"], box["state_1"], control, contacts, call_dt)
+            if continuation is None:
+                solver.step(box["state_0"], box["state_1"], control, contacts, call_dt)
+            else:
+                solver.step(box["state_0"], box["state_1"], control, contacts, call_dt, **continuation)
+                continuation["state_is_continuation"] = True
             box["state_0"], box["state_1"] = box["state_1"], box["state_0"]
 
     wp.synchronize_device()
