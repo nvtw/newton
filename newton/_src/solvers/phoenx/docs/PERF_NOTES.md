@@ -973,7 +973,29 @@ PGS sweeps 10% (195 registers, 16.7% occupancy, mostly idle joint-limit
 rows), cooperative factor 9%, streamed solve 8%, direct row preparation
 7%, tree factor 7%, contact-space sweep 7%. `mwbench` state hashes differ
 between identical G1 runs, so bitwise A/B is unavailable for these
-scenes.
+scenes (the 29-DOF MJCF G1 is deterministic and serves as the bitwise
+check).
+
+Follow-up round (same setup, base `815565ef3`):
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `17d299796` | Sweep kernels record per world whether any row impulse changed; a later biased sweep skips a world whose previous sweep changed nothing when no projection changed velocities since (`sweep_dirty`) | H1 36.0 -> 33.7, 29-DOF G1 50.2 -> 46.8 ms, bitwise |
+| `cc019a90e` | After a sweep idle in every world, the unbiased projection's right-hand side and bound scan return at once | H1 31.4 -> 30.0, 29-DOF G1 44.1 -> 41.3 ms, bitwise |
+| `17049ae76` | The streamed solve takes a second right-hand side; a biased solve also solves the bias velocity, reused by `compute_bias_velocity` until a factor or row refresh | G1 -1.5%, H1 -1%, bitwise per right-hand side |
+
+Round totals: G1 with hands 67.0 -> 65.0 ms, 29-DOF G1 46.2 -> 40.2, H1
+33.2 -> 29.4, Anymal 30.9 -> 28.2, DR Legs 129.7 -> 123.5 ms. Standing
+H1, Anymal, 29-DOF G1 and DR Legs fleets change no limit-row impulse in
+any sweep; G1 with hands keeps a few active hand limits in most worlds,
+so its sweeps do not go idle.
+
+Measured and not kept: refreshing only the velocity-dependent anchor-arc
+bias at the start of substeps 2..n (rows prepared by the previous
+relaxation at the same poses): bitwise equal but unchanged (29-DOF G1
+40.2 -> 40.3, H1 29.5 -> 29.5 ms). Per-mechanism skips inside the solve
+were not attempted: on every benchmark scene the projections are active
+in all worlds or in none.
 
 ## Batched humanoid comparison
 
