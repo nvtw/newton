@@ -74,6 +74,11 @@ def build(
             parse_visuals=False,
         )
         g1.joint_q[2] = 0.8
+        # The MJCF carries no rotor armature; give its joints the USD asset's, as the RL
+        # environment does. Without it the stiff drives of the light wrist and ankle links
+        # chatter in solvers that integrate the drive stiffness explicitly.
+        for dof in range(6, g1.joint_dof_count):
+            g1.joint_armature[dof] = 0.01
     else:
         raise ValueError(f"unknown G1 asset {asset!r}")
     for i in range(6, g1.joint_dof_count):
