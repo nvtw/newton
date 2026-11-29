@@ -158,9 +158,14 @@ _SCRATCH_TREE_WORDS = _TREE_ROW_WRENCH + 6 * _DELASSUS_ROWS
 # space, its point count, and each point's contact and column.
 _TABLE_STATE = 0
 _TABLE_POINTS = 1
-_TABLE_CONTACT = 2
+_TABLE_SLOTS = 2
+_TABLE_CONTACT = 3
 _TABLE_COLUMN = _TABLE_CONTACT + _DELASSUS_POINTS
-_TABLE_WIDTH = _TABLE_COLUMN + _DELASSUS_POINTS
+_TABLE_POINT_SLOT = _TABLE_COLUMN + _DELASSUS_POINTS
+_TABLE_SLOT_LANE = _TABLE_POINT_SLOT + _DELASSUS_POINTS
+_TABLE_WIDTH = _TABLE_SLOT_LANE + _DELASSUS_BODIES
+#: Lanes of the contact-space sweep per tree: the point loop needs one warp.
+CONTACT_SPACE_SWEEP_WIDTH = 32
 _SCRATCH_IMPULSE = 0
 _SCRATCH_RHS = 1
 _SCRATCH_PARENT_RHS = 2
@@ -707,6 +712,23 @@ def _row_lane_wrench(
 
 
 @wp.func
+def _store_point_impulse(
+    base: _shared_handle, offset: wp.int32, tree_width: wp.int32, point: wp.int32, impulse: wp.vec3f
+):
+    """Keep a point's summed world impulse where the Delassus rebuild staged its row wrenches."""
+    index = _tree_word(offset, tree_width, wp.int32(_TREE_ROW_WRENCH) + wp.int32(3) * point)
+    _store(base, index, impulse[0])
+    _store(base, index + wp.int32(1), impulse[1])
+    _store(base, index + wp.int32(2), impulse[2])
+
+
+@wp.func
+def _load_point_impulse(base: _shared_handle, offset: wp.int32, tree_width: wp.int32, point: wp.int32):
+    index = _tree_word(offset, tree_width, wp.int32(_TREE_ROW_WRENCH) + wp.int32(3) * point)
+    return wp.vec3f(_load(base, index), _load(base, index + wp.int32(1)), _load(base, index + wp.int32(2)))
+
+
+@wp.func
 def _load_row_wrench(base: _shared_handle, offset: wp.int32, tree_width: wp.int32, row: wp.int32):
     index = _tree_word(offset, tree_width, wp.int32(_TREE_ROW_WRENCH) + row)
     return wp.spatial_vectorf(
@@ -849,6 +871,7 @@ def prepare_maximal_contact_space_kernel(
                         _store_int(
                             scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_SLOT_LANE) + slot), body_lane
                         )
+                        point_table[articulation, wp.int32(_TABLE_SLOT_LANE) + slot] = body_lane
                     slots += wp.int32(1)
                 for offset in range(contact_get_contact_count(columns, column)):
                     _store_int(
@@ -864,8 +887,10 @@ def prepare_maximal_contact_space_kernel(
                     )
                     point_table[articulation, wp.int32(_TABLE_CONTACT) + point] = first + offset
                     point_table[articulation, wp.int32(_TABLE_COLUMN) + point] = column
+                    point_table[articulation, wp.int32(_TABLE_POINT_SLOT) + point] = slot
                     point += wp.int32(1)
             _store_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(7)), slots)
+            point_table[articulation, wp.int32(_TABLE_SLOTS)] = slots
         _sync_tree_lanes(tree_width)
         slots = _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(7)))
         if slots > wp.int32(_DELASSUS_BODIES):
@@ -983,6 +1008,7 @@ def iterate_maximal_contact_space_kernel(
     mobility: wp.array2d[wp.float32],
     delassus: wp.array2d[wp.float32],
     point_table: wp.array2d[wp.int32],
+    slot_wrench: wp.array2d[wp.spatial_vectorf],
     use_bias: wp.bool,
     sweeps: wp.int32,
     tree_width: wp.int32,
@@ -1028,7 +1054,8 @@ def iterate_maximal_contact_space_kernel(
             _row_direction(contacts, contact, row - wp.int32(3) * point),
         )
         _store(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_ROWS) + row), row_velocity)
-    _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
+    for point in range(lane, points, tree_width):
+        _store_point_impulse(scratch, scratch_offset, tree_width, point, wp.vec3f(0.0))
     _sync_tree_lanes(tree_width)
 
     # Consecutive sweeps stay in contact space: the rows keep their velocities
@@ -1061,27 +1088,12 @@ def iterate_maximal_contact_space_kernel(
                     _store(
                         scratch, _tree_word(scratch_offset, tree_width, wp.int32(4 + component)), row_impulse[component]
                     )
-                r0 = cc_get_r0(contacts, contact)
-                r1 = cc_get_r1(contacts, contact)
-                _add_spatial_impulse(
+                _store_point_impulse(
                     scratch,
                     scratch_offset,
                     tree_width,
-                    response,
-                    articulation,
-                    contact_get_body1(columns, column),
-                    -impulse,
-                    -wp.cross(r0, impulse),
-                )
-                _add_spatial_impulse(
-                    scratch,
-                    scratch_offset,
-                    tree_width,
-                    response,
-                    articulation,
-                    contact_get_body2(columns, column),
-                    impulse,
-                    wp.cross(r1, impulse),
+                    point,
+                    _load_point_impulse(scratch, scratch_offset, tree_width, point) + impulse,
                 )
             _sync_tree_lanes(tree_width)
             normal_delta = _load(scratch, _tree_word(scratch_offset, tree_width, wp.int32(4)))
@@ -1105,6 +1117,67 @@ def iterate_maximal_contact_space_kernel(
                     )
             _sync_tree_lanes(tree_width)
 
+    # Each contact body sums its points' wrenches, in point order, for
+    # :func:`apply_maximal_contact_space_kernel`.
+    slots = point_table[articulation, wp.int32(_TABLE_SLOTS)]
+    if lane < slots:
+        body_lane = point_table[articulation, wp.int32(_TABLE_SLOT_LANE) + lane]
+        total = wp.spatial_vectorf(0.0)
+        for point in range(points):
+            if point_table[articulation, wp.int32(_TABLE_POINT_SLOT) + point] == lane:
+                contact = _load_int(
+                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point)
+                )
+                column = _load_int(
+                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_COLUMN) + point)
+                )
+                impulse = _load_point_impulse(scratch, scratch_offset, tree_width, point)
+                if _tree_lane(response, articulation, contact_get_body1(columns, column)) == body_lane:
+                    torque = -wp.cross(cc_get_r0(contacts, contact), impulse)
+                    total = total + wp.spatial_vectorf(
+                        -impulse[0], -impulse[1], -impulse[2], torque[0], torque[1], torque[2]
+                    )
+                else:
+                    torque = wp.cross(cc_get_r1(contacts, contact), impulse)
+                    total = total + wp.spatial_vectorf(
+                        impulse[0], impulse[1], impulse[2], torque[0], torque[1], torque[2]
+                    )
+        slot_wrench[articulation, lane] = total
+
+
+@wp.kernel(enable_backward=False)
+def apply_maximal_contact_space_kernel(
+    tree: MaximalTreeProjectorData,
+    response: MaximalContactResponseData,
+    bodies: BodyContainer,
+    dynamic_accumulated_impulse: wp.array[wp.float32],
+    point_table: wp.array2d[wp.int32],
+    slot_wrench: wp.array2d[wp.spatial_vectorf],
+    tree_width: wp.int32,
+):
+    """Push the contact bodies' wrenches of :func:`iterate_maximal_contact_space_kernel` through their trees."""
+    tid = wp.tid()
+    articulation = tid // tree_width
+    lane = tid - articulation * tree_width
+    scratch = _scratch_base()
+    scratch_offset = _scratch_offset(tid, tree_width)
+    if point_table[articulation, wp.int32(_TABLE_STATE)] != wp.int32(1):
+        return
+    _zero_scratch_impulse(tree, scratch, scratch_offset, articulation, lane, tree_width)
+    _sync_tree_lanes(tree_width)
+    if lane < point_table[articulation, wp.int32(_TABLE_SLOTS)]:
+        _store_spatial(
+            scratch,
+            _scratch_index(
+                scratch_offset,
+                tree_width,
+                wp.int32(_SCRATCH_IMPULSE),
+                point_table[articulation, wp.int32(_TABLE_SLOT_LANE) + lane],
+            ),
+            tree_width,
+            slot_wrench[articulation, lane],
+        )
+    _sync_tree_lanes(tree_width)
     _apply_scratch_impulse(
         tree,
         response,
@@ -1324,6 +1397,10 @@ class MaximalContactRunSchedule:
         )
         #: Per tree, the cached contact-space state and point table (see ``_TABLE_*``).
         self.point_table = wp.zeros((self.projector.articulation_count, _TABLE_WIDTH), dtype=wp.int32, device=device)
+        #: Per tree and contact body slot, the wrench a contact-space sweep leaves for its apply pass.
+        self.slot_wrench = wp.zeros(
+            (self.projector.articulation_count, _DELASSUS_BODIES), dtype=wp.spatial_vectorf, device=device
+        )
         self.mobility = wp.zeros(
             (6, max(1, int(contact_capacity))),
             dtype=wp.float32,
@@ -1363,7 +1440,9 @@ class MaximalContactRunSchedule:
 
 
 __all__ = [
+    "CONTACT_SPACE_SWEEP_WIDTH",
     "MaximalContactRunSchedule",
+    "apply_maximal_contact_space_kernel",
     "iterate_maximal_contact_runs_kernel",
     "iterate_maximal_contact_space_kernel",
     "prepare_maximal_contact_space_kernel",

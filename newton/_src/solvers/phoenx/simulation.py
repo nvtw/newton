@@ -25,7 +25,9 @@ from newton._src.solvers.phoenx.articulations.direct_contact_gs import (
 )
 from newton._src.solvers.phoenx.articulations.direct_contact_response import DirectContactResponse
 from newton._src.solvers.phoenx.articulations.maximal_contact_gs import (
+    CONTACT_SPACE_SWEEP_WIDTH,
     MaximalContactRunSchedule,
+    apply_maximal_contact_space_kernel,
     iterate_maximal_contact_runs_kernel,
     iterate_maximal_contact_space_kernel,
     prepare_maximal_contact_space_kernel,
@@ -5530,9 +5532,10 @@ class PhoenXWorld:
             ],
             device=self.device,
         )
+        # The point loop runs on one warp per tree, two trees per block.
         wp.launch(
             iterate_maximal_contact_space_kernel,
-            dim=projector.contact_launch_dim,
+            dim=projector.articulation_count * CONTACT_SPACE_SWEEP_WIDTH,
             block_dim=projector.block_dim,
             inputs=[
                 projector.data,
@@ -5546,8 +5549,24 @@ class PhoenXWorld:
                 schedule.mobility,
                 schedule.delassus,
                 schedule.point_table,
+                schedule.slot_wrench,
                 wp.bool(use_bias),
                 wp.int32(iterations),
+                wp.int32(CONTACT_SPACE_SWEEP_WIDTH),
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            apply_maximal_contact_space_kernel,
+            dim=projector.contact_launch_dim,
+            block_dim=projector.block_dim,
+            inputs=[
+                projector.data,
+                response.data,
+                self.bodies,
+                projector.dynamic_accumulated_impulse,
+                schedule.point_table,
+                schedule.slot_wrench,
                 wp.int32(projector.contact_tree_width),
             ],
             device=self.device,
