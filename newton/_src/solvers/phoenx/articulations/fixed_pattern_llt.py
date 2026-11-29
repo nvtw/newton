@@ -791,6 +791,194 @@ def _make_warp_solve_kernel(block_size: int, max_tiles: int):
     return solve
 
 
+#: Mechanisms solved by one warp each in a :func:`_make_sparse_warp_solve_kernel` block.
+SPARSE_WARP_SOLVE_WARPS = 4
+#: Longest mechanism whose vector the sparse warp solve keeps in shared memory.
+SPARSE_WARP_SOLVE_MAX_ROWS = 1024
+
+
+@functools.cache
+def _make_sparse_warp_solve_kernel(max_rows: int):
+    """Solve 16-wide panel mechanisms of up to ``max_rows`` rows on one warp each, streaming stored panels.
+
+    The tiled cooperative solve walks the tiles with block barriers and MathDx
+    tile operations on one-warp blocks; an SM then holds only 16 mechanisms.
+    Here each warp keeps its mechanism's vector in shared memory and reads
+    every stored panel once per pass straight from global memory: for the
+    off-diagonal products, lane ``l`` holds row ``l % 16`` and columns
+    ``8 (l / 16) .. 8 (l / 16) + 7`` forward and the transposed slice
+    backward, so a product is eight multiply-adds and one shuffle. The
+    diagonal panel is staged in padded shared rows and eliminated one column
+    per step by a shuffle broadcast. Rows past the dimension stay zero.
+    """
+    assert max_rows % 16 == 0 and max_rows <= SPARSE_WARP_SOLVE_MAX_ROWS
+    snippet = f"""
+#if defined(__CUDA_ARCH__)
+    constexpr int B = 16;
+    constexpr int S = B + 1;
+    constexpr int W = {SPARSE_WARP_SOLVE_WARPS};
+    constexpr unsigned FULL = 0xffffffffu;
+    __shared__ float vector_all[W][{max_rows}];
+    __shared__ float diagonal_all[W][B * S];
+    float* vector = vector_all[(threadIdx.x >> 5) % W];
+    float* diagonal = diagonal_all[(threadIdx.x >> 5) % W];
+    const float* panels = factor.data;
+    const int rows = tiles * B;
+    for (int row = lane; row < rows; row += 32)
+        vector[row] = row < dimension ? rhs.data[vector_offset + permutation.data[vector_offset + row]] : 0.0f;
+    const int r = lane & 15;
+    const int h = lane >> 4;
+    // L y = b, one tile row at a time.
+    for (int tile = 0; tile < tiles; ++tile) {{
+        __syncwarp();
+        float partial = 0.0f;
+        const int end = forward_start.data[adjacency + tile + 1];
+        for (int entry = forward_start.data[adjacency + tile]; entry < end; ++entry) {{
+            const float4* source = reinterpret_cast<const float4*>(panels + forward_panel.data[entry] * 256 + r * B + h * 8);
+            const float4 a = source[0];
+            const float4 b = source[1];
+            const float* y = vector + forward_tile.data[entry] * B + h * 8;
+            partial += a.x * y[0] + a.y * y[1] + a.z * y[2] + a.w * y[3] + b.x * y[4] + b.y * y[5] + b.z * y[6] + b.w * y[7];
+        }}
+        partial += __shfl_xor_sync(FULL, partial, 16);
+        {{
+            const int panel = panel_index.data[table_offset + tile * tiles + tile];
+            const float4* source = reinterpret_cast<const float4*>(panels + panel * 256 + r * B + h * 8);
+            const float4 a = source[0];
+            const float4 b = source[1];
+            float* target = diagonal + r * S + h * 8;
+            target[0] = a.x; target[1] = a.y; target[2] = a.z; target[3] = a.w;
+            target[4] = b.x; target[5] = b.y; target[6] = b.z; target[7] = b.w;
+        }}
+        __syncwarp();
+        const bool valid = tile * B + r < dimension;
+        float value = valid ? vector[tile * B + r] - partial : 0.0f;
+        const float inverse = valid ? 1.0f / diagonal[r * S + r] : 0.0f;
+        float solved = 0.0f;
+#pragma unroll
+        for (int column = 0; column < B; ++column) {{
+            const float coefficient = r > column ? diagonal[r * S + column] : 0.0f;
+            const float pivot = __shfl_sync(FULL, value * inverse, column);
+            value -= coefficient * pivot;
+            solved = r == column ? pivot : solved;
+        }}
+        __syncwarp();
+        if (h == 0) vector[tile * B + r] = solved;
+    }}
+    // L^T x = y, last tile first; lane l now holds column l % 16 and rows 8 (l / 16) .. 8 (l / 16) + 7.
+    for (int reverse = 0; reverse < tiles; ++reverse) {{
+        const int tile = tiles - 1 - reverse;
+        __syncwarp();
+        float partial = 0.0f;
+        const int end = backward_start.data[adjacency + tile + 1];
+        for (int entry = backward_start.data[adjacency + tile]; entry < end; ++entry) {{
+            const float* source = panels + backward_panel.data[entry] * 256 + h * 8 * B + r;
+            const float* x = vector + backward_tile.data[entry] * B + h * 8;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) partial += source[k * B] * x[k];
+        }}
+        partial += __shfl_xor_sync(FULL, partial, 16);
+        {{
+            const int panel = panel_index.data[table_offset + tile * tiles + tile];
+            const float4* source = reinterpret_cast<const float4*>(panels + panel * 256 + r * B + h * 8);
+            const float4 a = source[0];
+            const float4 b = source[1];
+            float* target = diagonal + r * S + h * 8;
+            target[0] = a.x; target[1] = a.y; target[2] = a.z; target[3] = a.w;
+            target[4] = b.x; target[5] = b.y; target[6] = b.z; target[7] = b.w;
+        }}
+        __syncwarp();
+        const bool valid = tile * B + r < dimension;
+        float value = valid ? vector[tile * B + r] - partial : 0.0f;
+        const float inverse = valid ? 1.0f / diagonal[r * S + r] : 0.0f;
+        float solved = 0.0f;
+#pragma unroll
+        for (int back = 0; back < B; ++back) {{
+            const int column = B - 1 - back;
+            const float coefficient = r < column ? diagonal[column * S + r] : 0.0f;
+            const float pivot = __shfl_sync(FULL, value * inverse, column);
+            value -= coefficient * pivot;
+            solved = r == column ? pivot : solved;
+        }}
+        __syncwarp();
+        if (h == 0) vector[tile * B + r] = solved;
+    }}
+    __syncwarp();
+    for (int row = lane; row < dimension; row += 32)
+        solution.data[vector_offset + permutation.data[vector_offset + row]] = vector[row];
+#endif
+"""
+
+    @wp.func_native(snippet)
+    def sparse_warp_solve(
+        factor: wp.array[wp.float32],
+        panel_index: wp.array[wp.int32],
+        forward_start: wp.array[wp.int32],
+        forward_tile: wp.array[wp.int32],
+        forward_panel: wp.array[wp.int32],
+        backward_start: wp.array[wp.int32],
+        backward_tile: wp.array[wp.int32],
+        backward_panel: wp.array[wp.int32],
+        permutation: wp.array[wp.int32],
+        rhs: wp.array[wp.float32],
+        solution: wp.array[wp.float32],
+        table_offset: wp.int32,
+        adjacency: wp.int32,
+        tiles: wp.int32,
+        dimension: wp.int32,
+        vector_offset: wp.int32,
+        lane: wp.int32,
+    ): ...
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def solve(
+        mechanisms: wp.array[wp.int32],
+        dimensions: wp.array[wp.int32],
+        vector_offsets: wp.array[wp.int32],
+        panel_table_offset: wp.array[wp.int32],
+        tile_counts: wp.array[wp.int32],
+        panel_index: wp.array[wp.int32],
+        tile_adjacency_offset: wp.array[wp.int32],
+        forward_start: wp.array[wp.int32],
+        forward_tile: wp.array[wp.int32],
+        forward_panel: wp.array[wp.int32],
+        backward_start: wp.array[wp.int32],
+        backward_tile: wp.array[wp.int32],
+        backward_panel: wp.array[wp.int32],
+        permutation: wp.array[wp.int32],
+        factor: wp.array[wp.float32],
+        rhs: wp.array[wp.float32],
+        solution: wp.array[wp.float32],
+        solve_active: wp.array[wp.int32],
+    ):
+        tid = wp.tid()
+        if solve_active[0] == wp.int32(0):
+            return
+        task = tid >> wp.int32(5)
+        mechanism = mechanisms[task]
+        sparse_warp_solve(
+            factor,
+            panel_index,
+            forward_start,
+            forward_tile,
+            forward_panel,
+            backward_start,
+            backward_tile,
+            backward_panel,
+            permutation,
+            rhs,
+            solution,
+            panel_table_offset[mechanism],
+            tile_adjacency_offset[mechanism],
+            tile_counts[mechanism],
+            dimensions[mechanism],
+            vector_offsets[mechanism],
+            tid & wp.int32(31),
+        )
+
+    return solve
+
+
 def _make_cooperative_solve_kernel(block_size: int):
     tile_elements = block_size * block_size
 
@@ -1582,7 +1770,25 @@ class FixedPatternPanelLLT:
         tile_counts = np.asarray(self.symbolic.tile_counts, dtype=np.int32)[cooperative_mechanisms]
         fits_warp = (tile_counts > 1) & (tile_counts * block_size <= WARP_SOLVE_MAX_ROWS) & self.device.is_cuda
         self._warp_solve_mechanism = wp.array(cooperative_mechanisms[fits_warp], dtype=wp.int32, device=self.device)
-        self._tiled_solve_mechanism = wp.array(cooperative_mechanisms[~fits_warp], dtype=wp.int32, device=self.device)
+        # Longer 16-wide mechanisms stream their stored panels on one warp each.
+        fits_sparse_warp = (
+            ~fits_warp
+            & (tile_counts > 1)
+            & (tile_counts * block_size <= SPARSE_WARP_SOLVE_MAX_ROWS)
+            & (block_size == 16)
+            & self.device.is_cuda
+        )
+        self._sparse_warp_solve_mechanism = wp.array(
+            cooperative_mechanisms[fits_sparse_warp], dtype=wp.int32, device=self.device
+        )
+        self._solve_sparse_warp = (
+            _make_sparse_warp_solve_kernel(int(tile_counts[fits_sparse_warp].max()) * block_size)
+            if fits_sparse_warp.any()
+            else None
+        )
+        self._tiled_solve_mechanism = wp.array(
+            cooperative_mechanisms[~fits_warp & ~fits_sparse_warp], dtype=wp.int32, device=self.device
+        )
         self._solve_warp = (
             _make_warp_solve_kernel(block_size, int(tile_counts[fits_warp].max())) if fits_warp.any() else None
         )
@@ -1802,6 +2008,33 @@ class FixedPatternPanelLLT:
                     active,
                 ],
                 block_dim=32,
+                device=self.device,
+            )
+        if self._sparse_warp_solve_mechanism.size > 0:
+            wp.launch(
+                self._solve_sparse_warp,
+                dim=self._sparse_warp_solve_mechanism.size * 32,
+                inputs=[
+                    self._sparse_warp_solve_mechanism,
+                    self.dimension,
+                    self.vector_offset,
+                    self.panel_table_offset,
+                    self.tile_count,
+                    self.panel_index,
+                    self.tile_adjacency_offset,
+                    self.forward_start,
+                    self.forward_tile,
+                    self.forward_panel,
+                    self.backward_start,
+                    self.backward_tile,
+                    self.backward_panel,
+                    self.permutation,
+                    self.factor,
+                    rhs,
+                    solution,
+                    active,
+                ],
+                block_dim=32 * SPARSE_WARP_SOLVE_WARPS,
                 device=self.device,
             )
         if self._tiled_solve_mechanism.size > 0:
