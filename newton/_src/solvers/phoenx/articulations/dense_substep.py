@@ -94,17 +94,16 @@ from newton._src.solvers.phoenx.articulations.reduced_contact_block import (
     _combine_shared_external_kernel,
     _gather_packed_contact_points,
     _gather_packed_patch_points,
+    _load_point_sweep_state,
     _patch_normal_row_update,
     _patch_tangent_rows_update,
+    _PointSweepState,
+    _solve_point_sweep,
     _store_point_row_effective_mass,
     _sync_contact_warp,
+    _warp_ballot,
 )
 from newton._src.solvers.phoenx.body import EXTERNAL_SHARED, BodyContainer, DenseTreeData, mat33_from_sym6
-from newton._src.solvers.phoenx.constraints.constraint_block import (
-    BLOCK_LAMBDA_INF,
-    block_project_friction_delta_sor_2,
-    block_solve_accumulated_inverse_bounded_1,
-)
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
     ContactColumnContainer,
     ContactViews,
@@ -119,11 +118,7 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_get_bias,
     cc_get_bias_t1,
     cc_get_bias_t2,
-    cc_get_eff_n,
-    cc_get_eff_t1,
-    cc_get_eff_t2,
     cc_get_normal_lambda,
-    cc_get_surface_target,
     cc_get_tangent1_lambda,
     cc_get_tangent2_lambda,
     cc_reduced_soft_coefficients,
@@ -131,155 +126,6 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_set_tangent1_lambda,
     cc_set_tangent2_lambda,
 )
-from newton._src.solvers.phoenx.constraints.contact_projection import contact_project_friction_metric
-
-
-@wp.struct
-class _PointSweepState:
-    """A point's per-sweep constants, which its lane keeps in registers through a chunk visit."""
-
-    skip: wp.int32
-    bias: wp.float32
-    bias_t0: wp.float32
-    bias_t1: wp.float32
-    mu_static: wp.float32
-    mu_dynamic: wp.float32
-    mass_coeff: wp.float32
-    impulse_coeff: wp.float32
-    surface: wp.vec3
-    eff: wp.vec3
-
-
-@wp.struct
-class _PointSweepResult:
-    delta: wp.vec3
-    lam: wp.vec3
-
-
-@wp.func
-def _load_point_sweep_state(
-    valid: wp.bool,
-    columns: ContactColumnContainer,
-    cc: ContactContainer,
-    contact: wp.int32,
-    column: wp.int32,
-    use_bias: wp.bool,
-    idt: wp.float32,
-    mass_coeff: wp.float32,
-    impulse_coeff: wp.float32,
-) -> _PointSweepState:
-    """Read what :func:`_solve_reduced_contact_point` reads of a point, once per chunk visit."""
-    state = _PointSweepState()
-    state.skip = wp.int32(1)
-    if not valid:
-        return state
-    bias = cc_get_bias(cc, contact)
-    speculative = bias > wp.float32(0.0)
-    if speculative and not use_bias:
-        return state
-    state.skip = wp.int32(0)
-    state.bias_t0 = cc_get_bias_t1(cc, contact) if use_bias else wp.float32(0.0)
-    state.bias_t1 = cc_get_bias_t2(cc, contact) if use_bias else wp.float32(0.0)
-    if not use_bias:
-        bias = wp.float32(0.0)
-    state.bias = bias
-    state.mass_coeff = mass_coeff
-    state.impulse_coeff = impulse_coeff
-    state.mu_static = contact_get_friction(columns, column)
-    state.mu_dynamic = contact_get_friction_dynamic(columns, column)
-    if speculative:
-        state.mass_coeff = wp.float32(1.0)
-        state.impulse_coeff = wp.float32(0.0)
-        if bias > idt * wp.float32(0.002):
-            state.mu_static = wp.float32(0.0)
-            state.mu_dynamic = wp.float32(0.0)
-    state.surface = cc_get_surface_target(cc, contact)
-    state.eff = wp.vec3(cc_get_eff_n(cc, contact), cc_get_eff_t1(cc, contact), cc_get_eff_t2(cc, contact))
-    return state
-
-
-@wp.func
-def _solve_point_sweep(
-    state: _PointSweepState,
-    lam: wp.vec3,
-    n: wp.vec3,
-    t0: wp.vec3,
-    velocity: wp.vec3,
-    mobility: wp.vec3,
-    sor_boost: wp.float32,
-) -> _PointSweepResult:
-    """:func:`_solve_reduced_contact_point` on a point's registers, operation for operation.
-
-    ``lam`` holds the accumulated normal and tangent impulses; the result carries their
-    increments along the normal and both tangents, and the new impulses.
-    """
-    result = _PointSweepResult()
-    result.lam = lam
-    if state.skip != wp.int32(0):
-        return result
-    t1 = wp.cross(n, t0)
-    jv_n = velocity[0] + state.surface[2]
-    jv_t1 = velocity[1] + state.surface[0]
-    jv_t2 = velocity[2] + state.surface[1]
-    lam_n_old = lam[0]
-    lam_t1_old = lam[1]
-    lam_t2_old = lam[2]
-    normal_update = block_solve_accumulated_inverse_bounded_1(
-        state.eff[0],
-        jv_n + state.bias,
-        lam_n_old,
-        state.mass_coeff,
-        state.impulse_coeff,
-        sor_boost,
-        wp.float32(0.0),
-        BLOCK_LAMBDA_INF,
-    )
-    lambda_n_friction = normal_update.lambda_new
-    mu_s = state.mu_static
-    mu_k = state.mu_dynamic
-    impulse = wp.vec3(0.0)
-    if lambda_n_friction == wp.float32(0.0) or (mu_s == wp.float32(0.0) and mu_k == wp.float32(0.0)):
-        # An unloaded contact has a zero Coulomb disk; its stale tangent impulses are removed.
-        impulse = normal_update.delta * n - lam_t1_old * t0 - lam_t2_old * t1
-        result.lam = wp.vec3(normal_update.lambda_new, wp.float32(0.0), wp.float32(0.0))
-    else:
-        rhs_t1 = jv_t1 + state.bias_t0 + mobility[0] * normal_update.delta
-        rhs_t2 = jv_t2 + state.bias_t1 + mobility[1] * normal_update.delta
-        eff_t1 = state.eff[1]
-        eff_t2 = state.eff[2]
-        mobility_t1 = wp.float32(1.0) / eff_t1 if eff_t1 > wp.float32(0.0) else wp.float32(0.0)
-        mobility_t2 = wp.float32(1.0) / eff_t2 if eff_t2 > wp.float32(0.0) else wp.float32(0.0)
-        friction = contact_project_friction_metric(
-            mobility_t1,
-            mobility[2],
-            mobility_t2,
-            rhs_t1,
-            rhs_t2,
-            lam_t1_old,
-            lam_t2_old,
-            mu_s * lambda_n_friction,
-            mu_k * lambda_n_friction,
-        )
-        d_lambda_t1 = friction[0] - lam_t1_old
-        d_lambda_t2 = friction[1] - lam_t2_old
-        if sor_boost == wp.float32(1.0):
-            impulse = normal_update.delta * n + d_lambda_t1 * t0 + d_lambda_t2 * t1
-            result.lam = wp.vec3(normal_update.lambda_new, friction[0], friction[1])
-        else:
-            tangents = block_project_friction_delta_sor_2(
-                lam_t1_old,
-                lam_t2_old,
-                d_lambda_t1,
-                d_lambda_t2,
-                sor_boost,
-                mu_s * lambda_n_friction,
-                mu_k * lambda_n_friction,
-            )
-            impulse = normal_update.delta * n + tangents.delta[0] * t0 + tangents.delta[1] * t1
-            result.lam = wp.vec3(normal_update.lambda_new, tangents.lambda_new[0], tangents.lambda_new[1])
-    result.delta = wp.vec3(wp.dot(impulse, n), wp.dot(impulse, t0), wp.dot(impulse, t1))
-    return result
-
 
 CHUNK_POINTS = 24
 """Contact points one chunk solves at once with point friction.
@@ -346,18 +192,6 @@ def _warp_sum_int(value: wp.int32) -> wp.int32: ...
 """
 )
 def _warp_any(value: wp.bool) -> wp.bool: ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return (int)__ballot_sync(0xffffffffu, value);
-#else
-    return value ? 1 : 0;
-#endif
-"""
-)
-def _warp_ballot(value: wp.bool) -> wp.int32: ...
 
 
 @wp.func_native(
