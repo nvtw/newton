@@ -290,11 +290,6 @@ def _choose_fast_tail_worlds_per_block(num_worlds: int) -> int:
     return 8
 
 
-#: Upper bound on fast-tail block size. Lets callers bound padded launch dim
-#: without calling :func:`_choose_fast_tail_worlds_per_block` per-launch.
-_FAST_TAIL_MAX_BLOCK_DIM: int = _STRAGGLER_BLOCK_DIM * 8
-
-
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
 __syncthreads();

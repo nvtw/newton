@@ -772,37 +772,6 @@ def _lane_pair_cross_mobility(
     return wp.spatial_matrixf(wp.transpose(map0) @ response.mobility[articulation, node0] @ map1)
 
 
-@wp.func
-def _lane_wrench_cross_mobility(
-    tree: MaximalTreeProjectorData,
-    response: MaximalContactResponseData,
-    articulation: wp.int32,
-    node0: wp.int32,
-    wrench0: wp.spatial_vectorf,
-    node1: wp.int32,
-    wrench1: wp.spatial_vectorf,
-):
-    """Return ``wrench0 . M^-1 wrench1`` for wrenches on two lanes of one factored tree."""
-    if node0 == node1:
-        return wp.dot(wrench0, response.mobility[articulation, node0] @ wrench1)
-    depth0 = tree.depth[articulation, node0]
-    depth1 = tree.depth[articulation, node1]
-    while depth0 > depth1:
-        wrench0 = wp.transpose(response.conditional_map[articulation, node0]) @ wrench0
-        node0 = tree.parent[articulation, node0]
-        depth0 -= wp.int32(1)
-    while depth1 > depth0:
-        wrench1 = wp.transpose(response.conditional_map[articulation, node1]) @ wrench1
-        node1 = tree.parent[articulation, node1]
-        depth1 -= wp.int32(1)
-    while node0 != node1:
-        wrench0 = wp.transpose(response.conditional_map[articulation, node0]) @ wrench0
-        wrench1 = wp.transpose(response.conditional_map[articulation, node1]) @ wrench1
-        node0 = tree.parent[articulation, node0]
-        node1 = tree.parent[articulation, node1]
-    return wp.dot(wrench0, response.mobility[articulation, node0] @ wrench1)
-
-
 @wp.kernel(enable_backward=False)
 def prepare_maximal_contact_space_kernel(
     tree: MaximalTreeProjectorData,

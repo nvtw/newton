@@ -26,7 +26,6 @@ from newton._src.solvers.phoenx.simulation_kernels import (
 # Keep the launch grid and the independent-group stride in sync.
 DEFAULT_SWEEP_BLOCK_COUNT = 64
 CONSTRAINTS_PER_BLOCK = 32
-JOINT_RHS_LANES = 8
 
 
 def use_cooperative_joint_rhs(*, phase: str, is_cuda: bool, has_bilateral_blocks: bool) -> bool:

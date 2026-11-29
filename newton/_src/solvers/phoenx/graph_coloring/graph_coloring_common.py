@@ -189,7 +189,6 @@ def contact_partitions_is_removed(
 #: overflow whenever regular colors can accommodate the joint graph.
 PACKED_PRIO_COST_SHIFT = wp.constant(wp.int32(24))
 PACKED_PRIO_RANDOM_MASK = wp.constant(wp.int32(0x00FFFFFF))
-PACKED_PRIO_COST_MAX = 0xFF  # host-side cap when filling
 
 
 @wp.func

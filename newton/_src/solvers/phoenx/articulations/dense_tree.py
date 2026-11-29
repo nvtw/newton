@@ -55,7 +55,6 @@ DENSE_DOF_BUCKETS = (16, 24, 32, 40, 48, 56, 64)
 _LANES = 32
 # Words of the static shared memory one block may declare.
 _SHARED_WORDS = 48 * 1024 // 4
-_SYM66 = wp.types.vector(length=21, dtype=wp.float32)
 # Rounds of 32 entries that one staging chunk keeps in flight.
 _STAGE_ROUNDS = 8
 _INERTIA_STRIDE = 24
