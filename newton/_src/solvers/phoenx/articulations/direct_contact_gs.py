@@ -520,11 +520,56 @@ def _accumulate_direct_contact_row_impulse(
     response.accumulated_impulse[row] -= response.row_scale[row] * correction
 
 
+@wp.func
+def _accumulate_scheduled_contact_row_impulse(
+    response: DirectContactResponseData,
+    basis_wrench: wp.array[wp.spatial_vector],
+    mechanism_component: wp.array[wp.int32],
+    section_end: wp.array[wp.int32],
+    records: wp.array[_record_t],
+    row: wp.int32,
+    mechanism: wp.int32,
+):
+    """:func:`_accumulate_direct_contact_row_impulse` without a shared body basis.
+
+    The slots are manifold endpoints, which index every column of the scene: walk the
+    manifolds of ``mechanism``'s solve component instead of every slot.
+    """
+    if response.body_basis_item.shape[0] > wp.int32(0):
+        _accumulate_direct_contact_row_impulse(response, basis_wrench, wp.int32(basis_wrench.shape[0]), row, mechanism)
+        return
+    local_row = row - response.mechanism_row_start[mechanism]
+    body_begin = response.mechanism_body_start[mechanism]
+    component = mechanism_component[mechanism]
+    begin = wp.int32(0)
+    if component > wp.int32(0):
+        begin = section_end[component - wp.int32(1)]
+    correction = wp.float32(0.0)
+    for scheduled in range(begin, section_end[component]):
+        record = records[scheduled]
+        for endpoint in range(2):
+            slot = record[_RECORD_SLOT0 + endpoint]
+            if slot >= wp.int32(0) and record[_RECORD_BODY_BEGIN0 + 2 * endpoint] == body_begin:
+                wrench = basis_wrench[slot]
+                if wp.length_sq(wrench) > wp.float32(0.0):
+                    base = wp.int32(2) * slot * response.workspace_stride + local_row * wp.int32(GROUPED_RHS_ITEM_WIDTH)
+                    correction += response.solution[base] * wrench[0]
+                    correction += response.solution[base + wp.int32(1)] * wrench[1]
+                    correction += response.solution[base + wp.int32(2)] * wrench[2]
+                    base += response.workspace_stride
+                    correction += response.solution[base] * wrench[3]
+                    correction += response.solution[base + wp.int32(1)] * wrench[4]
+                    correction += response.solution[base + wp.int32(2)] * wrench[5]
+    response.accumulated_impulse[row] -= response.row_scale[row] * correction
+
+
 @wp.kernel(enable_backward=False)
 def _accumulate_direct_contact_row_impulses_kernel(
     response: DirectContactResponseData,
     basis_wrench: wp.array[wp.spatial_vector],
-    slot_count: wp.int32,
+    mechanism_component: wp.array[wp.int32],
+    section_end: wp.array[wp.int32],
+    records: wp.array[_record_t],
 ):
     """Add the joint reactions of all pushed manifold wrenches to the equality impulses."""
     row = wp.tid()
@@ -533,7 +578,9 @@ def _accumulate_direct_contact_row_impulses_kernel(
     mechanism = response.row_mechanism[row]
     if mechanism < wp.int32(0):
         return
-    _accumulate_direct_contact_row_impulse(response, basis_wrench, slot_count, row, mechanism)
+    _accumulate_scheduled_contact_row_impulse(
+        response, basis_wrench, mechanism_component, section_end, records, row, mechanism
+    )
 
 
 @wp.kernel(enable_backward=False)
@@ -664,8 +711,8 @@ def _warm_start_direct_contact_push_kernel(
         if row < response.accumulated_impulse.shape[0]:
             mechanism = response.row_mechanism[row]
             if mechanism >= wp.int32(0):
-                _accumulate_direct_contact_row_impulse(
-                    response, basis_wrench, wp.int32(basis_wrench.shape[0]), row, mechanism
+                _accumulate_scheduled_contact_row_impulse(
+                    response, basis_wrench, mechanism_component, section_end, records, row, mechanism
                 )
         return
     body = response.mechanism_body[flat]
@@ -1095,7 +1142,7 @@ class DirectContactRunSchedule:
         wp.launch(
             _accumulate_direct_contact_row_impulses_kernel,
             dim=self.response.data.accumulated_impulse.shape[0],
-            inputs=[self.response.data, self.basis_wrench, wp.int32(self.basis_wrench.shape[0])],
+            inputs=[self.response.data, self.basis_wrench, self.islands.set_nr, self.section_end, self.records],
             device=self.response.direct.model.device,
         )
 
