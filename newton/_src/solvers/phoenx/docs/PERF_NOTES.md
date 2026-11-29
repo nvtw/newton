@@ -942,6 +942,39 @@ Refuted or deferred:
 | ABA contact tile with the register point solve (`c75d52a85`) | G1 with hands 38.6 -> 38.05 ms: the tile is bound by per-point row loads and DOF-wide tile reductions |
 | fused substep for 33-64 joints (two joint slots per lane or two warps per tree) | feasible, but about 15 per-joint values live across phases and a 49-DOF tree needs about 16 KB of shared memory: estimated 25-32 ms for G1 with hands against 38 ms, for a large change |
 
+## Full-coordinate robots on a laptop GPU (2026-11-29)
+
+RTX 3080 Laptop, `maximal_direct`, 1024 worlds, 4 substeps x 8 iterations,
+captured frames, standing robots. A per-mechanism probe of the direct
+right-hand sides showed that after the warm-start solve every unbiased
+sweep solve and every relaxation solve of G1, H1 and Anymal fleets falls
+below the relax tolerance (all 1024 mechanisms inactive); only the
+warm-start, last biased and bias-velocity solves do work.
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `8735252f4` | Tree contact factor runs only the inward articulated-inertia pass (no bias or velocity passes) | G1 -1.5% |
+| `df09e2fcf` | Relaxation assembles and factors the direct matrix only in a graph conditional on the first solve with work | G1 90.2 -> 80.0, H1 47.1 -> 42.6, Anymal 37.6 -> 33.9 ms |
+| `587aa1de5` | Relaxation updates only the root mobility (and, fixing a regression from `749657fd5`, updates it at all) | G1 -2.7%, H1, Anymal -1.5%; fixes two tree momentum tests |
+| `ac1208817` | Streamed one-warp panel solve, four warps per block, for 16-wide multi-panel mechanisms | G1 74.6 -> 67.4, 29-DOF G1 51.3 -> 46.6 ms |
+| `c52730790` | Same solve replaces the dense one-warp solve for mechanisms of at most 128 rows | H1 40.7 -> 33.3, Anymal 32.2 -> 30.9 ms |
+
+Session totals (same harness, base `4b6bccf35`): G1 with hands 92.9 ->
+70.5 ms, 29-DOF G1 63.5 -> 48.8, H1 48.5 -> 34.8, Anymal 37.4 -> 31.8,
+DR Legs 143.8 -> 136.2 ms. The cooperative MathDx solve was latency
+bound (Nsight: 33% theoretical occupancy from the 16 one-warp blocks per
+SM, 1.33 waves at 1024 G1s, DRAM 20%).
+
+Measured and not kept: Warp `fast_math` on the maximal, direct-equality
+and LLT modules (G1 within noise, 75.3-75.4 ms per module and all
+together); scanning only the bounded drive rows from a compact list
+(G1 68.5 -> 68.9, H1 33.8 -> 34.5 ms). Remaining G1 order: block-world
+PGS sweeps 10% (195 registers, 16.7% occupancy, mostly idle joint-limit
+rows), cooperative factor 9%, streamed solve 8%, direct row preparation
+7%, tree factor 7%, contact-space sweep 7%. `mwbench` state hashes differ
+between identical G1 runs, so bitwise A/B is unavailable for these
+scenes.
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
