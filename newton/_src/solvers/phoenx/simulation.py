@@ -5949,6 +5949,49 @@ class PhoenXWorld:
 
     # Single-world dispatch over the global colour CSR.
 
+    def _singleworld_sweep_inputs(
+        self, idt: wp.float32, contact_container: ContactContainer | None, thresholds: list
+    ) -> list:
+        """Inputs shared by the single-world head, tail, and one-launch sweeps.
+
+        ``thresholds`` are the launch-specific thread-count and fuse-threshold
+        arguments that sit between the body count and the copy state.
+        """
+        if contact_container is None:
+            contact_container = self._contact_container
+        return [
+            self.constraints,
+            self._contact_cols_packed if self._colored_contact_headers else self._contact_cols,
+            self.bodies,
+            self._particles_or_sentinel(),
+            idt,
+            wp.float32(self.sor_boost),
+            self._partitioner.element_ids_by_color,
+            self._partitioner.color_starts,
+            self._partitioner.color_family_starts,
+            (
+                self._partitioner.color_singleton_end
+                if self._colored_singleton_contact_lanes
+                else self._partitioner.color_starts
+            ),
+            self._partitioner.num_colors,
+            self._partitioner.color_cursor,
+            contact_container,
+            self._active_contact_views(),
+            wp.int32(self.num_joints),
+            self._joint_pgs_enabled,
+            wp.int32(self.num_cloth_triangles),
+            wp.int32(self.num_cloth_bending),
+            wp.int32(self.num_soft_tetrahedra),
+            wp.int32(self.num_soft_hexahedra),
+            wp.int32(self.num_bodies),
+            *thresholds,
+            self._copy_state,
+            wp.int32(-1 if self.max_colored_partitions is None else int(self.max_colored_partitions)),
+            wp.int32(int(self.mass_splitting_batch_size)),
+            self._partitioner.sweep_direction,
+        ]
+
     def _launch_singleworld_head(
         self,
         kernel,
@@ -5958,47 +6001,12 @@ class PhoenXWorld:
         fixed_step_idx: int = 0,
     ) -> None:
         """Launch the persistent-grid kernel for the colour of sweep step ``fixed_step_idx``."""
-        cursor = self._partitioner.color_cursor
-        contact_views = self._active_contact_views()
-        if contact_container is None:
-            contact_container = self._contact_container
-        ms_cap = wp.int32(-1 if self.max_colored_partitions is None else int(self.max_colored_partitions))
-        ms_batch = wp.int32(int(self.mass_splitting_batch_size))
+        thresholds = [wp.int32(self._singleworld_total_threads), fuse_threshold]
         wp.launch(
             kernel,
             dim=self._singleworld_total_threads,
             inputs=[
-                self.constraints,
-                self._contact_cols_packed if self._colored_contact_headers else self._contact_cols,
-                self.bodies,
-                self._particles_or_sentinel(),
-                idt,
-                wp.float32(self.sor_boost),
-                self._partitioner.element_ids_by_color,
-                self._partitioner.color_starts,
-                self._partitioner.color_family_starts,
-                (
-                    self._partitioner.color_singleton_end
-                    if self._colored_singleton_contact_lanes
-                    else self._partitioner.color_starts
-                ),
-                self._partitioner.num_colors,
-                cursor,
-                contact_container,
-                contact_views,
-                wp.int32(self.num_joints),
-                self._joint_pgs_enabled,
-                wp.int32(self.num_cloth_triangles),
-                wp.int32(self.num_cloth_bending),
-                wp.int32(self.num_soft_tetrahedra),
-                wp.int32(self.num_soft_hexahedra),
-                wp.int32(self.num_bodies),
-                wp.int32(self._singleworld_total_threads),
-                fuse_threshold,
-                self._copy_state,
-                ms_cap,
-                ms_batch,
-                self._partitioner.sweep_direction,
+                *self._singleworld_sweep_inputs(idt, contact_container, thresholds),
                 wp.int32(fixed_step_idx),
             ],
             block_dim=_SINGLEWORLD_BLOCK_DIM,
@@ -6008,48 +6016,12 @@ class PhoenXWorld:
     def _capture_singleworld_tail_sweep(self, kernel, **kw) -> None:
         """Drain small colours from the cursor in one block via wp.launch_tiled,
         stopping at the first colour above ``fuse_threshold``."""
-        contact_views = self._active_contact_views()
         idt = kw.get("idt", wp.float32(0.0))
         contact_container = kw.get("contact_container", self._contact_container)
-        if contact_container is None:
-            contact_container = self._contact_container
-        ms_cap = wp.int32(-1 if self.max_colored_partitions is None else int(self.max_colored_partitions))
-        ms_batch = wp.int32(int(self.mass_splitting_batch_size))
         wp.launch_tiled(
             kernel,
             dim=[1],
-            inputs=[
-                self.constraints,
-                self._contact_cols_packed if self._colored_contact_headers else self._contact_cols,
-                self.bodies,
-                self._particles_or_sentinel(),
-                idt,
-                wp.float32(self.sor_boost),
-                self._partitioner.element_ids_by_color,
-                self._partitioner.color_starts,
-                self._partitioner.color_family_starts,
-                (
-                    self._partitioner.color_singleton_end
-                    if self._colored_singleton_contact_lanes
-                    else self._partitioner.color_starts
-                ),
-                self._partitioner.num_colors,
-                self._partitioner.color_cursor,
-                contact_container,
-                contact_views,
-                wp.int32(self.num_joints),
-                self._joint_pgs_enabled,
-                wp.int32(self.num_cloth_triangles),
-                wp.int32(self.num_cloth_bending),
-                wp.int32(self.num_soft_tetrahedra),
-                wp.int32(self.num_soft_hexahedra),
-                wp.int32(self.num_bodies),
-                wp.int32(self._fuse_threshold),
-                self._copy_state,
-                ms_cap,
-                ms_batch,
-                self._partitioner.sweep_direction,
-            ],
+            inputs=self._singleworld_sweep_inputs(idt, contact_container, [wp.int32(self._fuse_threshold)]),
             block_dim=self._fuse_tail_block_dim,
             device=self.device,
         )
@@ -6300,45 +6272,13 @@ class PhoenXWorld:
 
     def _launch_one_launch_sweep(self, kernel, idt, contact_container=None) -> None:
         """Launch the one-launch sweep from the partitioner's colour cursor."""
-        if contact_container is None:
-            contact_container = self._contact_container
-        ms_cap = wp.int32(-1 if self.max_colored_partitions is None else int(self.max_colored_partitions))
         blocks = self._one_launch_grid_blocks(kernel)
+        thresholds = [wp.int32(self._singleworld_total_threads), wp.int32(self._fuse_threshold)]
         wp.launch(
             kernel,
             dim=blocks * ONE_LAUNCH_BLOCK_DIM,
             inputs=[
-                self.constraints,
-                self._contact_cols_packed if self._colored_contact_headers else self._contact_cols,
-                self.bodies,
-                self._particles_or_sentinel(),
-                idt,
-                wp.float32(self.sor_boost),
-                self._partitioner.element_ids_by_color,
-                self._partitioner.color_starts,
-                self._partitioner.color_family_starts,
-                (
-                    self._partitioner.color_singleton_end
-                    if self._colored_singleton_contact_lanes
-                    else self._partitioner.color_starts
-                ),
-                self._partitioner.num_colors,
-                self._partitioner.color_cursor,
-                contact_container,
-                self._active_contact_views(),
-                wp.int32(self.num_joints),
-                self._joint_pgs_enabled,
-                wp.int32(self.num_cloth_triangles),
-                wp.int32(self.num_cloth_bending),
-                wp.int32(self.num_soft_tetrahedra),
-                wp.int32(self.num_soft_hexahedra),
-                wp.int32(self.num_bodies),
-                wp.int32(self._singleworld_total_threads),
-                wp.int32(self._fuse_threshold),
-                self._copy_state,
-                ms_cap,
-                wp.int32(int(self.mass_splitting_batch_size)),
-                self._partitioner.sweep_direction,
+                *self._singleworld_sweep_inputs(idt, contact_container, thresholds),
                 self._one_launch_barrier,
                 wp.int32(blocks),
             ],
