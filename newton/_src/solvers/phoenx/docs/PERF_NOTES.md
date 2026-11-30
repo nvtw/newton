@@ -1127,6 +1127,23 @@ hands 89.0 -> 58.5 (1.52x), 29-DOF G1 60.1 -> 35.7 (1.68x), H1 46.6 ->
 26.9 (1.73x), Anymal 36.0 -> 23.9-24.0 (1.50-1.51x, two runs), DR Legs
 530.7 -> 121.1 ms (4.38x).
 
+## Laptop GPU clock under hardware power brake (2026-11-30)
+
+The RTX 3080 Laptop measurements of this branch ran at about 383 MHz SM clock,
+a quarter of the 1545 MHz boost. A spin kernel measures 8.97e7 `clock64` cycles
+in 234 ms of host time (and of `globaltimer`), and the "HW Power Braking" clock
+event counter of `nvidia-smi -q -d PERFORMANCE` advances for the whole run, while
+`nvidia-smi` still reports 1545 MHz and Nsight Compute 386 MHz with
+`--clock-control none`. The brake comes from the laptop's power delivery.
+
+Consequences: speedups measured under the same brake remain comparable, but the
+laptop per-row and per-colour costs above (for example "about 10k cycles per
+row" against 1.5k on the RTX PRO 6000) are in 383 MHz time, so laptop
+conclusions about latency against arithmetic need a re-check with full
+clocks. A probe in the box-grid island kernel (30 colours, no small islands)
+measured 4.9 us of column solves and 0.74 us of barrier per colour step, 790 us
+per iterate launch, about 3.1 us and 1.2k cycles per row on average at 383 MHz.
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
