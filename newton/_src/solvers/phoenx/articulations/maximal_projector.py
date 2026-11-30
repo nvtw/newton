@@ -109,6 +109,32 @@ def _make_spatial_shift_transform(shift: wp.vec3f):
     return result
 
 
+@wp.func_native("""
+// transpose(T) @ p @ T for T = _make_spatial_shift_transform(shift), with
+// the fused multiply-adds of the two general 6x6 products in their order:
+// T is identity except for skew(shift) in its upper-right block, so only
+// the lower rows of transpose(T) @ p and the right columns of its product
+// with T differ from their inputs. The skipped terms add exact zeros.
+const float s[3][3] = {
+    {0.0f, -shift[2], shift[1]},
+    {shift[2], 0.0f, -shift[0]},
+    {-shift[1], shift[0], 0.0f},
+};
+wp::mat_t<6, 6, float> q = p;
+for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 6; ++j)
+        q.data[3 + i][j] = fmaf(1.0f, p.data[3 + i][j],
+            fmaf(s[2][i], p.data[2][j], fmaf(s[1][i], p.data[1][j], fmaf(s[0][i], p.data[0][j], 0.0f))));
+wp::mat_t<6, 6, float> r = q;
+for (int i = 0; i < 6; ++i)
+    for (int j = 0; j < 3; ++j)
+        r.data[i][3 + j] = fmaf(q.data[i][3 + j], 1.0f,
+            fmaf(q.data[i][2], s[2][j], fmaf(q.data[i][1], s[1][j], fmaf(q.data[i][0], s[0][j], 0.0f))));
+return r;
+""")
+def _shift_congruence(p: wp.spatial_matrixf, shift: wp.vec3f) -> wp.spatial_matrixf: ...
+
+
 @wp.struct
 class MaximalTreeProjectorData:
     body_count: wp.array[wp.int32]
@@ -513,9 +539,8 @@ def _factor_tree_response(
                 reciprocal_d = wp.float32(1.0) / (wp.dot(joint_motion, u) + data.generalized_mass[articulation, lane])
                 data.inverse_d[articulation, lane] = reciprocal_d
                 projected = body_articulated - reciprocal_d * wp.outer(u, u)
-                joint_transform = _make_spatial_shift_transform(data.shift[articulation, lane])
-                data.parent_articulated[articulation, lane] = (
-                    wp.transpose(joint_transform) @ projected @ joint_transform
+                data.parent_articulated[articulation, lane] = _shift_congruence(
+                    projected, data.shift[articulation, lane]
                 )
         _sync_tree()
         current_depth -= wp.int32(1)
