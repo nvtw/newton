@@ -19,6 +19,7 @@ from newton._src.solvers.phoenx.dispatch.color_groups import (
     CONSTRAINTS_PER_BLOCK,
     DEFAULT_SWEEP_BLOCK_COUNT,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 from newton._src.solvers.phoenx.simulation_kernels import (
     BodyContainer,
     ConstraintContainer,
@@ -28,7 +29,6 @@ from newton._src.solvers.phoenx.simulation_kernels import (
     CopyStateContainer,
     ParticleContainer,
     _make_singleworld_rigid_joint_dispatch_func,
-    _sync_threads,
     joint_constraint_iterate_inequality,
 )
 
@@ -200,6 +200,6 @@ def get_sweep_kernel(
                                     cid,
                                     slab,
                                 )
-                    _sync_threads()
+                    sync_block()
 
     return sweep

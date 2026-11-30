@@ -152,12 +152,17 @@ from newton._src.solvers.phoenx.graph_coloring.graph_coloring_common import (
     element_interaction_data_make,
 )
 from newton._src.solvers.phoenx.helpers.array_access import read1d_i32
+from newton._src.solvers.phoenx.helpers.grid_barrier import grid_last_block, grid_sync
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block, sync_lane_mask, sync_lanes
 from newton._src.solvers.phoenx.helpers.math_helpers import rotate_inertia
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
 from newton._src.solvers.phoenx.mass_splitting.kernels import initialize_rigid_overflow_copy
 from newton._src.solvers.phoenx.particle import ParticleContainer
 from newton._src.solvers.phoenx.solver_config import FUSE_TAIL_BLOCK_DIM
 from newton._src.solvers.phoenx.timer import elapsed_us, read_global_timer_ns
+
+# Former name, still imported by islands/iteration_schedule.py.
+_sync_threads = sync_block
 
 # A PGS iteration is one complete traversal of all colors. Repeating a local
 # row before adjacent colors observe its update wastes propagation and changes
@@ -294,30 +299,6 @@ def _choose_fast_tail_worlds_per_block(num_worlds: int) -> int:
     if num_worlds < 2048:
         return 4
     return 8
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__)
-__syncthreads();
-#endif
-""")
-def _sync_threads(): ...
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__)
-__syncwarp();
-#endif
-""")
-def _sync_warp(): ...
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__)
-__syncwarp(mask);
-#endif
-""")
-def _sync_warp_mask(mask: wp.uint32): ...
 
 
 # Adaptive threads-per-world picker for dynamic auto launches. The effective
@@ -634,7 +615,7 @@ def _per_world_jp_coloring_kernel(
     if lane == wp.int32(0):
         world_color_starts[w, 0] = wp.int32(0)
 
-    _sync_threads()
+    sync_block()
 
     current_color = wp.int32(0)
     num_remaining = count
@@ -702,7 +683,7 @@ def _per_world_jp_coloring_kernel(
             committed_this_round = committed_this_round + iter_total
             offset = offset + stride
 
-        _sync_threads()
+        sync_block()
 
         color_base = color_base + committed_this_round
         num_remaining = num_remaining - committed_this_round
@@ -1495,7 +1476,7 @@ def _make_fast_tail_prepare_plus_iterate_kernel(
                         )
                     base += stride
 
-            _sync_warp_mask(sync_mask)
+            sync_lane_mask(sync_mask)
             c += 1
 
         solve_outer_chunk = wp.int32(solve_outer_iteration_chunk)
@@ -1664,7 +1645,7 @@ def _make_fast_tail_prepare_plus_iterate_kernel(
                                 )
                         base += stride
 
-                _sync_warp_mask(sync_mask)
+                sync_lane_mask(sync_mask)
                 c += 1
 
             it_outer += 1
@@ -1949,7 +1930,7 @@ def _make_fast_tail_relax_kernel(
                             changed = changed or cid_changed
                         base += stride
 
-                _sync_warp_mask(sync_mask)
+                sync_lane_mask(sync_mask)
                 c += 1
             it += wp.int32(1)
         if changed and world_changed_out.shape[0] > 0:
@@ -2063,9 +2044,9 @@ def _make_block_world_prepare_plus_iterate_kernel(
                 base += stride
 
             if wp.static(block_dim == 32):
-                _sync_warp()
+                sync_lanes()
             else:
-                _sync_threads()
+                sync_block()
             c += wp.int32(1)
 
         # Outer rounds run ``solve_inner_sweeps`` register-cached sweeps per
@@ -2111,9 +2092,9 @@ def _make_block_world_prepare_plus_iterate_kernel(
                     base += stride
 
                 if wp.static(block_dim == 32):
-                    _sync_warp()
+                    sync_lanes()
                 else:
-                    _sync_threads()
+                    sync_block()
                 c += wp.int32(1)
             done_sweeps += sweeps
 
@@ -2237,9 +2218,9 @@ def _make_block_world_relax_kernel(
                     base += stride
 
                 if wp.static(block_dim == 32):
-                    _sync_warp()
+                    sync_lanes()
                 else:
-                    _sync_threads()
+                    sync_block()
                 c += wp.int32(1)
             it += wp.int32(1)
         if changed and world_changed_out.shape[0] > 0:
@@ -5084,7 +5065,7 @@ def _make_singleworld_fused_kernel(
                 lane,
                 wp.block_dim(),
             )
-            _sync_threads()
+            sync_block()
             cursor = cursor - 1
         if lane == 0:
             color_cursor[0] = cursor
@@ -5173,68 +5154,6 @@ def get_singleworld_kernel(
 #: so block 0 runs the small colours with the tail's lane decomposition.
 ONE_LAUNCH_BLOCK_DIM: int = FUSE_TAIL_BLOCK_DIM
 _ONE_LAUNCH_WARPS_PER_BLOCK: int = ONE_LAUNCH_BLOCK_DIM // 32
-
-
-# Grid barrier for co-resident blocks. ``state[0]`` counts arrivals,
-# ``state[1]`` is the generation. The fences around the arrival give the
-# barrier release/acquire semantics at GPU scope (the pattern of
-# cooperative_groups::grid_group::sync), so plain loads after the barrier
-# observe every store issued before it by any block.
-_GRID_SYNC_SNIPPET = """
-#if defined(__CUDA_ARCH__)
-__syncthreads();
-if (threadIdx.x == 0) {
-    int* count = (int*)state.data;
-    volatile int* generation = count + 1;
-    const int seen = *generation;
-    __threadfence();
-    if (atomicAdd(count, 1) == num_blocks - 1) {
-        atomicExch(count, 0);
-        __threadfence();
-        atomicAdd((int*)generation, 1);
-    } else {
-        unsigned int backoff = 8;
-        while (*generation == seen) {
-#if __CUDA_ARCH__ >= 700
-            __nanosleep(backoff);
-#endif
-            backoff = backoff < 128 ? 2 * backoff : 128;
-        }
-    }
-    __threadfence();
-}
-__syncthreads();
-#endif
-"""
-
-# Exit counter in ``state[2]``: returns 1 on thread 0 of the last block to
-# finish, after every block has passed its reads of the sweep cursor.
-_GRID_LAST_BLOCK_SNIPPET = """
-#if defined(__CUDA_ARCH__)
-__syncthreads();
-int last = 0;
-if (threadIdx.x == 0) {
-    int* exits = (int*)state.data + 2;
-    __threadfence();
-    if (atomicAdd(exits, 1) == num_blocks - 1) {
-        atomicExch(exits, 0);
-        __threadfence();
-        last = 1;
-    }
-}
-return last;
-#else
-return 1;
-#endif
-"""
-
-
-@wp.func_native(_GRID_SYNC_SNIPPET)
-def _grid_sync(state: wp.array[wp.int32], num_blocks: wp.int32): ...
-
-
-@wp.func_native(_GRID_LAST_BLOCK_SNIPPET)
-def _grid_last_block(state: wp.array[wp.int32], num_blocks: wp.int32) -> wp.int32: ...
 
 
 @wp.func
@@ -5343,7 +5262,7 @@ def _make_singleworld_one_launch_kernel(head_axes: tuple, tail_axes: tuple, drai
                 units = (count + ms_batch_size - wp.int32(1)) / ms_batch_size
             if units > fuse_threshold:
                 if pending != 0:
-                    _grid_sync(barrier, num_blocks)
+                    grid_sync(barrier, num_blocks)
                 is_overflow_color = max_colored_partitions >= wp.int32(0) and c == max_colored_partitions
                 vw = first_virtual_warp
                 while vw < num_virtual_warps:
@@ -5393,7 +5312,7 @@ def _make_singleworld_one_launch_kernel(head_axes: tuple, tail_axes: tuple, drai
                         break
                     run_end -= 1
                 if pending != 0:
-                    _grid_sync(barrier, num_blocks)
+                    grid_sync(barrier, num_blocks)
                 if block == 0:
                     while cursor > run_end:
                         start, count, c = _singleworld_color_range_from_cursor(
@@ -5432,13 +5351,13 @@ def _make_singleworld_one_launch_kernel(head_axes: tuple, tail_axes: tuple, drai
                             lane,
                             wp.static(block_dim),
                         )
-                        _sync_threads()
+                        sync_block()
                         cursor -= 1
                 cursor = run_end
                 pending = wp.int32(1)
 
         # Publish the cursor only after every block has read it.
-        if _grid_last_block(barrier, num_blocks) != 0:
+        if grid_last_block(barrier, num_blocks) != 0:
             color_cursor[0] = cursor
 
     return kernel
@@ -5626,7 +5545,7 @@ def get_multiworld_mass_splitting_kernel(
                                 copy_state.angular_velocity[copy] = bodies.angular_velocity[node]
                                 copy += wp.int32(1)
                             body_slot += block_dim
-                        _sync_threads()
+                        sync_block()
                     batch = lane
                     num_batches = (count + batch_size - wp.int32(1)) / batch_size
                     while batch < num_batches:
@@ -5660,7 +5579,7 @@ def get_multiworld_mass_splitting_kernel(
                             )
                             inner += wp.int32(1)
                         batch += block_dim
-                _sync_threads()
+                sync_block()
                 step += wp.int32(1)
 
             if wp.static(fused_iterations or direct_regular_colors):
@@ -5697,7 +5616,7 @@ def get_multiworld_mass_splitting_kernel(
                                 copy_state.angular_velocity[copy] = avg_w
                                 copy += wp.int32(1)
                     body_slot += block_dim
-                _sync_threads()
+                sync_block()
             iteration += wp.int32(1)
 
     return kernel

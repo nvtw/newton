@@ -10,6 +10,7 @@ from newton._src.solvers.phoenx.constraints.bilateral_joint import (
     get_bilateral_joint_tile_width,
     get_iterate_bilateral_joint_block,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 from newton._src.solvers.phoenx.simulation_kernels import (
     BodyContainer,
     ConstraintContainer,
@@ -19,7 +20,6 @@ from newton._src.solvers.phoenx.simulation_kernels import (
     CopyStateContainer,
     ParticleContainer,
     _make_singleworld_dispatch_func,
-    _sync_threads,
     joint_constraint_iterate_inequality,
 )
 
@@ -194,6 +194,6 @@ def get_sweep_kernel(
                                 index,
                                 slab,
                             )
-                _sync_threads()
+                sync_block()
 
     return sweep
