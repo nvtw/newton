@@ -38,13 +38,11 @@ __all__ = [
     "read_angular_velocity_unified",
     "read_orientation_unified",
     "read_particle_position_with_slot",
-    "read_particle_velocity_unified",
     "read_position_unified",
     "read_position_with_slot",
     "read_velocity_unified",
     "set_access_mode_unified",
     "set_access_mode_with_slot",
-    "set_particle_access_mode_unified",
     "set_particle_access_mode_with_slot",
     "slot_synchronize_to_velocity_level",
     "write_angular_velocity_unified",
@@ -167,21 +165,6 @@ def read_velocity_unified(
 
 
 @wp.func
-def read_particle_velocity_unified(
-    particles: ParticleContainer,
-    copy_state: CopyStateContainer,
-    node_id: wp.int32,
-    particle_id: wp.int32,
-    parallel_id: wp.int32,
-):
-    """Read linear velocity for a known particle endpoint."""
-    slot, inv_factor = get_state_index(copy_state, node_id, parallel_id)
-    if slot < wp.int32(0):
-        return particles.velocity[particle_id], inv_factor, slot
-    return copy_state.velocity[slot], inv_factor, slot
-
-
-@wp.func
 def read_angular_velocity_unified(
     bodies: BodyContainer,
     copy_state: CopyStateContainer,
@@ -287,21 +270,6 @@ def set_particle_access_mode_with_slot(
     copy_state.position[slot] = pos_new
     copy_state.velocity[slot] = vel_new
     copy_state.access_mode[slot] = mode_new
-
-
-@wp.func
-def set_particle_access_mode_unified(
-    particles: ParticleContainer,
-    copy_state: CopyStateContainer,
-    node_id: wp.int32,
-    particle_id: wp.int32,
-    parallel_id: wp.int32,
-    new_access_mode: wp.int32,
-    inv_dt: wp.float32,
-):
-    """Slot-aware access-mode flip for a known particle endpoint."""
-    slot, _inv_factor = get_state_index(copy_state, node_id, parallel_id)
-    set_particle_access_mode_with_slot(particles, copy_state, particle_id, slot, new_access_mode, inv_dt)
 
 
 @wp.func

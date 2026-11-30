@@ -37,14 +37,10 @@ FUSE_TAIL_BLOCK_DIM: int = 256
 #: (single-int64 forbidden mask). Falls back to descriptive error if exceeded.
 PHOENX_USE_GREEDY_COLORING: bool = True
 
-# Per-row Nyquist headroom multipliers. Strict implicit-Euler bound is
-# k <= 1 / (M_inv * dt^2) (N=1); the constants let each PD row request N on top.
-# Capped at _PD_NYQUIST_HEADROOM_MAX (10) inside pd_coefficients.
+# Nyquist headroom multiplier N of a PD row. The strict implicit-Euler bound
+# is k <= 1 / (M_inv * dt^2) (N=1); pd_coefficients caps N at
+# _PD_NYQUIST_HEADROOM_MAX (10).
 
-PHOENX_BOOST_REVOLUTE_LIMIT = wp.constant(wp.float32(10.0))
-PHOENX_BOOST_PRISMATIC_LIMIT = wp.constant(wp.float32(10.0))
-PHOENX_BOOST_CABLE_BEND = wp.constant(wp.float32(10.0))
-PHOENX_BOOST_CABLE_TWIST = wp.constant(wp.float32(10.0))
 #: Strict (N=1) for soft-contact normal PD row; contacts already self-limit
 #: via effective_gap clamping. Box2D-style normal path uses its own omega cap.
 PHOENX_BOOST_CONTACT_NORMAL = wp.constant(wp.float32(1.0))
@@ -67,11 +63,7 @@ __all__ = [
     "FUSE_TAIL_BLOCK_DIM",
     "FUSE_TAIL_MAX_COLOR_SIZE",
     "NUM_INNER_WHILE_ITERATIONS",
-    "PHOENX_BOOST_CABLE_BEND",
-    "PHOENX_BOOST_CABLE_TWIST",
     "PHOENX_BOOST_CONTACT_NORMAL",
-    "PHOENX_BOOST_PRISMATIC_LIMIT",
-    "PHOENX_BOOST_REVOLUTE_LIMIT",
     "PHOENX_CONTACT_MATCHING",
     "PHOENX_FRICTION_SLIP_VELOCITY",
     "PHOENX_USE_GREEDY_COLORING",

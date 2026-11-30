@@ -11,18 +11,14 @@ import warp as wp
 
 __all__ = [
     "apply_body_spatial_impulse",
-    "apply_pair_angular_impulse",
     "apply_pair_spatial_impulse",
     "apply_pair_velocity_impulse",
     "contact_mobility_scalar",
     "create_orthonormal",
     "effective_mass_scalar",
     "extract_rotation_angle",
-    "inv_sym2",
     "inv_sym3",
-    "mul_sym2",
     "mul_sym3",
-    "qmatrix_project_multiply_left_right",
     "revolution_tracker_angle",
     "revolution_tracker_update",
     "rotate_inertia",
@@ -84,26 +80,6 @@ def inv_sym3(s: vec6f) -> vec6f:
 
 
 @wp.func
-def mul_sym2(s: wp.vec3f, v: wp.vec2f) -> wp.vec2f:
-    """Symmetric 2x2 matrix-vector product. ``s`` packs ``(m00, m01, m11)``."""
-    return wp.vec2f(
-        s[0] * v[0] + s[1] * v[1],
-        s[1] * v[0] + s[2] * v[1],
-    )
-
-
-@wp.func
-def inv_sym2(s: wp.vec3f) -> wp.vec3f:
-    """Inverse of a symmetric 2x2. ``s`` packs ``(m00, m01, m11)``.
-    Returns the zero matrix when the determinant collapses."""
-    det = s[0] * s[2] - s[1] * s[1]
-    if wp.abs(det) <= 1.0e-20:
-        return wp.vec3f(0.0, 0.0, 0.0)
-    inv_det = 1.0 / det
-    return wp.vec3f(s[2] * inv_det, -s[1] * inv_det, s[0] * inv_det)
-
-
-@wp.func
 def sym6_from_mat33_upper(m: wp.mat33f) -> vec6f:
     """Pack the upper triangle of a (symmetric) 3x3 into a ``sym6``."""
     return vec6f(m[0, 0], m[0, 1], m[0, 2], m[1, 1], m[1, 2], m[2, 2])
@@ -135,42 +111,6 @@ def create_orthonormal(v: wp.vec3f) -> wp.vec3f:
         y = -v[0]
         inv_len = 1.0 / wp.sqrt(x * x + y * y)
         return wp.vec3f(x * inv_len, y * inv_len, 0.0)
-
-
-@wp.func
-def qmatrix_project_multiply_left_right(left: wp.quatf, right: wp.quatf) -> wp.mat33f:
-    """3x3 projection of ``L_left * L_right^T`` (quaternion-multiplication
-    matrices). Maps angular velocity to quaternion-error in angular constraints."""
-    lx = left[0]
-    ly = left[1]
-    lz = left[2]
-    lw = left[3]
-    rx = right[0]
-    ry = right[1]
-    rz = right[2]
-    rw = right[3]
-
-    m00 = -lx * rx + lw * rw + lz * rz + ly * ry
-    m01 = -lx * ry + lw * rz - lz * rw - ly * rx
-    m02 = -lx * rz - lw * ry - lz * rx + ly * rw
-    m10 = -ly * rx + lz * rw - lw * rz - lx * ry
-    m11 = -ly * ry + lz * rz + lw * rw + lx * rx
-    m12 = -ly * rz - lz * ry + lw * rx - lx * rw
-    m20 = -lz * rx - ly * rw - lx * rz + lw * ry
-    m21 = -lz * ry - ly * rz + lx * rw - lw * rx
-    m22 = -lz * rz + ly * ry + lx * rx + lw * rw
-
-    return wp.mat33f(
-        m00,
-        m01,
-        m02,
-        m10,
-        m11,
-        m12,
-        m20,
-        m21,
-        m22,
-    )
 
 
 # Full-revolution angle tracker. Unwraps quaternion's (-pi, pi] branch into an
@@ -222,21 +162,6 @@ def apply_body_spatial_impulse(
 ):
     """Apply already-signed linear and angular impulses to one body."""
     return v + inv_mass * linear_impulse, w + inv_inertia_world @ angular_impulse
-
-
-@wp.func
-def apply_pair_angular_impulse(
-    w1: wp.vec3f,
-    w2: wp.vec3f,
-    inv_inertia1_world: wp.mat33f,
-    inv_inertia2_world: wp.mat33f,
-    angular_impulse1: wp.vec3f,
-    angular_impulse2: wp.vec3f,
-):
-    """Antisymmetric body-pair angular update with precomputed impulses."""
-    w1_new = w1 - inv_inertia1_world @ angular_impulse1
-    w2_new = w2 + inv_inertia2_world @ angular_impulse2
-    return w1_new, w2_new
 
 
 @wp.func

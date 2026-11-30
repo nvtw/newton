@@ -74,7 +74,6 @@ from newton._src.solvers.phoenx.materials import (
 
 __all__ = [
     "IngestScratch",
-    "allocate_ingest_scratch",
     "gather_contact_warmstart",
     "ingest_contacts",
     "stamp_forward_contact_map",
@@ -203,21 +202,6 @@ class IngestScratch:
             self.sorted_stiffness = None
             self.sorted_damping = None
             self.sorted_friction = None
-
-
-def allocate_ingest_scratch(
-    rigid_contact_max: int,
-    max_contact_columns: int,
-    device: wp.DeviceLike = None,
-    enable_body_pair_grouping: bool = False,
-) -> IngestScratch:
-    """Factory alias matching the ``*_zeros`` style elsewhere in the solver."""
-    return IngestScratch(
-        rigid_contact_max,
-        max_contact_columns,
-        device=device,
-        enable_body_pair_grouping=enable_body_pair_grouping,
-    )
 
 
 # Step 1: mark per-contact run boundaries directly from adjacency

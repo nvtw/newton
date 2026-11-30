@@ -17,7 +17,6 @@ from warp._src.codegen import Struct as _WarpStruct
 
 __all__ = [
     "dword_offset_of",
-    "field_offsets",
     "num_dwords",
     "offset_of",
     "reinterpret_float_as_int",
@@ -47,12 +46,6 @@ def offset_of(struct_type: object, field: str) -> int:
 def size_of(struct_type: object) -> int:
     """Size in bytes of a ``@wp.struct`` type (C/C++ ``sizeof``)."""
     return ctypes.sizeof(_as_warp_struct(struct_type).ctype)
-
-
-def field_offsets(struct_type: object) -> dict[str, int]:
-    """Return ``{field_name: byte_offset}`` for every field of ``struct_type``."""
-    s = _as_warp_struct(struct_type)
-    return {name: getattr(s.ctype, name).offset for name in s.vars}
 
 
 def dword_offset_of(struct_type: object, field: str) -> int:

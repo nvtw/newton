@@ -39,11 +39,8 @@ __all__ = [
     "CONSTRAINT_TYPE_SOFT_TETRAHEDRON",
     "CONSTRAINT_TYPE_SOFT_TETRAHEDRON_NEOHOOKEAN",
     "DEFAULT_DAMPING_RATIO",
-    "DEFAULT_HERTZ_ANGULAR",
     "DEFAULT_HERTZ_CONTACT",
-    "DEFAULT_HERTZ_LIMIT",
     "DEFAULT_HERTZ_LINEAR",
-    "DEFAULT_HERTZ_MOTOR",
     "ConstraintBodies",
     "ConstraintContainer",
     "assert_constraint_header",
@@ -55,12 +52,8 @@ __all__ = [
     "constraint_get_body2",
     "constraint_get_type",
     "constraint_read_multiplier",
-    "constraint_read_multiplier_vec3",
-    "constraint_set_body1",
-    "constraint_set_body2",
     "constraint_set_type",
     "constraint_write_multiplier",
-    "constraint_write_multiplier_vec3",
     "contact_soft_coefficient_values",
     "contact_spring_omega_dt",
     "pd_coefficients",
@@ -68,21 +61,15 @@ __all__ = [
     "read_int",
     "read_mat22",
     "read_mat33",
-    "read_mat44",
     "read_quat",
     "read_vec3",
-    "read_vec4",
-    "read_vec6",
     "soft_constraint_coefficients",
     "write_float",
     "write_int",
     "write_mat22",
     "write_mat33",
-    "write_mat44",
     "write_quat",
     "write_vec3",
-    "write_vec4",
-    "write_vec6",
 ]
 
 
@@ -250,25 +237,6 @@ def constraint_write_multiplier(c: ConstraintContainer, off: wp.int32, cid: wp.i
 
 
 @wp.func
-def constraint_read_multiplier_vec3(c: ConstraintContainer, off: wp.int32, cid: wp.int32) -> wp.vec3f:
-    # Vector mappings begin at an aligned group; its w lane is family-aliased scalar state.
-    packed = c.multipliers[off >> wp.int32(2), cid]
-    return wp.vec3f(packed[0], packed[1], packed[2])
-
-
-@wp.func
-def constraint_write_multiplier_vec3(
-    c: ConstraintContainer,
-    off: wp.int32,
-    cid: wp.int32,
-    v: wp.vec3f,
-):
-    group = off >> wp.int32(2)
-    packed = c.multipliers[group, cid]
-    c.multipliers[group, cid] = wp.vec4f(v[0], v[1], v[2], packed[3])
-
-
-@wp.func
 def read_int(c: ConstraintContainer, off: wp.int32, cid: wp.int32) -> wp.int32:
     """Bit-cast read of an int field stored in the float buffer."""
     return reinterpret_float_as_int(read2d_f32(c.data, off, cid))
@@ -362,90 +330,7 @@ def write_mat33(c: ConstraintContainer, off: wp.int32, cid: wp.int32, v: wp.mat3
     write2d_f32(c.data, off + 8, cid, v[2, 2])
 
 
-@wp.func
-def read_vec4(c: ConstraintContainer, off: wp.int32, cid: wp.int32) -> wp.vec4f:
-    return wp.vec4f(
-        read2d_f32(c.data, off + 0, cid),
-        read2d_f32(c.data, off + 1, cid),
-        read2d_f32(c.data, off + 2, cid),
-        read2d_f32(c.data, off + 3, cid),
-    )
-
-
 _vec6f = wp.types.vector(length=6, dtype=wp.float32)
-
-
-@wp.func
-def read_vec6(c: ConstraintContainer, off: wp.int32, cid: wp.int32) -> _vec6f:
-    return _vec6f(
-        read2d_f32(c.data, off + 0, cid),
-        read2d_f32(c.data, off + 1, cid),
-        read2d_f32(c.data, off + 2, cid),
-        read2d_f32(c.data, off + 3, cid),
-        read2d_f32(c.data, off + 4, cid),
-        read2d_f32(c.data, off + 5, cid),
-    )
-
-
-@wp.func
-def write_vec6(c: ConstraintContainer, off: wp.int32, cid: wp.int32, v: _vec6f):
-    write2d_f32(c.data, off + 0, cid, v[0])
-    write2d_f32(c.data, off + 1, cid, v[1])
-    write2d_f32(c.data, off + 2, cid, v[2])
-    write2d_f32(c.data, off + 3, cid, v[3])
-    write2d_f32(c.data, off + 4, cid, v[4])
-    write2d_f32(c.data, off + 5, cid, v[5])
-
-
-@wp.func
-def write_vec4(c: ConstraintContainer, off: wp.int32, cid: wp.int32, v: wp.vec4f):
-    write2d_f32(c.data, off + 0, cid, v[0])
-    write2d_f32(c.data, off + 1, cid, v[1])
-    write2d_f32(c.data, off + 2, cid, v[2])
-    write2d_f32(c.data, off + 3, cid, v[3])
-
-
-@wp.func
-def read_mat44(c: ConstraintContainer, off: wp.int32, cid: wp.int32) -> wp.mat44f:
-    """Row-major 4x4 from 16 consecutive dwords."""
-    return wp.mat44f(
-        read2d_f32(c.data, off + 0, cid),
-        read2d_f32(c.data, off + 1, cid),
-        read2d_f32(c.data, off + 2, cid),
-        read2d_f32(c.data, off + 3, cid),
-        read2d_f32(c.data, off + 4, cid),
-        read2d_f32(c.data, off + 5, cid),
-        read2d_f32(c.data, off + 6, cid),
-        read2d_f32(c.data, off + 7, cid),
-        read2d_f32(c.data, off + 8, cid),
-        read2d_f32(c.data, off + 9, cid),
-        read2d_f32(c.data, off + 10, cid),
-        read2d_f32(c.data, off + 11, cid),
-        read2d_f32(c.data, off + 12, cid),
-        read2d_f32(c.data, off + 13, cid),
-        read2d_f32(c.data, off + 14, cid),
-        read2d_f32(c.data, off + 15, cid),
-    )
-
-
-@wp.func
-def write_mat44(c: ConstraintContainer, off: wp.int32, cid: wp.int32, v: wp.mat44f):
-    write2d_f32(c.data, off + 0, cid, v[0, 0])
-    write2d_f32(c.data, off + 1, cid, v[0, 1])
-    write2d_f32(c.data, off + 2, cid, v[0, 2])
-    write2d_f32(c.data, off + 3, cid, v[0, 3])
-    write2d_f32(c.data, off + 4, cid, v[1, 0])
-    write2d_f32(c.data, off + 5, cid, v[1, 1])
-    write2d_f32(c.data, off + 6, cid, v[1, 2])
-    write2d_f32(c.data, off + 7, cid, v[1, 3])
-    write2d_f32(c.data, off + 8, cid, v[2, 0])
-    write2d_f32(c.data, off + 9, cid, v[2, 1])
-    write2d_f32(c.data, off + 10, cid, v[2, 2])
-    write2d_f32(c.data, off + 11, cid, v[2, 3])
-    write2d_f32(c.data, off + 12, cid, v[3, 0])
-    write2d_f32(c.data, off + 13, cid, v[3, 1])
-    write2d_f32(c.data, off + 14, cid, v[3, 2])
-    write2d_f32(c.data, off + 15, cid, v[3, 3])
 
 
 # Type-agnostic header accessors (work on any column thanks to the dword
@@ -471,19 +356,9 @@ def constraint_get_body1(c: ConstraintContainer, cid: wp.int32) -> wp.int32:
 
 
 @wp.func
-def constraint_set_body1(c: ConstraintContainer, cid: wp.int32, b: wp.int32):
-    write_int(c, CONSTRAINT_BODY1_OFFSET, cid, b)
-
-
-@wp.func
 def constraint_get_body2(c: ConstraintContainer, cid: wp.int32) -> wp.int32:
     """Read body2 of constraint ``cid``."""
     return read_int(c, CONSTRAINT_BODY2_OFFSET, cid)
-
-
-@wp.func
-def constraint_set_body2(c: ConstraintContainer, cid: wp.int32, b: wp.int32):
-    write_int(c, CONSTRAINT_BODY2_OFFSET, cid, b)
 
 
 @wp.func
@@ -615,13 +490,10 @@ def constraint_bodies_make(b1: wp.int32, b2: wp.int32) -> ConstraintBodies:
 
 DEFAULT_DAMPING_RATIO = wp.constant(wp.float32(1.0))
 DEFAULT_HERTZ_LINEAR = wp.constant(wp.float32(1.0e9))
-DEFAULT_HERTZ_ANGULAR = wp.constant(wp.float32(1.0e9))
-DEFAULT_HERTZ_LIMIT = wp.constant(wp.float32(1.0e9))
 
 #: Cap on per-row ``nyquist_boost``. Boost N allows stiffness up to
 #: N / (M_inv * dt^2); N=1 is the strict implicit-Euler bound.
 _PD_NYQUIST_HEADROOM_MAX = wp.constant(wp.float32(10.0))
-DEFAULT_HERTZ_MOTOR = wp.constant(wp.float32(1.0e9))
 DEFAULT_HERTZ_CONTACT = wp.constant(wp.float32(1.0e9))
 
 

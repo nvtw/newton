@@ -57,7 +57,6 @@ from newton._src.solvers.phoenx.particle import ParticleContainer
 __all__ = [
     "CLOTH_TRIANGLE_DWORDS",
     "ClothTriangleData",
-    "cloth_lame_from_youngs_poisson_plane_strain",
     "cloth_lame_from_youngs_poisson_plane_stress",
     "cloth_triangle_iterate_at",
     "cloth_triangle_prepare_for_iteration_at",
@@ -77,27 +76,6 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Lame parameter conversion (host-side helpers).
 # ---------------------------------------------------------------------------
-
-
-def cloth_lame_from_youngs_poisson_plane_strain(
-    youngs_modulus: float,
-    poisson_ratio: float,
-) -> tuple[float, float]:
-    """Plane-strain Lame parameters ``(lambda, mu)`` from ``(E, nu)``::
-
-        lambda = E * nu / ((1 + nu) * (1 - 2 nu))
-        mu = E / (2 * (1 + nu))
-
-    Plane strain blows up at ``nu = 0.5``; for thin cloth use
-    :func:`cloth_lame_from_youngs_poisson_plane_stress`.
-    """
-    if youngs_modulus <= 0.0:
-        raise ValueError(f"youngs_modulus must be positive (got {youngs_modulus})")
-    if not -1.0 < poisson_ratio < 0.5:
-        raise ValueError(f"poisson_ratio must be in (-1, 0.5) (got {poisson_ratio})")
-    lam = youngs_modulus * poisson_ratio / ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio))
-    mu = youngs_modulus / (2.0 * (1.0 + poisson_ratio))
-    return float(lam), float(mu)
 
 
 def cloth_lame_from_youngs_poisson_plane_stress(

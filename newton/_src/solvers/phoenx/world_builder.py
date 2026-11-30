@@ -34,16 +34,11 @@ from newton._src.solvers.phoenx.body import (
 from newton._src.solvers.phoenx.simulation import PhoenXWorld
 
 __all__ = [
-    "WORLD_BODY",
     "RigidBodyDescriptor",
     "ShapeDescriptor",
     "ShapeType",
     "WorldBuilder",
 ]
-
-
-#: Body index of the world 0 static anchor.
-WORLD_BODY = 0
 
 
 _IDENTITY_INERTIA = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))

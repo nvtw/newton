@@ -3693,9 +3693,6 @@ def _make_solve_patch_contact_tile_kernel(
 _SOLVE_GENERALIZED_CONTACT_TILE_OPS = {
     width: _make_solve_generalized_contact_tile_ops(width) for width in range(4, _MAX_DOFS + 1, 4)
 }
-_SOLVE_GENERALIZED_CONTACT_TILE_DEVICES = {
-    width: operations[0] for width, operations in _SOLVE_GENERALIZED_CONTACT_TILE_OPS.items()
-}
 _SOLVE_GENERALIZED_CONTACT_TILE_KERNELS = {
     width: operations[1] for width, operations in _SOLVE_GENERALIZED_CONTACT_TILE_OPS.items()
 }

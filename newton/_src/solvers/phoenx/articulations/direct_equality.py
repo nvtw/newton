@@ -1047,9 +1047,6 @@ def get_prepare_direct_equality_rows_kernel(temporal_substeps: int | None = None
     return prepare_rows
 
 
-_prepare_direct_equality_rows_kernel = get_prepare_direct_equality_rows_kernel()
-
-
 @wp.kernel(enable_backward=False)
 def _prepare_direct_dynamic_rows_kernel(
     row_joint: wp.array[wp.int32],

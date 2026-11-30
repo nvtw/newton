@@ -20,12 +20,10 @@ __all__ = [
     "COMBINE_MAX",
     "COMBINE_MIN",
     "COMBINE_MULTIPLY",
-    "DEFAULT_MATERIAL_INDEX",
     "CombineMode",
     "Material",
     "MaterialData",
     "material_table_from_list",
-    "pack_material_data",
     "resolve_friction_in_kernel",
     "resolve_friction_static_in_kernel",
     "resolve_restitution_in_kernel",
@@ -45,8 +43,6 @@ COMBINE_AVERAGE = int(CombineMode.AVERAGE)
 COMBINE_MIN = int(CombineMode.MIN)
 COMBINE_MULTIPLY = int(CombineMode.MULTIPLY)
 COMBINE_MAX = int(CombineMode.MAX)
-
-DEFAULT_MATERIAL_INDEX: int = 0
 
 
 @dataclass
@@ -91,17 +87,6 @@ class MaterialData:
     restitution: wp.float32
     friction_combine_mode: wp.int32
     restitution_combine_mode: wp.int32
-
-
-def pack_material_data(m: Material) -> MaterialData:
-    """Convert host-side :class:`Material` to the kernel struct."""
-    d = MaterialData()
-    d.static_friction = float(m.static_friction)
-    d.dynamic_friction = float(m.dynamic_friction)
-    d.restitution = float(m.restitution)
-    d.friction_combine_mode = int(m.friction_combine_mode)
-    d.restitution_combine_mode = int(m.restitution_combine_mode)
-    return d
 
 
 def material_table_from_list(materials: list[Material], device: wp.context.Devicelike = None) -> wp.array:

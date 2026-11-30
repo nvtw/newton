@@ -556,7 +556,6 @@ def _copy_state_into_rigids_kernel(
 
 
 _MASS_SPLITTING_GROUPED_NODES_PER_BLOCK: int = 1
-_MASS_SPLITTING_GROUPED_LANES_PER_NODE: int = 32
 
 # Per-node mass-splitting kernels iterate sequentially over a small
 # slot range and have no cross-thread sync, so they follow the same
