@@ -1465,7 +1465,7 @@ class PhoenXWorld:
         self._runtime_joint_wake = None
         self._wake_flag: wp.array[wp.int32] | None = None
         # Per-compact-island scratch populated by
-        # ``_phoenx_compute_island_root_per_compact_kernel`` (atomic_min
+        # ``_phoenx_island_root_and_activity_kernel`` (atomic_min
         # of awake body ids per compact id). The propagate kernel reads
         # this slot when a body's hysteresis counter saturates so the
         # body can stamp ``island_root`` with a stable body-id label.

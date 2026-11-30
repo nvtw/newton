@@ -54,7 +54,7 @@ and impulses are scattered:
 * ``v_node_i += +bary_i * d * lambda_dt * invM_i`` (cloth nodes; +d on side 1)
 
 Our convention picks ``J_side0 = -d * lambda_dt`` and
-``J_side1 = +d * lambda_dt`` so ``apply_endpoint_impulse`` takes the
+``J_side1 = +d * lambda_dt`` so :func:`contact_endpoint_apply_impulse` takes the
 already-signed impulse vector and writes back via the standard
 mass-weighted formulas.
 

@@ -542,37 +542,6 @@ def _ms_store_body_pair(
 
 
 # ---------------------------------------------------------------------------
-# Shared tangent-basis-from-anchor-3 helper
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Unified per-anchor solve blocks (iterate pass)
-# ---------------------------------------------------------------------------
-#
-# One block per anchor, selected by a runtime ``solve_kind`` tag. These are
-# the single definitions of each per-anchor numeric formula; the unified
-# :func:`_d6_iterate_rows_at` body and the prismatic Schur path are the only
-# callers. Each returns the updated body velocities.
-
-
-# ---------------------------------------------------------------------------
-# Prismatic (D6 linear-slider row layout)
-# ---------------------------------------------------------------------------
-#
-# Rank-5 pure-points, 2+2+1 rows: anchor-1 tangent drift onto (t1,t2),
-# anchor-2 tangent drift onto (t1,t2), and anchor-3 drift onto t2 to
-# kill the last rotational DoF (rotation about n_hat).
-#
-# Solved as three INDEPENDENT block-Gauss-Seidel blocks, identical in
-# shape to the rigid swing family: anchor-1 tangent 2x2 (sym3), anchor-2
-# tangent 2x2 (sym3), anchor-3 twist 1x1. No cross-anchor coupling matrix
-# and no ``wp.inverse(mat44f)`` -- the slider relies on the outer PGS
-# sweeps to close the inter-anchor coupling, the same way revolute does.
-# Three cheap sym2/scalar inverses per prepare; zero per-iter inverses.
-
-
-# ---------------------------------------------------------------------------
 # Mode-dispatching entry points
 # ---------------------------------------------------------------------------
 

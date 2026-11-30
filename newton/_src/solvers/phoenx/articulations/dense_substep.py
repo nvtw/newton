@@ -794,7 +794,7 @@ def make_dense_substep_kernel(
 
     @wp.func
     def row_product(shared: _shared_handle, lane: wp.int32, row: wp.int32, other: wp.int32) -> wp.float32:
-        """Return ``z_row . z_other`` like :func:`row_dot`; root paths share DOFs on a common prefix only."""
+        """Return ``z_row . z_other``, summed over the common prefix of the two root paths."""
         total = wp.float32(0.0)
         position = lane
         while position < wp.int32(z_positions):

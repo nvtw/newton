@@ -196,8 +196,11 @@ class JointInitArrays:
 
 
 def _newton_target_mode_to_joint_drive_mode(target_mode: int, stiffness: float, damping: float) -> int:
-    """Map Newton :class:`JointTargetMode` to PhoenX :class:`DriveMode`. POSITION/
-    VELOCITY drive modes require positive stiffness/damping respectively, else OFF."""
+    """Map Newton :class:`JointTargetMode` to a PhoenX ``DRIVE_MODE_*`` tag.
+
+    POSITION and VELOCITY drives require positive stiffness and damping,
+    respectively; otherwise the drive is OFF.
+    """
     mode = newton.JointTargetMode(int(target_mode))
     if mode in (
         newton.JointTargetMode.POSITION,

@@ -361,7 +361,7 @@ def pack_contact_barycentric_kernel(
 
     The contact point used is the narrow-phase ``rigid_contact_point0``
     / ``rigid_contact_point1`` -- already in world space for cloth
-    sides because :func:`CollisionPipeline._build_unified_shape_arrays`
+    sides because :meth:`CollisionPipeline._build_unified_per_shape_arrays`
     sets ``shape_body == -1`` for cloth shapes (forcing identity in the
     body-frame transform on the narrow-phase output).
     """

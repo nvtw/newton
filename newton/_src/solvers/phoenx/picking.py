@@ -564,7 +564,7 @@ class Picking:
 
         Rigid path: PD spring on the picked body's local hit point is
         atomic-added to ``bodies.force`` and ``bodies.torque``. The
-        solver's per-substep ``apply_external_forces`` kernel consumes
+        solver's per-substep ``_phoenx_apply_forces_and_gravity_kernel`` consumes
         these and the per-step force clear zeroes them.
 
         Cloth path: PD spring on the picked-triangle hit point is

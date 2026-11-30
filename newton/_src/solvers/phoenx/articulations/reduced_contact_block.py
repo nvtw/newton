@@ -471,7 +471,6 @@ def _classify_contact_ownership_kernel(
         wp.atomic_add(classic_count, 0, wp.int32(1))
 
 
-#: Longest root path [DOFs] of a link whose response :func:`_link_response_kernel` forms.
 @wp.kernel(enable_backward=False)
 def _mark_cross_trees_kernel(
     columns: ContactColumnContainer,
