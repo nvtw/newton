@@ -27,6 +27,7 @@ import math
 import warp as wp
 
 import newton
+from newton._src.geometry.broad_phase_implicit_tree import BroadPhaseImplicitTree
 from newton._src.solvers.phoenx.benchmarks.runner import (
     SceneHandle,
     _gpu_used_bytes,
@@ -195,6 +196,9 @@ def build(
         # within reach during compression).
         rigid_contact_max=max(50_000, 32 * n_bricks),
     )
+    # Like the solver's own pipeline for worlds of 32k or more shapes: one
+    # sweep axis overlaps whole rows of tall towers (SAP took 14.8 ms a frame).
+    pipeline.broad_phase = BroadPhaseImplicitTree(model.shape_world, shape_flags=model.shape_flags, device=model.device)
     contacts = model.contacts(collision_pipeline=pipeline)
 
     box = {"state_0": state_0, "state_1": state_1}
