@@ -1082,6 +1082,28 @@ response at every contact body (`K_ab w_j`, 18 KB per tree of global
 scratch) cut them to dot products but measured only 29-DOF G1 -0.9% and
 Anymal -0.6%, not kept for the memory.
 
+Sixth round (base `6babd5dc8`), all measured and not kept, each bitwise
+or rounding-equal:
+
+| Change | Result |
+| --- | --- |
+| Cache each point's stick-path inverse determinant for the lane-0 friction solve | 29-DOF G1 35.9 -> 35.9, Anymal 24.2 -> 24.2, G1 58.6 -> 58.5, H1 27.1 -> 27.0 ms (bitwise) |
+| Pair cross mobility walks with `transpose(G) X = transpose(T) X - w (s^T X)` instead of 6x6 products | Anymal 24.2 -> 24.1, 29-DOF G1 35.9 -> 35.7, G1 58.5 -> 58.3 ms |
+| Contact-space row walks read per-lane joint speeds precomputed in shared memory | all scenes within 0.3% (bitwise) |
+
+A diagnostic with one sweep per contact-space launch instead of eight left
+the kernel at 3.85 against 3.89 ms (eager, Anymal), and at 1024 worlds its
+22% occupancy already keeps about 20 trees per SM resident (1024 trees on
+48 SMs): the kernel is not bound by the lane-0 sweep chain, and packing two
+trees per warp would not add trees in flight. Where its time goes still
+needs in-kernel clock probes of the setup (row walks, point cache) and the
+per-slot wrench sum.
+
+Against `db5827a9c` at `6babd5dc8` (interleaved, steady repeats): G1 with
+hands 87.9 -> 58.6 (1.50x), 29-DOF G1 60.1 -> 35.9 (1.67x), H1 46.6 ->
+27.0 (1.73x), Anymal 36.0 -> 24.2 (1.49x), DR Legs 530.9 -> 120.5 ms
+(4.41x).
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
