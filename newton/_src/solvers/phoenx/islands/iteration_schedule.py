@@ -28,6 +28,8 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
     constraint_get_body2,
 )
 from newton._src.solvers.phoenx.constraints.contact_container import ContactContainer
+from newton._src.solvers.phoenx.helpers.grid_barrier import grid_sync_snippet
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 from newton._src.solvers.phoenx.islands.island_builder import _find, _pack_entry, _unite
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
 from newton._src.solvers.phoenx.particle import ParticleContainer
@@ -35,7 +37,6 @@ from newton._src.solvers.phoenx.simulation_kernels import (
     _PER_WORLD_FAST_FAMILIES,
     ONE_LAUNCH_BLOCK_DIM,
     _make_singleworld_head_color_func,
-    _sync_threads,
 )
 
 if TYPE_CHECKING:
@@ -362,32 +363,9 @@ def _sync_merged_warps(): ...
 def _sync_island_warps(): ...
 
 
-# The grid barrier of ``_grid_sync`` for the merged warps of every block,
-# which lead with thread 0; the small-island warps of the block go on.
-@wp.func_native(f"""
-#if defined(__CUDA_ARCH__)
-{_MERGED_SYNC}
-if (threadIdx.x == 0) {{
-    int* count = (int*)state.data;
-    volatile int* generation = count + 1;
-    const int seen = *generation;
-    __threadfence();
-    if (atomicAdd(count, 1) == num_blocks - 1) {{
-        atomicExch(count, 0);
-        __threadfence();
-        atomicAdd((int*)generation, 1);
-    }} else {{
-        unsigned int backoff = 8;
-        while (*generation == seen) {{
-            __nanosleep(backoff);
-            backoff = backoff < 128 ? 2 * backoff : 128;
-        }}
-    }}
-    __threadfence();
-}}
-{_MERGED_SYNC}
-#endif
-""")
+# The grid barrier for the merged warps of every block, which lead with
+# thread 0; the small-island warps of the block go on.
+@wp.func_native(grid_sync_snippet(_MERGED_SYNC))
 def _merged_grid_sync(state: wp.array[wp.int32], num_blocks: wp.int32): ...
 
 
@@ -397,7 +375,7 @@ def _sync_island_group(has_merged: bool):
     if has_merged:
         _sync_island_warps()
     else:
-        _sync_threads()
+        sync_block()
 
 
 @functools.cache

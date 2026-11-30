@@ -162,7 +162,6 @@ from newton._src.solvers.phoenx.solver_config import FUSE_TAIL_BLOCK_DIM
 from newton._src.solvers.phoenx.timer import elapsed_us, read_global_timer_ns
 
 # Former name, still imported by islands/iteration_schedule.py.
-_sync_threads = sync_block
 
 # A PGS iteration is one complete traversal of all colors. Repeating a local
 # row before adjacent colors observe its update wastes propagation and changes
