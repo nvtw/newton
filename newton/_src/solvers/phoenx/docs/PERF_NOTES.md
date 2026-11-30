@@ -1144,6 +1144,15 @@ clocks. A probe in the box-grid island kernel (30 colours, no small islands)
 measured 4.9 us of column solves and 0.74 us of barrier per colour step, 790 us
 per iterate launch, about 3.1 us and 1.2k cycles per row on average at 383 MHz.
 
+Separated rows: after settling, the box grid has 85% speculative rows and 90%
+fully separated columns (37,820 columns, 30 colours), the bottle bed 70% and
+57%, the tower grid 4% and 0%. Skipping an unloaded speculative row that still
+opens before its projection (exact; bitwise-identical hashes) made every scene
+slower: box grid 35.7-37.0 against 32.4-33.6 ms, tower grid 100.5-101.0 against
+98.1-98.9 ms, bed 50.1-53.4 against 48.0-50.8 ms. The extra impulse loads and
+the divergent branch cost more than the skipped projection; reverted. Removing
+such columns from the colouring (fewer colour steps) remains untested.
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
