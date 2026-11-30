@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Joint blocks sharing the ordinary rigid contact color sweeps."""
 
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 import numpy as np
 import warp as wp
 
@@ -21,6 +24,12 @@ from .direct_equality import (
     _body_com_twist,
     _direct_wrench_response,
 )
+
+if TYPE_CHECKING:
+    from newton._src.sim import Model
+
+    from ..mass_splitting.copy_state import CopyStateContainer
+    from ..simulation import PhoenXWorld
 
 _Vec6 = wp.types.vector(length=6, dtype=wp.float32)
 _Mat66 = wp.types.matrix(shape=(6, 6), dtype=wp.float32)
@@ -285,7 +294,7 @@ class BlockJointSystem(DirectEqualitySystem):
         return False
 
     @property
-    def requires_global_projection(self):
+    def requires_global_projection(self) -> bool:
         """Whether finite drive bounds need corrections on the original body state."""
         return self.has_bounded_drives
 
@@ -294,7 +303,7 @@ class BlockJointSystem(DirectEqualitySystem):
         """Local block preparation is one kernel and has no separate factor."""
         return False
 
-    def bind_world(self, world, joint_idx_to_cid):
+    def bind_world(self, world: "PhoenXWorld", joint_idx_to_cid: np.ndarray) -> None:
         self._block_world = world
         self._block_mapping = np.asarray(joint_idx_to_cid, dtype=np.int32).copy()
         self._resolving_bounds = False
@@ -339,7 +348,7 @@ class BlockJointSystem(DirectEqualitySystem):
         movable = self.bodies.inverse_mass.numpy() > 0.0
         roots = list(range(len(correction_groups)))
 
-        def root(index):
+        def root(index: int) -> int:
             while roots[index] != index:
                 roots[index] = roots[roots[index]]
                 index = roots[index]
@@ -434,7 +443,7 @@ class BlockJointSystem(DirectEqualitySystem):
         self._enabled_flags = wp.array(flags, dtype=wp.int32, device=device)
         self._enabled_wake = wp.zeros(len(self.bodies.island_root), dtype=wp.int32, device=device)
 
-    def configure_temporal_iterations(self):
+    def configure_temporal_iterations(self) -> None:
         """Microstep authored scalar local drives, retaining outer schedules for coupled exact mechanisms."""
         world, model = self._block_world, self.model
         world._temporal_local_joints = None
@@ -479,7 +488,7 @@ class BlockJointSystem(DirectEqualitySystem):
         self._microstep_descriptors = wp.array(descriptors[keep], dtype=wp.vec2i, device=model.device)
         world._temporal_local_joints = self
 
-    def begin_substep(self, idt, *, reuse_geometry=False):
+    def begin_substep(self, idt: wp.float32, *, reuse_geometry: bool = False) -> None:
         if self._microstep_count > 1:
             # Joints, contacts, motion types and sleep only change between steps,
             # so the step's first substep selects the local joints for all.
@@ -488,11 +497,11 @@ class BlockJointSystem(DirectEqualitySystem):
             self._microstep_sum.zero_()
         super().begin_substep(idt, reuse_geometry=reuse_geometry)
 
-    def advance_temporal_iteration(self):
+    def advance_temporal_iteration(self) -> None:
         """Advance drive coordinates and sum physical microstep reactions."""
         self._snapshot_dynamic_rows(wp.float32(1.0 / self._block_world.substep_dt), advance=True)
 
-    def warm_start_temporal_iteration(self):
+    def warm_start_temporal_iteration(self) -> None:
         """Balance contact and joint warm starts before broadcasting physical velocities to copies."""
         wp.launch(
             _warm_start_local_microstep,
@@ -509,7 +518,7 @@ class BlockJointSystem(DirectEqualitySystem):
             device=self.model.device,
         )
 
-    def warm_start_temporal_iteration_inputs(self):
+    def warm_start_temporal_iteration_inputs(self) -> tuple:
         """Body count and arrays of :meth:`warm_start_temporal_iteration`, for a fused per-body launch."""
         return (
             int(self.model.body_count) + 1,
@@ -521,7 +530,7 @@ class BlockJointSystem(DirectEqualitySystem):
             self.row_scale,
         )
 
-    def finish_temporal_iterations(self):
+    def finish_temporal_iterations(self) -> None:
         """Export summed physical reactions and retain only the last microstep as a warm start."""
         wp.launch(
             _finish_local_microstep,
@@ -536,7 +545,7 @@ class BlockJointSystem(DirectEqualitySystem):
             device=self.model.device,
         )
 
-    def update_enabled(self):
+    def update_enabled(self) -> None:
         """Apply live toggles of existing authored local columns without recapture."""
         if not self.enabled or not self._enabled_joints.size or self.model.joint_enabled is None:
             return
@@ -572,7 +581,7 @@ class BlockJointSystem(DirectEqualitySystem):
                 device=self.model.device,
             )
 
-    def refresh_joint_properties(self):
+    def refresh_joint_properties(self) -> None:
         temporal = self._block_world.temporal_iterations and not self._block_world._temporal_joint_springs
         previous_rows = self.row_joint
         super().refresh_joint_properties()
@@ -581,15 +590,15 @@ class BlockJointSystem(DirectEqualitySystem):
         if temporal:
             self.configure_temporal_iterations()
 
-    def prefactor_async(self, idt) -> bool:
+    def prefactor_async(self, idt: wp.float32) -> bool:
         """Local blocks are prepared from the colouring, which is not ready before the substeps."""
         return False
 
-    def prepare_and_defer_factor(self, idt):
+    def prepare_and_defer_factor(self, idt: wp.float32) -> None:
         """Prepare at once: local blocks have no matrix whose factorization a solve could defer."""
         self.prepare_and_factor(idt)
 
-    def prepare_and_factor(self, idt):
+    def prepare_and_factor(self, idt: wp.float32) -> None:
         if self.enabled:
             world = self._block_world
             prepare_inputs = [
@@ -616,7 +625,14 @@ class BlockJointSystem(DirectEqualitySystem):
                     device=self.model.device,
                 )
 
-    def solve(self, *, use_bias, refine=True, copy_state=None, average_copies=False):
+    def solve(
+        self,
+        *,
+        use_bias: bool,
+        refine: bool = True,
+        copy_state: "CopyStateContainer | None" = None,
+        average_copies: bool = False,
+    ) -> None:
         # Match the direct equality solve interface. Block systems always
         # perform their complete local correction, so refine has no effect,
         # and they never own the mass-splitting copy average.
@@ -658,7 +674,9 @@ class BlockJointSystem(DirectEqualitySystem):
             block_dim=32 if self.model.device.is_cuda else 256,
         )
 
-    def _correct_new_bounds(self, idt, *, use_bias, after_change=None):
+    def _correct_new_bounds(
+        self, idt: wp.float32, *, use_bias: bool, after_change: Callable[[], None] | None = None
+    ) -> None:
         self._resolving_bounds = True
         try:
             super()._correct_new_bounds(idt, use_bias=use_bias, after_change=after_change)
@@ -677,7 +695,15 @@ class MixedJointSystem:
     couple to contacts and block joints through the sweep order.
     """
 
-    def __init__(self, model, bodies, *, excluded_joint_mask=None, exact_joint_mask, **kwargs):
+    def __init__(
+        self,
+        model: "Model",
+        bodies: BodyContainer,
+        *,
+        excluded_joint_mask: np.ndarray | None = None,
+        exact_joint_mask: np.ndarray,
+        **kwargs,
+    ) -> None:
         joint_count = int(model.joint_count)
         excluded = np.zeros(joint_count, dtype=bool) if excluded_joint_mask is None else np.asarray(excluded_joint_mask)
         exact = np.asarray(exact_joint_mask, dtype=bool) & ~excluded
@@ -719,7 +745,7 @@ class MixedJointSystem:
     def supports_async_factor(self) -> bool:
         return False
 
-    def bind_world(self, world, joint_idx_to_cid):
+    def bind_world(self, world: "PhoenXWorld", joint_idx_to_cid: np.ndarray) -> None:
         if self.blocks.enabled:
             self.blocks.bind_world(world, joint_idx_to_cid)
         self._joint_bound_scan = False
@@ -742,38 +768,38 @@ class MixedJointSystem:
                 self._joint_bound_scan = True
                 self._any_bound_flag = wp.zeros(1, dtype=wp.int32, device=self.exact.model.device)
 
-    def _forward(self, name, *args, **kwargs):
+    def _forward(self, name: str, *args, **kwargs) -> None:
         for part in self._parts:
             getattr(part, name)(*args, **kwargs)
 
-    def bind_constraint_indices(self, joint_idx_to_cid):
+    def bind_constraint_indices(self, joint_idx_to_cid: wp.array[wp.int32]) -> None:
         self.blocks.bind_constraint_indices(joint_idx_to_cid)
         self.exact.bind_constraint_indices(joint_idx_to_cid)
 
-    def set_temporal_substeps(self, substeps):
+    def set_temporal_substeps(self, substeps: int | None) -> None:
         self.blocks.set_temporal_substeps(substeps)
         self.exact.set_temporal_substeps(substeps)
 
-    def set_drive_target_start(self, start):
+    def set_drive_target_start(self, start: float) -> None:
         self._forward("set_drive_target_start", start)
 
-    def set_control_targets(self, target_q, target_qd):
+    def set_control_targets(self, target_q: wp.array[wp.float32], target_qd: wp.array[wp.float32]) -> None:
         self.blocks.set_control_targets(target_q, target_qd)
         self.exact.set_control_targets(target_q, target_qd)
 
-    def refresh_joint_properties(self):
+    def refresh_joint_properties(self) -> None:
         self._forward("refresh_joint_properties")
 
-    def refresh_cable_rest_state(self):
+    def refresh_cable_rest_state(self) -> None:
         self._forward("refresh_cable_rest_state")
 
-    def gather_constraint_wrenches(self, out, idt):
+    def gather_constraint_wrenches(self, out: wp.array[wp.spatial_vector], idt: wp.float32) -> None:
         self._forward("gather_constraint_wrenches", out, idt)
 
-    def refresh_geometry(self, idt):
+    def refresh_geometry(self, idt: wp.float32) -> None:
         self._forward("refresh_geometry", idt)
 
-    def begin_substep(self, idt, *, reuse_geometry=False):
+    def begin_substep(self, idt: wp.float32, *, reuse_geometry: bool = False) -> None:
         if reuse_geometry:
             # The reuse gate permits only an all-exact system. Block rows
             # have a separate per-color preparation lifecycle.
@@ -783,17 +809,24 @@ class MixedJointSystem:
         else:
             self._forward("begin_substep", idt)
 
-    def prepare_and_factor(self, idt):
+    def prepare_and_factor(self, idt: wp.float32) -> None:
         self._forward("prepare_and_factor", idt)
 
-    def prefactor_async(self, idt) -> bool:
+    def prefactor_async(self, idt: wp.float32) -> bool:
         """Start the exact first-substep factor on its private stream; see :meth:`wait_factor`."""
         return self.exact.prefactor_async(idt)
 
-    def wait_factor(self):
+    def wait_factor(self) -> None:
         self.exact.wait_factor()
 
-    def solve(self, *, use_bias, refine=True, copy_state=None, average_copies=False):
+    def solve(
+        self,
+        *,
+        use_bias: bool,
+        refine: bool = True,
+        copy_state: "CopyStateContainer | None" = None,
+        average_copies: bool = False,
+    ) -> None:
         if average_copies:
             if not self.fuses_copy_average:
                 raise ValueError("average_copies requires the exact system to cover every dynamic body")
@@ -808,7 +841,9 @@ class MixedJointSystem:
         """Whether the exact projection can replace the standalone copy average."""
         return bool(self.exact.enabled and self.exact.fuses_copy_average)
 
-    def resolve_bounded_drives(self, idt, *, use_bias, after_change=None):
+    def resolve_bounded_drives(
+        self, idt: wp.float32, *, use_bias: bool, after_change: Callable[[], None] | None = None
+    ) -> None:
         if not self._joint_bound_scan:
             self._forward("resolve_bounded_drives", idt, use_bias=use_bias, after_change=after_change)
             return
@@ -816,7 +851,7 @@ class MixedJointSystem:
         self.blocks._find_new_bounds(idt, self._any_bound_flag)
         self.exact._find_new_bounds(idt, self._any_bound_flag)
 
-        def correct():
+        def correct() -> None:
             self._any_bound_flag.zero_()
             self.blocks._correct_new_bounds(idt, use_bias=use_bias)
             self.exact._correct_new_bounds(idt, use_bias=use_bias)
