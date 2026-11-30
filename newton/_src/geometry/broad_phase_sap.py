@@ -131,7 +131,7 @@ def _world_map_done_kernel(dirty: wp.array[wp.int32]):
 _SAP_SWEEP_CHUNK_SIZE = 32
 _SAP_SWEEP_CHUNK_SIZE_WP = wp.constant(wp.int32(_SAP_SWEEP_CHUNK_SIZE))
 _SAP_CHUNKED_MIN_SHAPES = 4096
-_SAP_CHUNKED_MIN_OVERLAPS_PER_SHAPE_WP = wp.constant(wp.int32(256))
+_SAP_CHUNKED_MIN_OVERLAPS_PER_SHAPE_WP = wp.constant(wp.int32(64))
 
 
 def _normalize_sort_mode(mode: str) -> SAPSortMode:
