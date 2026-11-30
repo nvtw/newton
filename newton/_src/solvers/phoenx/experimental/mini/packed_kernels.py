@@ -8,6 +8,8 @@ import warp as wp
 from newton._src.sim import BodyFlags
 from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block, sync_lane_mask, sync_lanes
 
+from .kernels import _contact_tangent, _inv_inertia_world
+
 
 @wp.func
 def _packed_world_index(
@@ -37,11 +39,6 @@ def _sync_logical_world(block_dim: wp.int32, tid: wp.int32):
 @wp.func
 def _xyz(value: wp.vec4) -> wp.vec3:
     return wp.vec3(value[0], value[1], value[2])
-
-
-@wp.func
-def _inv_inertia_world(q: wp.quat, inv_inertia: wp.mat33, torque: wp.vec3) -> wp.vec3:
-    return wp.quat_rotate(q, inv_inertia * wp.quat_rotate_inv(q, torque))
 
 
 @wp.func
@@ -79,14 +76,6 @@ def _effective_mass(
     if denominator > wp.float32(1.0e-12):
         result = wp.float32(1.0) / denominator
     return result
-
-
-@wp.func
-def _contact_tangent(normal: wp.vec3) -> wp.vec3:
-    reference = wp.vec3(1.0, 0.0, 0.0)
-    if wp.abs(normal[0]) > wp.float32(0.57735):
-        reference = wp.vec3(0.0, 1.0, 0.0)
-    return wp.normalize(wp.cross(normal, reference))
 
 
 @wp.kernel(enable_backward=False)
