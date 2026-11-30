@@ -1161,6 +1161,23 @@ island lanes) instead of a block synchronizing after each colour was bitwise
 identical but slower: 38-42 against 24-27 ms on that grid, bed 49-57 against
 46-54 ms, default box grid 33-36 against 32-34 ms; reverted.
 
+## Full-coordinate robots, round 8 (2026-11-30)
+
+About 70% of the 1,024 G1-with-hands worlds never went idle: D6 rows held at
+a bound by impulses near 6e-7 changed by about 6e-14 per sweep as the color
+order alternated. Counting only changes above 1e-5 of the impulse as a
+change idles every world after sweep 0 and cuts G1 with hands from 58.0 to
+51.2 ms per frame (29-DOF G1 bitwise unchanged, Anymal unchanged).
+
+Measured and not kept: testing the drive bounds in the right-hand-side kernel
+(scan 77 to 24 us, right-hand side 80 to 126 us, G1 unchanged at 58.0 ms);
+reusing the relaxation tree factor at the next warm start (exact, but the
+benchmarks run one substep per step and re-import body state, so it never
+applies); preparing D6 joint rows in one parallel launch (G1 with hands 52.8
+to 52.3 ms, about 200 lines for 1%). `prepare_direct_equality_rows` (about
+575 us per launch on G1 with hands) is L1TEX bound by strided spatial-vector
+stores; a coalesced row layout would need every consumer changed.
+
 ## Kapla and bottle-bed follow-ups (2026-11-30)
 
 Kapla runs its iterate as about 800 per-color launches per frame because
