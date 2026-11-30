@@ -21,7 +21,6 @@ from newton._src.solvers.phoenx.constraints.constraint_contact import (
     ContactViews,
     contact_get_body1,
     contact_get_body2,
-    contact_owned_elsewhere,
 )
 from newton._src.solvers.phoenx.constraints.constraint_container import (
     ConstraintContainer,
@@ -99,7 +98,9 @@ def _join_columns(
         second = constraint_get_body2(constraints, column)
     else:
         local = column - num_joints
-        if contact_owned_elsewhere(contacts, local):
+        # Dormant columns still join their bodies: one wide island sweeps a
+        # resting pile much faster than its many small islands.
+        if wp.max(contacts.articulation_owner[local], contacts.static_owner[local]) >= 0:
             return
         first = contact_get_body1(contacts, local)
         second = contact_get_body2(contacts, local)

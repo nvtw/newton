@@ -39,6 +39,7 @@ from newton._src.solvers.phoenx.constraints.constraint_cloth_triangle import (
     cloth_triangle_prepare_for_iteration_at,
 )
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
+    CONTACT_COLUMN_DORMANT,
     ContactColumnContainer,
     ContactViews,
     contact_accumulate_time_us,
@@ -53,6 +54,7 @@ from newton._src.solvers.phoenx.constraints.constraint_contact import (
     contact_iterate_multi,
     contact_iterate_multi_no_soft_pd,
     contact_owned_elsewhere,
+    contact_per_k_error_at,
     contact_world_error,
     contact_world_wrench,
 )
@@ -97,6 +99,7 @@ from newton._src.solvers.phoenx.constraints.constraint_contact_solve import (
 from newton._src.solvers.phoenx.constraints.constraint_container import (
     ConstraintContainer,
     constraint_accumulate_time_us,
+    constraint_bodies_make,
     constraint_get_body1,
     constraint_get_body2,
     read_int,
@@ -124,8 +127,11 @@ from newton._src.solvers.phoenx.constraints.constraint_soft_tetrahedron import (
 )
 from newton._src.solvers.phoenx.constraints.contact_container import (
     ContactContainer,
+    cc_get_normal_lambda,
     cc_get_side0_bary,
     cc_get_side1_bary,
+    cc_get_tangent1_lambda,
+    cc_get_tangent2_lambda,
 )
 from newton._src.solvers.phoenx.constraints.contact_static_ownership import static_owner
 from newton._src.solvers.phoenx.constraints.joint_inequality import (
@@ -2768,6 +2774,55 @@ def _stable_contact_pair_priority(shape_a: wp.int32, shape_b: wp.int32) -> wp.in
     return h & wp.int32(0x00FFFFFF)
 
 
+@wp.func
+def _contact_column_is_dormant(
+    cc: ContactContainer,
+    contacts: ContactViews,
+    bodies: BodyContainer,
+    b1: wp.int32,
+    b2: wp.int32,
+    contact_first: wp.int32,
+    contact_count: wp.int32,
+    dt: wp.float32,
+    max_body_speed: wp.float32,
+) -> wp.bool:
+    """Whether no row of a rigid column can touch within a step of ``dt``.
+
+    Every row must be unloaded and open by more than twice the distance the
+    pair can close: its relative speed at the bodies' separation, the speed
+    an impact within the step could give either body (at most the fastest
+    body of the world), and a fall from rest. Such a column yields no impulse
+    in this step, so the colored sweeps may skip it; it is decided again at
+    every partition rebuild.
+    """
+    lever = wp.length(bodies.position[b2] - bodies.position[b1])
+    speed = wp.length(bodies.velocity[b2] - bodies.velocity[b1]) + lever * (
+        wp.length(bodies.angular_velocity[b1]) + wp.length(bodies.angular_velocity[b2])
+    )
+    speed += wp.float32(2.0) * max_body_speed
+    reach = wp.float32(2.0) * (speed * dt + wp.float32(0.5 * 9.81) * dt * dt)
+    pair_bodies = constraint_bodies_make(b1, b2)
+    for i in range(contact_count):
+        k = contact_first + i
+        if (
+            cc_get_normal_lambda(cc, k) != wp.float32(0.0)
+            or cc_get_tangent1_lambda(cc, k) != wp.float32(0.0)
+            or cc_get_tangent2_lambda(cc, k) != wp.float32(0.0)
+        ):
+            return False
+        if contact_per_k_error_at(k, bodies, pair_bodies, cc, contacts)[0] <= reach:
+            return False
+    return True
+
+
+@wp.kernel(enable_backward=False)
+def max_body_speed_kernel(bodies: BodyContainer, num_bodies: wp.int32, max_speed: wp.array[wp.float32]):
+    """Reduce the largest linear speed of the dynamic bodies into ``max_speed[0]``."""
+    body = wp.tid()
+    if body < num_bodies and bodies.motion_type[body] == MOTION_DYNAMIC:
+        wp.atomic_max(max_speed, 0, wp.length(bodies.velocity[body]))
+
+
 @wp.kernel(enable_backward=False, module="unique")
 def _constraints_to_elements_kernel(
     constraints: ConstraintContainer,
@@ -2797,6 +2852,9 @@ def _constraints_to_elements_kernel(
     packed_priorities: wp.array[wp.int32],
     previous_topology: wp.array[wp.int64],
     topology_rebuild: wp.array[wp.int32],
+    dormant_views: ContactViews,
+    dormant_dt: wp.float32,
+    max_body_speed: wp.array[wp.float32],
 ):
     """Project active constraints into ElementInteractionData. Static bodies
     collapse to -1; the dynamic body compacts to slot 0.
@@ -2924,6 +2982,24 @@ def _constraints_to_elements_kernel(
 
     contact_first = contact_get_contact_first(contact_cols, local_cid)
     contact_count = contact_get_contact_count(contact_cols, local_cid)
+    if contact_cols.static_owner[local_cid] == CONTACT_COLUMN_DORMANT:
+        contact_cols.static_owner[local_cid] = wp.int32(-1)
+    if dormant_dt > wp.float32(0.0) and contact_count > 0 and contact_cols.articulation_owner[local_cid] < wp.int32(0):
+        if (
+            side0_kind == wp.int32(SHAPE_ENDPOINT_KIND_RIGID)
+            and side1_kind == wp.int32(SHAPE_ENDPOINT_KIND_RIGID)
+            and b1 >= 0
+            and b2 >= 0
+        ):
+            if _contact_column_is_dormant(
+                cc, dormant_views, bodies, b1, b2, contact_first, contact_count, dormant_dt, max_body_speed[0]
+            ):
+                # Out of the coloring: its bodies may share a color with it.
+                contact_cols.static_owner[local_cid] = CONTACT_COLUMN_DORMANT
+                elements[tid] = _element_data_compact2(wp.int32(-1), wp.int32(-1))
+                if track_rigid_topology != 0:
+                    _record_rigid_topology(tid, wp.int32(-1), wp.int32(-1), previous_topology, topology_rebuild)
+                return
     pair = pair_source_idx[local_cid]
     priority_rand = _stable_contact_pair_priority(pair_shape_a[pair], pair_shape_b[pair])
     packed_priorities[tid] = _pack_constraint_priority(contact_count, priority_rand, False)
@@ -3477,8 +3553,9 @@ def _make_singleworld_rigid_contact_dispatch_func(
             colored_slot: wp.int32,
             parallel_id: wp.int32,
         ):
-            # Static-owned contacts are prepared by their body's sweep.
-            if contact_cols.static_owner[local_cid] >= wp.int32(0):
+            # Static-owned contacts are prepared by their body's sweep; dormant
+            # ones carry no impulse to warm-start.
+            if contact_cols.static_owner[local_cid] != wp.int32(-1):
                 return
             solve_cid = local_cid
             if wp.static(packed_contact_headers):
@@ -3733,8 +3810,9 @@ def _make_singleworld_dispatch_func(
         dispatched = False
         if cid >= contact_start:
             local_cid = cid - contact_start
-            # Static-owned contacts are prepared and solved by their body's sweep.
-            if contact_cols.static_owner[local_cid] >= wp.int32(0):
+            # Static-owned contacts are prepared and solved by their body's sweep;
+            # dormant ones cannot close within the step.
+            if contact_cols.static_owner[local_cid] != wp.int32(-1):
                 return
             if wp.static(not is_prepare and not is_cached_prepare):
                 # Schur-owned contacts are solved through the constrained mobility.

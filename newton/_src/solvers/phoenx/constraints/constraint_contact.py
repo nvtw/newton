@@ -317,10 +317,16 @@ def contact_column_container_zeros(
 
 @wp.func
 def contact_owned_elsewhere(c: ContactColumnContainer, cid: wp.int32) -> wp.bool:
-    """Whether another solver than the colored sweeps solves column ``cid``."""
+    """Whether the colored sweeps leave column ``cid`` to another solver or skip it as dormant."""
     # Both owners load unconditionally: this check heads the dependent load
     # chain of every colored contact solve.
-    return wp.max(c.articulation_owner[cid], c.static_owner[cid]) >= wp.int32(0)
+    static = c.static_owner[cid]
+    return wp.max(c.articulation_owner[cid], static) >= wp.int32(0) or static == CONTACT_COLUMN_DORMANT
+
+
+#: ``static_owner`` of a column that cannot close within the step: it keeps its
+#: rows and their preparation, but no colored sweep visits it.
+CONTACT_COLUMN_DORMANT = wp.constant(wp.int32(-2))
 
 
 # Column-local int/float read+write helpers, keyed by ``local_cid``.

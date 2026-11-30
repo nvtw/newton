@@ -249,6 +249,7 @@ from newton._src.solvers.phoenx.simulation_kernels import (
     get_per_world_greedy_coloring_kernel,
     get_singleworld_kernel,
     get_singleworld_one_launch_kernel,
+    max_body_speed_kernel,
     pack_body_xforms_kernel,
 )
 from newton._src.solvers.phoenx.sleeping_filter import (
@@ -1083,6 +1084,9 @@ class PhoenXWorld:
         # :mod:`dispatch.single_world_mass_splitting_unrolled`.
         self.mass_splitting_unrolled: bool = bool(mass_splitting_unrolled) and self.mass_splitting_enabled
         self._configure_multi_world_scheduler(self._multi_world_scheduler_policy)
+        self._dormant_contacts_allowed = True
+        self._dormant_contact_dt = 0.0
+        self._max_body_speed = wp.zeros(1, dtype=wp.float32, device=self.device)
         self._color_group_data = (
             color_group_topology.allocate(self._constraint_capacity, self.num_bodies, self.device)
             if self.mass_splitting_color_group_size
@@ -3484,6 +3488,13 @@ class PhoenXWorld:
         # skip them and reuse the previous step's columns / elements / CSR. The
         # within-frame contact warm-start is preserved -- the lambdas in the
         # reused columns are exactly the prior substep's converged values.
+        # A rebuilt partition leaves out the contact columns that cannot close
+        # within this step. A reused partition would keep that choice for
+        # longer, so a world that reuses partitions keeps every column.
+        if reuse_partition:
+            self._dormant_contacts_allowed = False
+        dormant = self._dormant_contacts_allowed and self.parallel_contact_prepare
+        self._dormant_contact_dt = float(dt) if dormant else 0.0
         if not reuse_partition:
             self._contact_ingest_count += 1
             self._ingest_and_warmstart_contacts(contacts, shape_body, shape_type)
@@ -4198,6 +4209,14 @@ class PhoenXWorld:
                 outputs=[self._topology_rebuild],
                 device=self.device,
             )
+        if self._dormant_contact_dt > 0.0:
+            self._max_body_speed.zero_()
+            wp.launch(
+                max_body_speed_kernel,
+                dim=max(1, self.num_bodies),
+                inputs=[self.bodies, wp.int32(self.num_bodies), self._max_body_speed],
+                device=self.device,
+            )
         wp.launch(
             _constraints_to_elements_kernel,
             dim=self._constraint_capacity,
@@ -4229,6 +4248,9 @@ class PhoenXWorld:
                 self._partitioner._packed_priorities,
                 self._previous_rigid_topology,
                 self._topology_rebuild,
+                self._active_contact_views(),
+                wp.float32(self._dormant_contact_dt),
+                self._max_body_speed,
             ],
             device=self.device,
         )
