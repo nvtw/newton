@@ -1057,6 +1057,31 @@ lane chunks to reuse loaded 6x6 cross mobilities (Anymal 25.2 -> 25.4,
 others flat); prefetching each point's Delassus columns into registers
 ahead of the projection (Anymal 24.9 -> 25.5, others flat).
 
+Fifth round (base `11bbaa81b`):
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `f42639325` | Tree factor applies the shift-transform congruence to the projected inertia with the 108 fused multiply-adds that differ from identity, in the order of the general products | 29-DOF G1 -1.6%, G1 with hands -0.8%, H1 -1.3%, bitwise |
+| `f97d47c05` | Conditional maps and mobilities from `G = T - s w^T`, `w = d T^T A s`: block shifts and rank-one updates instead of four 6x6 products | G1 with hands -2.4%, 29-DOF G1 -2.2%, H1 -1.5% |
+| `f3c6c329e` | Tree impulse passes shift twists with cross products and use `s^T A v = (A s)^T v` with the stored articulated motion | G1 with hands -2%, 29-DOF G1 -1.6%, H1 -1% |
+
+Round totals: G1 with hands 61.8 -> 58.6, 29-DOF G1 37.7 -> 35.8, H1
+27.9 -> 27.0, Anymal 24.9 -> 24.2, DR Legs 120.9 -> 120.9 ms. Measured
+against `db5827a9c` (same harness, interleaved, steady repeats): G1 with
+hands 88.2 -> 58.8 (1.50x), 29-DOF G1 60.2 -> 35.9 (1.67x), H1 46.6 ->
+27.1 (1.72x), Anymal 36.0 -> 24.3 (1.48x), DR Legs 530.9 -> 121.0 ms
+(4.39x).
+
+Findings: the float64 friction fallback never runs on these robots (every
+contact-space point passes the float32 conditioning test, median
+`b^2 / (a c)` 0.002-0.004), so FP64 throughput is not a factor; a
+float32-only projection measured Anymal -1.7% and 29-DOF G1 +0.3% with a
+changed state, not kept. The Delassus preparation is bound by its per-entry
+6x6 cross-mobility products (Nsight source counters); caching each row's
+response at every contact body (`K_ab w_j`, 18 KB per tree of global
+scratch) cut them to dot products but measured only 29-DOF G1 -0.9% and
+Anymal -0.6%, not kept for the memory.
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
