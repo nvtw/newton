@@ -1161,6 +1161,26 @@ island lanes) instead of a block synchronizing after each colour was bitwise
 identical but slower: 38-42 against 24-27 ms on that grid, bed 49-57 against
 46-54 ms, default box grid 33-36 against 32-34 ms; reverted.
 
+## Collision round on a laptop GPU (2026-11-30)
+
+Four bitwise-identical changes cut one bottle-bed `collide()` from 5.76-5.80
+to 5.19-5.23 ms (frame 46.2-46.6 to 45.2-45.4 ms; Kapla 92.8 to 91.5 ms):
+refined convex manifolds write their contacts on the refine stream instead of
+waiting for the slowest refinement; the split portal (MPR) kernel is capped
+at 128 registers (4 instead of 2 blocks per SM); each chunked SAP chunk
+reserves its pairs with one atomic so they stay adjacent for the narrow
+phase; the chunked sweep starts at 64 instead of 256 overlaps per shape.
+
+After that, one bed `collide()` is about 0.89 ms broad phase, 3.3 ms narrow
+phase and 0.95 ms sort, match and export, with the three narrow-phase chains
+within 200 us of each other. The slowest refinement pair costs up to 560k
+cycles, 95% in 2-3 GJK calls of the raycast at 1e-7 tolerance. Measured and
+not kept: register caps on the GJK, manifold and mesh-triangle kernels, fewer
+refinements per warp, inlined support maps (slower, contacts changed), a
+high-priority refine stream, GJK stopping at the contact threshold (neutral
+although 23% of pairs make no contact), chunked SAP with per-pair atomics,
+and one warp per SAP chunk.
+
 ## Full-coordinate robots, round 8 (2026-11-30)
 
 About 70% of the 1,024 G1-with-hands worlds never went idle: D6 rows held at
