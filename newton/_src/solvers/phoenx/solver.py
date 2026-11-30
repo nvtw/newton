@@ -94,7 +94,13 @@ _DENSE_WORLD_PAIRS_PER_SHAPE = 32
 _IMPLICIT_TREE_MIN_SHAPES = 32768
 
 
-def _can_reuse_relax_direct_factor(direct, world, model, bodies, solver_scheme: str) -> bool:
+def _can_reuse_relax_direct_factor(
+    direct: DirectEqualitySystem | BlockJointSystem | MixedJointSystem,
+    world: PhoenXWorld,
+    model: Model,
+    bodies: BodyContainer,
+    solver_scheme: str,
+) -> bool:
     """Whether a relax factor remains valid at the next substep's solve.
 
     Exact static rows depend on pose and inertia, which the preceding relax
@@ -160,7 +166,7 @@ def _resolve_auto_step_layout(
     return step_layout
 
 
-def _trees_own_all_contacts(model, bodies, response) -> bool:
+def _trees_own_all_contacts(model: Model, bodies: BodyContainer, response: MaximalContactResponse) -> bool:
     """Whether the exact trees own every possible rigid contact.
 
     A tree owns its contacts with itself and with static bodies
@@ -202,7 +208,7 @@ _COMBINE_MODES = {
 _DYNAMIC_SHAPE_PAIR_BUDGET = 8
 
 
-def _shape_pair_estimate(model) -> int:
+def _shape_pair_estimate(model: Model) -> int:
     """Finalized shape contact pairs plus a neighbor budget for reserved runtime shapes."""
     pair_count = int(getattr(model, "shape_contact_pair_count", 0) or 0)
     capacity = getattr(model, "_dynamic_capacity", None)
@@ -211,7 +217,7 @@ def _shape_pair_estimate(model) -> int:
     return pair_count
 
 
-def _estimate_rigid_contact_max_phoenx(model) -> int | None:
+def _estimate_rigid_contact_max_phoenx(model: Model) -> int | None:
     """Tight rigid_contact_max: pairs * 5 (CPP) * 2 (safety), bounded by Newton's neighbor budget.
     Hydroelastic pairs keep their own per-pair cap.
     None when pair count is unavailable (caller falls back to Newton's default)."""
@@ -500,7 +506,7 @@ class SolverPhoenX(SolverBase):
         direct_contact_mask: np.ndarray | None = None,
         tracking_volumes: Sequence[int] | None = None,
         rigid_contact_max: int | None = None,
-    ):
+    ) -> None:
         """Build the PhoenX solver from ``model``.
 
         Args:
@@ -2338,7 +2344,7 @@ class SolverPhoenX(SolverBase):
             newton.eval_ik(self.model, state_out, state_out.joint_q, state_out.joint_qd)
 
     @staticmethod
-    def _read_model_gravity_np(model) -> np.ndarray:
+    def _read_model_gravity_np(model: Model) -> np.ndarray:
         """Host-side ``model.gravity`` array, defaulting to single-world
         ``[0, 0, -9.81]``. Shared by ``__init__`` (consumed as tuples for
         the PhoenXWorld ctor) and :meth:`notify_model_changed` (consumed
@@ -2374,7 +2380,7 @@ class SolverPhoenX(SolverBase):
         else:
             self.world.gravity = wp.array(self._read_model_gravity_np(self.model), dtype=wp.vec3f, device=self.device)
 
-    def _launch_init_phoenx_bodies(self, model) -> None:
+    def _launch_init_phoenx_bodies(self, model: Model) -> None:
         """Refresh the PhoenX :class:`BodyContainer` from a Newton
         :class:`Model`. Same kernel + inputs/outputs at ``__init__`` and
         :meth:`notify_model_changed`'s body-property refresh path."""

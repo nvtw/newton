@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import numpy as np
 import warp as wp
@@ -307,6 +308,13 @@ from newton._src.solvers.phoenx.temporal_contacts import (
     temporal_union_weld_components_kernel,
 )
 
+if TYPE_CHECKING:
+    from newton._src.sim import Model, State
+    from newton._src.solvers.phoenx.articulations.reduced import ReducedPhoenXArticulation
+    from newton._src.solvers.phoenx.islands.iteration_schedule import IslandIterationSchedule
+    from newton._src.solvers.phoenx.penetration_free import PhoenXPenetrationFree
+    from newton._src.solvers.phoenx.picking import Picking
+
 __all__ = [
     "DEFAULT_SHAPE_GAP",
     "PhoenXWorld",
@@ -352,7 +360,9 @@ def _soft_hex_strain_model_value(strain_model: str | int) -> int:
     )
 
 
-def _build_gravity_array(gravity, num_worlds: int, device) -> wp.array[wp.vec3f]:
+def _build_gravity_array(
+    gravity: Iterable[float] | Iterable[Iterable[float]], num_worlds: int, device: wp.DeviceLike
+) -> wp.array[wp.vec3f]:
     """Coerce ``gravity`` into wp.array[wp.vec3f] of length ``num_worlds``.
     Accepts a 3-tuple (broadcast) or an iterable of num_worlds 3-tuples."""
     g_list = list(gravity) if hasattr(gravity, "__iter__") else None
@@ -444,7 +454,7 @@ class PhoenXWorld:
         combine_direct_prepare_projection: bool = False,
         temporal_iterations: bool = False,
         device: wp.context.Devicelike = None,
-    ):
+    ) -> None:
         """Take ownership of pre-built body and constraint containers.
 
         Args:
@@ -1818,7 +1828,7 @@ class PhoenXWorld:
 
     def attach_collision_pipeline(
         self,
-        collision_pipeline,
+        collision_pipeline: CollisionPipeline,
         *,
         num_rigid_shapes: int,
         shape_body: wp.array[wp.int32],
@@ -2090,7 +2100,7 @@ class PhoenXWorld:
         self._joint_pgs_ownership_active = True
         self._joint_pgs_all_disabled = not bool(enabled.any())
 
-    def set_reduced_articulation(self, articulation, joint_pgs_enabled: np.ndarray) -> None:
+    def set_reduced_articulation(self, articulation: ReducedPhoenXArticulation, joint_pgs_enabled: np.ndarray) -> None:
         """Bind a reduced backend and transfer ownership of selected joint columns."""
         self.set_joint_pgs_ownership(joint_pgs_enabled)
         self._reduced_articulation = articulation
@@ -2116,7 +2126,7 @@ class PhoenXWorld:
             self._particle_sentinel = particle_container_zeros(1, device=self.device)
         return self._particle_sentinel
 
-    def _copy_particle_world_ids_from_model(self, model) -> None:
+    def _copy_particle_world_ids_from_model(self, model: Model) -> None:
         """Copy model particle world ids into the scheduler metadata buffer."""
         if self.num_particles == 0:
             return
@@ -2169,7 +2179,7 @@ class PhoenXWorld:
 
     def populate_cloth_triangles_from_model(
         self,
-        model,
+        model: Model,
         *,
         beta_lambda: float = 0.1,
         beta_mu: float = 0.1,
@@ -2225,7 +2235,7 @@ class PhoenXWorld:
 
     def populate_cloth_bending_from_model(
         self,
-        model,
+        model: Model,
     ) -> None:
         """Stamp cloth-bending constraint rows from a Newton :class:`Model`.
 
@@ -2278,7 +2288,7 @@ class PhoenXWorld:
 
     def populate_soft_tetrahedra_from_model(
         self,
-        model,
+        model: Model,
         *,
         constraint_type: SoftBodyConstraintType = SoftBodyConstraintType.ARAP,
         beta_lambda: float = 0.1,
@@ -2487,7 +2497,7 @@ class PhoenXWorld:
         )
         self._num_active_constraints.fill_(self._contact_offset)
 
-    def setup_official_deformable_contacts(self, model, pipeline: CollisionPipeline) -> None:
+    def setup_official_deformable_contacts(self, model: Model, pipeline: CollisionPipeline) -> None:
         """Bind Newton's standard soft-contact buffers to PhoenX.
 
         The collision pipeline keeps its public rigid and soft buffers. A
@@ -2567,7 +2577,7 @@ class PhoenXWorld:
             device=self.device,
         )
 
-    def _normalize_official_contacts(self, contacts):
+    def _normalize_official_contacts(self, contacts: Contacts) -> Contacts:
         normalized = self._normalized_contacts
         model = self._official_contact_model
         if normalized is None or model is None:
@@ -2700,7 +2710,7 @@ class PhoenXWorld:
                 )
         return normalized
 
-    def collide(self, state, contacts) -> None:
+    def collide(self, state: State, contacts: Contacts) -> None:
         """Run the configured standard Newton collision pipeline."""
         if self._collision_pipeline is None:
             raise RuntimeError("PhoenXWorld.collide requires setup_official_deformable_contacts()")
@@ -3207,7 +3217,7 @@ class PhoenXWorld:
             device=self.device,
         )
 
-    def update_temporal_jointed_bodies(self, model, *, local=False) -> None:
+    def update_temporal_jointed_bodies(self, model: Model, *, local: bool = False) -> None:
         """Mark weld components attached to free-axis joints for the outer force schedule.
 
         Rebuild from live enabled joints so grasps and releases take effect during
@@ -3419,10 +3429,10 @@ class PhoenXWorld:
     def step(
         self,
         dt: float,
-        contacts=None,
-        shape_body=None,
-        shape_type=None,
-        picking=None,
+        contacts: Contacts | None = None,
+        shape_body: wp.array[wp.int32] | None = None,
+        shape_type: wp.array[wp.int32] | None = None,
+        picking: Picking | None = None,
         shape_aabb_lower: wp.array[wp.vec3f] | None = None,
         shape_aabb_upper: wp.array[wp.vec3f] | None = None,
         reuse_partition: bool = False,
@@ -3782,7 +3792,12 @@ class PhoenXWorld:
         self._scatter_colored_contact_rows()
         self._update_inertia_and_clear_forces()
 
-    def _ingest_and_warmstart_contacts(self, contacts, shape_body, shape_type=None) -> None:
+    def _ingest_and_warmstart_contacts(
+        self,
+        contacts: Contacts | None,
+        shape_body: wp.array[wp.int32] | None,
+        shape_type: wp.array[wp.int32] | None = None,
+    ) -> None:
         """Translate Newton ``Contacts`` -> contact columns. Swap prev/current
         per-cid state, ingest -> warm-start -> forward-map stamp, fuse counts."""
         if self._temporal_contact_state is not None:
@@ -4265,7 +4280,7 @@ class PhoenXWorld:
                 self.device,
             )
 
-    def _wake_pending_joint_edits(self):
+    def _wake_pending_joint_edits(self) -> None:
         flags = self._island_has_external_input
         if self._runtime_joint_wake is None or flags is None:
             return
@@ -4275,7 +4290,7 @@ class PhoenXWorld:
             _phoenx_apply_island_wake_kernel, dim=self.num_bodies, inputs=[self.bodies, flags], device=self.device
         )
 
-    def _self_wake_fanin(self, flags, *, pending):
+    def _self_wake_fanin(self, flags: wp.array[wp.int32], *, pending: bool) -> None:
         if self._runtime_joint_wake is not None:
             self._runtime_joint_wake._mark_joint_wake(self, flags, pending=pending)
         else:
@@ -4725,7 +4740,7 @@ class PhoenXWorld:
             self._contact_impulse_sum = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
             self._contact_moment_sum = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
 
-    def _accumulate_contact_impulses(self, contacts, *, temporal_only: bool = False) -> None:
+    def _accumulate_contact_impulses(self, contacts: Contacts, *, temporal_only: bool = False) -> None:
         """Add the substep's rigid contact impulses to their step totals."""
         # Color-ordered rows hold the substep's impulses until they are scattered back.
         self._scatter_colored_contact_rows()
@@ -6020,7 +6035,7 @@ class PhoenXWorld:
 
     def _launch_singleworld_head(
         self,
-        kernel,
+        kernel: wp.Kernel,
         idt: wp.float32,
         fuse_threshold: wp.int32,
         contact_container: ContactContainer | None = None,
@@ -6039,7 +6054,7 @@ class PhoenXWorld:
             device=self.device,
         )
 
-    def _capture_singleworld_tail_sweep(self, kernel, **kw) -> None:
+    def _capture_singleworld_tail_sweep(self, kernel: wp.Kernel, **kw) -> None:
         """Drain small colours from the cursor in one block via wp.launch_tiled,
         stopping at the first colour above ``fuse_threshold``."""
         idt = kw.get("idt", wp.float32(0.0))
@@ -6053,7 +6068,13 @@ class PhoenXWorld:
         )
 
     def _color_group_sweep(
-        self, head_kernel, idt, contact_container=None, *, joint_only=False, reverse_colors=False
+        self,
+        head_kernel: wp.Kernel,
+        idt: wp.float32,
+        contact_container: ContactContainer | None = None,
+        *,
+        joint_only: bool = False,
+        reverse_colors: bool = False,
     ) -> None:
         """Sweep independent mass copies, keeping colors within each copy ordered."""
         heads = self._singleworld_kernels()[::2]
@@ -6193,14 +6214,14 @@ class PhoenXWorld:
 
     def _singleworld_head_plus_tail_sweep(
         self,
-        head_kernel,
-        tail_kernel,
+        head_kernel: wp.Kernel,
+        tail_kernel: wp.Kernel,
         idt: wp.float32,
         contact_container: ContactContainer | None = None,
         *,
         reverse_colors: bool = False,
         structural_projection: bool = False,
-        island_schedule=None,
+        island_schedule: IslandIterationSchedule | None = None,
         iteration: int = 0,
     ) -> None:
         """Run one colour sweep from the partitioner's cursor.
@@ -6260,7 +6281,7 @@ class PhoenXWorld:
         _round()
         wp.capture_while(self._partitioner.color_cursor, _round)
 
-    def _one_launch_grid_blocks(self, kernel) -> int:
+    def _one_launch_grid_blocks(self, kernel: wp.Kernel) -> int:
         """Blocks of the one-launch sweep; all of them must be co-resident.
 
         The grid barrier needs every block resident at once (Warp has no
@@ -6296,7 +6317,9 @@ class PhoenXWorld:
         self._one_launch_blocks[kernel] = blocks
         return blocks
 
-    def _launch_one_launch_sweep(self, kernel, idt, contact_container=None) -> None:
+    def _launch_one_launch_sweep(
+        self, kernel: wp.Kernel, idt: wp.float32, contact_container: ContactContainer | None = None
+    ) -> None:
         """Launch the one-launch sweep from the partitioner's colour cursor."""
         blocks = self._one_launch_grid_blocks(kernel)
         thresholds = [wp.int32(self._singleworld_total_threads), wp.int32(self._fuse_threshold)]
@@ -6860,7 +6883,7 @@ class PhoenXWorld:
 
     def _launch_fast_iter(
         self,
-        kernel,
+        kernel: wp.Kernel,
         num_iterations: int,
         idt: wp.float32,
         contact_views: ContactViews,
@@ -6904,7 +6927,7 @@ class PhoenXWorld:
             device=self.device,
         )
 
-    def set_penetration_free(self, data) -> None:
+    def set_penetration_free(self, data: PhoenXPenetrationFree | None) -> None:
         """Certify rigid substep motion against ``data`` in subsequent steps, or stop when ``None``.
 
         Raises:
