@@ -1104,6 +1104,29 @@ hands 87.9 -> 58.6 (1.50x), 29-DOF G1 60.1 -> 35.9 (1.67x), H1 46.6 ->
 27.0 (1.73x), Anymal 36.0 -> 24.2 (1.49x), DR Legs 530.9 -> 120.5 ms
 (4.41x).
 
+Seventh round (base `9b215f565`). `clock64` probes in the contact-space
+sweep on Anymal (1024 worlds, 12 points per tree, cycles per tree and
+launch): point table 505, row walks and point cache 9.6k, sweeps 121.5k
+(84%), publish 0.3k, per-slot wrench sums 12.6k (9%). A sweep point step
+costs about 1,350 cycles: the lane-0 projection about 850 (the friction
+solve about 290 of them) and the row update with its two warp barriers
+the rest. `%globaltimer` probes are too coarse at this scale (about 1 us
+quantization) and doubled the measured times.
+
+`28030069c` stages each point's wrench on its tree body in the publish
+pass (one lane per point) and sums the staged wrenches per slot in the
+same order: Anymal 24.2 -> 24.0 ms (two A/Bs), 29-DOF G1 35.9 -> 35.7 ms,
+bitwise. Per-world gating of the right-hand side and bound-scan rows
+(exact when the world's sweep was idle and no projection changed
+velocities) was not attempted: it can only help scenes with a mix of
+idle and busy worlds (G1 with hands), not Anymal, whose sweeps are idle
+everywhere and already skip both launches.
+
+Against `db5827a9c` at `28030069c` (interleaved, steady repeats): G1 with
+hands 89.0 -> 58.5 (1.52x), 29-DOF G1 60.1 -> 35.7 (1.68x), H1 46.6 ->
+26.9 (1.73x), Anymal 36.0 -> 23.9-24.0 (1.50-1.51x, two runs), DR Legs
+530.7 -> 121.1 ms (4.38x).
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
