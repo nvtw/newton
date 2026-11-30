@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import functools
-from ctypes import sizeof
 from dataclasses import dataclass
 
 import numpy as np
@@ -19,6 +18,7 @@ from newton._src.solvers.phoenx.articulations.fixed_pattern_llt_schedule import 
     PersistentPushSolveSchedule,
 )
 from newton._src.solvers.phoenx.articulations.fixed_pattern_pcr import BlockTridiagonalPCR
+from newton._src.solvers.phoenx.helpers.array_access import float_array_offset_ptr
 from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -26,17 +26,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 GROUPED_RHS_ITEMS_PER_TASK = 4
 GROUPED_RHS_ITEM_WIDTH = 3
 _MIN_PCR_TILE_COUNT = 8
-
-_GET_ARRAY_PTR = """return (uint64_t)arr.data;"""
-
-
-@wp.func_native(_GET_ARRAY_PTR)
-def _get_float_array_ptr(arr: wp.array[wp.float32]) -> wp.uint64: ...
-
-
-@wp.func
-def _get_float_array_offset_ptr(arr: wp.array[wp.float32], start: int) -> wp.uint64:
-    return _get_float_array_ptr(arr) + wp.uint64(start * wp.static(sizeof(wp.float32._type_)))
 
 
 @wp.func_native(
@@ -287,7 +276,7 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
             tile_slot = adjacency_offset + tile_k
             diagonal_panel = panel_index[table_offset + tile_k * tile_count + tile_k]
             diagonal_matrix = wp.array(
-                ptr=_get_float_array_offset_ptr(matrix, diagonal_panel * tile_elements),
+                ptr=float_array_offset_ptr(matrix, diagonal_panel * tile_elements),
                 shape=(block_size, block_size),
                 dtype=wp.float32,
             )
@@ -305,7 +294,7 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
             for entry in range(forward_start[tile_slot], forward_start[tile_slot + wp.int32(1)]):
                 previous_panel = forward_panel[entry]
                 previous_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, previous_panel * tile_elements),
+                    ptr=float_array_offset_ptr(factor, previous_panel * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -313,7 +302,7 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
                 wp.tile_matmul(previous, wp.tile_transpose(previous), diagonal, alpha=-1.0)
             wp.tile_cholesky_inplace(diagonal)
             diagonal_factor = wp.array(
-                ptr=_get_float_array_offset_ptr(factor, diagonal_panel * tile_elements),
+                ptr=float_array_offset_ptr(factor, diagonal_panel * tile_elements),
                 shape=(block_size, block_size),
                 dtype=wp.float32,
             )
@@ -343,7 +332,7 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
                         )
                 else:
                     panel_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(matrix, panel_id * tile_elements),
+                        ptr=float_array_offset_ptr(matrix, panel_id * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -355,12 +344,12 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
                         left_panel = offdiag_update_left[update]
                         right_panel = offdiag_update_right[update]
                         left_matrix = wp.array(
-                            ptr=_get_float_array_offset_ptr(factor, left_panel * tile_elements),
+                            ptr=float_array_offset_ptr(factor, left_panel * tile_elements),
                             shape=(block_size, block_size),
                             dtype=wp.float32,
                         )
                         right_matrix = wp.array(
-                            ptr=_get_float_array_offset_ptr(factor, right_panel * tile_elements),
+                            ptr=float_array_offset_ptr(factor, right_panel * tile_elements),
                             shape=(block_size, block_size),
                             dtype=wp.float32,
                         )
@@ -370,7 +359,7 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
                     transposed = wp.tile_transpose(panel)
                     wp.tile_lower_solve_inplace(diagonal, transposed)
                     panel_factor = wp.array(
-                        ptr=_get_float_array_offset_ptr(factor, panel_id * tile_elements),
+                        ptr=float_array_offset_ptr(factor, panel_id * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -1339,12 +1328,12 @@ def _make_cooperative_solve_kernel(block_size: int):
         adjacency_offset = tile_adjacency_offset[mechanism]
         workspace_dimension = tile_count * block_size
         intermediate_matrix = wp.array(
-            ptr=_get_float_array_offset_ptr(intermediate, workspace_offset),
+            ptr=float_array_offset_ptr(intermediate, workspace_offset),
             shape=(workspace_dimension, 1),
             dtype=wp.float32,
         )
         solution_permuted_matrix = wp.array(
-            ptr=_get_float_array_offset_ptr(solution_permuted, workspace_offset),
+            ptr=float_array_offset_ptr(solution_permuted, workspace_offset),
             shape=(workspace_dimension, 1),
             dtype=wp.float32,
         )
@@ -1364,7 +1353,7 @@ def _make_cooperative_solve_kernel(block_size: int):
                 tile_j = forward_tile[entry]
                 factor_panel = forward_panel[entry]
                 factor_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, factor_panel * tile_elements),
+                    ptr=float_array_offset_ptr(factor, factor_panel * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -1377,7 +1366,7 @@ def _make_cooperative_solve_kernel(block_size: int):
                 wp.tile_matmul(left, previous, right_hand_side, alpha=-1.0)
             diagonal_panel = panel_index[table_offset + tile_i * tile_count + tile_i]
             diagonal_matrix = wp.array(
-                ptr=_get_float_array_offset_ptr(factor, diagonal_panel * tile_elements),
+                ptr=float_array_offset_ptr(factor, diagonal_panel * tile_elements),
                 shape=(block_size, block_size),
                 dtype=wp.float32,
             )
@@ -1419,7 +1408,7 @@ def _make_cooperative_solve_kernel(block_size: int):
             )
             diagonal_panel = panel_index[table_offset + tile_i * tile_count + tile_i]
             diagonal_matrix = wp.array(
-                ptr=_get_float_array_offset_ptr(factor, diagonal_panel * tile_elements),
+                ptr=float_array_offset_ptr(factor, diagonal_panel * tile_elements),
                 shape=(block_size, block_size),
                 dtype=wp.float32,
             )
@@ -1429,7 +1418,7 @@ def _make_cooperative_solve_kernel(block_size: int):
                 tile_j = backward_tile[entry]
                 factor_panel = backward_panel[entry]
                 factor_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, factor_panel * tile_elements),
+                    ptr=float_array_offset_ptr(factor, factor_panel * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -1500,12 +1489,12 @@ def _make_grouped_rhs_batch_solve_kernel(block_size: int):
         workspace_dimension = task_workspace_stride // wp.int32(rhs_tile_width)
         task_offset = task * task_workspace_stride
         intermediate_matrix = wp.array(
-            ptr=_get_float_array_offset_ptr(intermediate, task_offset),
+            ptr=float_array_offset_ptr(intermediate, task_offset),
             shape=(workspace_dimension, rhs_tile_width),
             dtype=wp.float32,
         )
         solution_permuted_matrix = wp.array(
-            ptr=_get_float_array_offset_ptr(solution_permuted, task_offset),
+            ptr=float_array_offset_ptr(solution_permuted, task_offset),
             shape=(workspace_dimension, rhs_tile_width),
             dtype=wp.float32,
         )
@@ -1540,7 +1529,7 @@ def _make_grouped_rhs_batch_solve_kernel(block_size: int):
                 tile_j = forward_tile[entry]
                 factor_panel = forward_panel[entry]
                 factor_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, factor_panel * factor_tile_elements),
+                    ptr=float_array_offset_ptr(factor, factor_panel * factor_tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -1553,7 +1542,7 @@ def _make_grouped_rhs_batch_solve_kernel(block_size: int):
                 wp.tile_matmul(lower, previous, right_hand_side, alpha=-1.0)
             diagonal_panel = panel_index[table_offset + tile_i * tile_count + tile_i]
             diagonal_matrix = wp.array(
-                ptr=_get_float_array_offset_ptr(factor, diagonal_panel * factor_tile_elements),
+                ptr=float_array_offset_ptr(factor, diagonal_panel * factor_tile_elements),
                 shape=(block_size, block_size),
                 dtype=wp.float32,
             )
@@ -1571,7 +1560,7 @@ def _make_grouped_rhs_batch_solve_kernel(block_size: int):
             )
             diagonal_panel = panel_index[table_offset + tile_i * tile_count + tile_i]
             diagonal_matrix = wp.array(
-                ptr=_get_float_array_offset_ptr(factor, diagonal_panel * factor_tile_elements),
+                ptr=float_array_offset_ptr(factor, diagonal_panel * factor_tile_elements),
                 shape=(block_size, block_size),
                 dtype=wp.float32,
             )
@@ -1581,7 +1570,7 @@ def _make_grouped_rhs_batch_solve_kernel(block_size: int):
                 tile_j = backward_tile[entry]
                 factor_panel = backward_panel[entry]
                 factor_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, factor_panel * factor_tile_elements),
+                    ptr=float_array_offset_ptr(factor, factor_panel * factor_tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )

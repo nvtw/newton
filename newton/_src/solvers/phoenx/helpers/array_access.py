@@ -71,3 +71,15 @@ def write2d_f32(arr: wp.array2d[wp.float32], i: wp.int32, j: wp.int32, v: wp.flo
     contiguous 2D ``float32`` array. Caller is responsible for keeping
     ``(i, j)`` in-range."""
     ...
+
+
+@wp.func_native("""return (uint64_t)arr.data;""")
+def float_array_ptr(arr: wp.array[wp.float32]) -> wp.uint64:
+    """Address of the first element of ``arr``, for building in-kernel ``wp.array(ptr=...)`` views."""
+    ...
+
+
+@wp.func
+def float_array_offset_ptr(arr: wp.array[wp.float32], start: int) -> wp.uint64:
+    """Address of element ``start`` of the contiguous ``float32`` array ``arr``."""
+    return float_array_ptr(arr) + wp.uint64(start * wp.static(sizeof(wp.float32._type_)))

@@ -3,22 +3,10 @@
 
 """Persistent atomic task scheduling for fixed-pattern panel Cholesky."""
 
-from ctypes import sizeof
-
 import warp as wp
 
+from newton._src.solvers.phoenx.helpers.array_access import float_array_offset_ptr
 from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
-
-_GET_ARRAY_PTR = """return (uint64_t)arr.data;"""
-
-
-@wp.func_native(_GET_ARRAY_PTR)
-def _get_float_array_ptr(arr: wp.array[wp.float32]) -> wp.uint64: ...
-
-
-@wp.func
-def _get_float_array_offset_ptr(arr: wp.array[wp.float32], start: int) -> wp.uint64:
-    return _get_float_array_ptr(arr) + wp.uint64(start * wp.static(sizeof(wp.float32._type_)))
 
 
 @wp.func_native(
@@ -222,7 +210,7 @@ def make_persistent_factor_kernel(block_size: int):
             active_rows = task_active_rows[task]
             if panel_id == diagonal_panel:
                 diagonal_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(matrix, diagonal_panel * tile_elements),
+                    ptr=float_array_offset_ptr(matrix, diagonal_panel * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -244,7 +232,7 @@ def make_persistent_factor_kernel(block_size: int):
                 for update in range(task_update_start[task], task_update_start[task + wp.int32(1)]):
                     previous_panel = update_left_panel[update]
                     previous_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(factor, previous_panel * tile_elements),
+                        ptr=float_array_offset_ptr(factor, previous_panel * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -252,7 +240,7 @@ def make_persistent_factor_kernel(block_size: int):
                     wp.tile_matmul(previous, wp.tile_transpose(previous), diagonal, alpha=-1.0)
                 wp.tile_cholesky_inplace(diagonal)
                 diagonal_factor = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, diagonal_panel * tile_elements),
+                    ptr=float_array_offset_ptr(factor, diagonal_panel * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -274,12 +262,12 @@ def make_persistent_factor_kernel(block_size: int):
                     )
                 else:
                     panel_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(matrix, panel_id * tile_elements),
+                        ptr=float_array_offset_ptr(matrix, panel_id * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
                     diagonal_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(factor, diagonal_panel * tile_elements),
+                        ptr=float_array_offset_ptr(factor, diagonal_panel * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -289,12 +277,12 @@ def make_persistent_factor_kernel(block_size: int):
                         left_panel = update_left_panel[update]
                         right_panel = update_right_panel[update]
                         left_matrix = wp.array(
-                            ptr=_get_float_array_offset_ptr(factor, left_panel * tile_elements),
+                            ptr=float_array_offset_ptr(factor, left_panel * tile_elements),
                             shape=(block_size, block_size),
                             dtype=wp.float32,
                         )
                         right_matrix = wp.array(
-                            ptr=_get_float_array_offset_ptr(factor, right_panel * tile_elements),
+                            ptr=float_array_offset_ptr(factor, right_panel * tile_elements),
                             shape=(block_size, block_size),
                             dtype=wp.float32,
                         )
@@ -304,7 +292,7 @@ def make_persistent_factor_kernel(block_size: int):
                     transposed = wp.tile_transpose(panel)
                     wp.tile_lower_solve_inplace(diagonal, transposed)
                     panel_factor = wp.array(
-                        ptr=_get_float_array_offset_ptr(factor, panel_id * tile_elements),
+                        ptr=float_array_offset_ptr(factor, panel_id * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -397,7 +385,7 @@ def make_persistent_product_factor_kernel(block_size: int):
                 diagonal_panel = task_diagonal_panel[task]
                 active_rows = task_active_rows[task]
                 panel_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(matrix, panel_id * tile_elements),
+                    ptr=float_array_offset_ptr(matrix, panel_id * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -409,7 +397,7 @@ def make_persistent_product_factor_kernel(block_size: int):
                     product_task = factor_product[product_entry]
                     product_index = product_task - panel_count
                     product_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(contribution, product_index * tile_elements),
+                        ptr=float_array_offset_ptr(contribution, product_index * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -428,14 +416,14 @@ def make_persistent_product_factor_kernel(block_size: int):
                             panel[row, column] = value
                     wp.tile_cholesky_inplace(panel)
                     factor_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(factor, panel_id * tile_elements),
+                        ptr=float_array_offset_ptr(factor, panel_id * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
                     wp.tile_store(factor_matrix, panel)
                 else:
                     diagonal_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(factor, diagonal_panel * tile_elements),
+                        ptr=float_array_offset_ptr(factor, diagonal_panel * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -443,7 +431,7 @@ def make_persistent_product_factor_kernel(block_size: int):
                     transposed = wp.tile_transpose(panel)
                     wp.tile_lower_solve_inplace(diagonal, transposed)
                     factor_matrix = wp.array(
-                        ptr=_get_float_array_offset_ptr(factor, panel_id * tile_elements),
+                        ptr=float_array_offset_ptr(factor, panel_id * tile_elements),
                         shape=(block_size, block_size),
                         dtype=wp.float32,
                     )
@@ -451,7 +439,7 @@ def make_persistent_product_factor_kernel(block_size: int):
             else:
                 product_index = task - panel_count
                 left_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(
+                    ptr=float_array_offset_ptr(
                         factor,
                         product_left_panel[product_index] * tile_elements,
                     ),
@@ -459,7 +447,7 @@ def make_persistent_product_factor_kernel(block_size: int):
                     dtype=wp.float32,
                 )
                 right_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(
+                    ptr=float_array_offset_ptr(
                         factor,
                         product_right_panel[product_index] * tile_elements,
                     ),
@@ -467,7 +455,7 @@ def make_persistent_product_factor_kernel(block_size: int):
                     dtype=wp.float32,
                 )
                 product_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(contribution, product_index * tile_elements),
+                    ptr=float_array_offset_ptr(contribution, product_index * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -576,12 +564,12 @@ def make_persistent_push_solve_kernel(block_size: int):
             workspace_dimension = tile_count * block_size
 
             intermediate_matrix = wp.array(
-                ptr=_get_float_array_offset_ptr(intermediate, workspace_offset),
+                ptr=float_array_offset_ptr(intermediate, workspace_offset),
                 shape=(workspace_dimension, 1),
                 dtype=wp.float32,
             )
             solution_permuted_matrix = wp.array(
-                ptr=_get_float_array_offset_ptr(solution_permuted, workspace_offset),
+                ptr=float_array_offset_ptr(solution_permuted, workspace_offset),
                 shape=(workspace_dimension, 1),
                 dtype=wp.float32,
             )
@@ -605,7 +593,7 @@ def make_persistent_push_solve_kernel(block_size: int):
 
                 diagonal_panel = panel_index[table_offset + source_tile * tile_count + source_tile]
                 diagonal_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, diagonal_panel * tile_elements),
+                    ptr=float_array_offset_ptr(factor, diagonal_panel * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
@@ -624,7 +612,7 @@ def make_persistent_push_solve_kernel(block_size: int):
             else:
                 panel_id = task_panel[task]
                 factor_matrix = wp.array(
-                    ptr=_get_float_array_offset_ptr(factor, panel_id * tile_elements),
+                    ptr=float_array_offset_ptr(factor, panel_id * tile_elements),
                     shape=(block_size, block_size),
                     dtype=wp.float32,
                 )
