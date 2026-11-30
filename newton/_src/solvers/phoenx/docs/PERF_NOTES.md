@@ -1161,6 +1161,22 @@ island lanes) instead of a block synchronizing after each colour was bitwise
 identical but slower: 38-42 against 24-27 ms on that grid, bed 49-57 against
 46-54 ms, default box grid 33-36 against 32-34 ms; reverted.
 
+## Kapla and bottle-bed follow-ups (2026-11-30)
+
+Kapla runs its iterate as about 800 per-color launches per frame because
+overflow mass splitting with packed contact headers and rows and the
+endpoint-owner partitioner excludes the persistent island sweep. Switching
+all four off (greedy partitioner, which also drops the example to 6
+iterations) runs 153.6-154.3 ms per frame against 94.6-94.8 ms for the
+packed configuration: the packed mass-split path stays Kapla's fast path.
+
+Dormant contact columns do not reach the bottle bed: 57% of its columns are
+separated, but the bottles ride a moving conveyor, so the world speed bound
+keeps them awake. A per-island bound gains nothing (the bottles form one
+connected island moving at conveyor speed), and a relative-velocity bound
+stays as loose because bottles slide along static guide rails at conveyor
+speed.
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
