@@ -235,6 +235,12 @@ _MIDPHASE_NARROW_TILE_SIZE = wp.constant(32)
 # Threads that share one overlap refinement's box-hull certificate.
 _REFINE_BLOCK_DIM = 32
 
+# Register cap of the split portal (MPR) kernel. Uncapped it takes about 200
+# registers, two 128-thread blocks per SM; every candidate pair runs a short,
+# latency-bound portal query, so twice the resident warps finish the pass
+# sooner despite a few spills.
+_SPLIT_PORTAL_MAX_REGISTERS = 128
+
 
 def create_prepare_convex_pair(external_aabb: bool, speculative: bool = False):
     """Create pair preparation shared by the split convex-contact kernels."""
@@ -1565,7 +1571,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_mpr_{suffix}")
+    @wp.kernel(
+        enable_backward=False, module=f"narrow_phase_mpr_{suffix}", cuda_max_registers=_SPLIT_PORTAL_MAX_REGISTERS
+    )
     def narrow_phase_mpr_kernel(
         candidate_pair: wp.array[wp.vec2i],
         candidate_pair_count: wp.array[int],
