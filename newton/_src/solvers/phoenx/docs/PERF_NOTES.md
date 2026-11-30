@@ -1127,6 +1127,30 @@ hands 89.0 -> 58.5 (1.52x), 29-DOF G1 60.1 -> 35.7 (1.68x), H1 46.6 ->
 26.9 (1.73x), Anymal 36.0 -> 23.9-24.0 (1.50-1.51x, two runs), DR Legs
 530.7 -> 121.1 ms (4.38x).
 
+## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
+
+Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
+`db5827a9c` and 106 ms at `8160b35f3`; the mixed playground 224 ms at
+both. The robot-scene work of the previous rounds does not reach them.
+
+Bike profile (one eager frame, 162 ms of kernels, 3,899 launches): the four
+mass-splitting colour-group sweep kernels take about 69 ms (630-760 us per
+launch, 96 launches), PCR solves of the chain about 45 ms (1,536
+`_reduce_rhs_kernel` launches). The colour groups are 31 colours in slabs of
+two; colours 2-30 are SDF contact columns of 20-64 rows, so each slab is one
+thread walking up to about 120 rows at about 8k cycles per row. Nsight
+Compute: one warp per SM issues every 3.6 cycles, 86% of instructions are a
+658-instruction row body (400 FFMA/FMUL/FADD, 27 loads), so the chain is
+dependent arithmetic, not memory.
+
+Measured and not kept: eight slot lanes preloading a batch of rows
+(geometry, effective masses, biases, mobilities) so the owner solves from
+registers, with velocities passed by shuffles: sweeps unchanged
+(700-800 us), frame 112 ms. `parallel_contact_prepare=True` in the example
+gives 99 ms and passes all nine bike tests (maximum hinge error beyond chain
+play 0.42 degrees against 1.75 degrees serially on locally extracted meshes);
+the example keeps the serial prepare chosen for drivetrain stability.
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
