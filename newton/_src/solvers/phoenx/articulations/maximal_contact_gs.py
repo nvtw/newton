@@ -1314,9 +1314,24 @@ def iterate_maximal_contact_space_kernel(
                     )
             _sync_tree_lanes(tree_width)
 
-    # Publish the swept impulses of the points.
+    # Publish the swept impulses of the points, and stage each point's
+    # wrench on its tree body (and its slot) for the slot sums below in
+    # cached words the sweep no longer needs.
     for point in range(lane, points, tree_width):
         contact = _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point))
+        column = _load_int(scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_COLUMN) + point))
+        slot = point_table[articulation, wp.int32(_TABLE_POINT_SLOT) + point]
+        impulse = _load_point_impulse(scratch, scratch_offset, tree_width, point)
+        wrench = wp.spatial_vectorf(0.0)
+        if (
+            _tree_lane(response, articulation, contact_get_body1(columns, column))
+            == point_table[articulation, wp.int32(_TABLE_SLOT_LANE) + slot]
+        ):
+            torque = -wp.cross(cc_get_r0(contacts, contact), impulse)
+            wrench = wp.spatial_vectorf(-impulse[0], -impulse[1], -impulse[2], torque[0], torque[1], torque[2])
+        else:
+            torque = wp.cross(cc_get_r1(contacts, contact), impulse)
+            wrench = wp.spatial_vectorf(impulse[0], impulse[1], impulse[2], torque[0], torque[1], torque[2])
         if _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_MODE), point)) != wp.float32(0.0):
             cc_set_normal_lambda(
                 contacts, contact, _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_LAMBDA_NORMAL), point))
@@ -1331,32 +1346,26 @@ def iterate_maximal_contact_space_kernel(
                 contact,
                 _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_LAMBDA_TANGENT + 1), point)),
             )
+        for component in range(6):
+            _store(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_NORMAL + component), point), wrench[component])
+        _store_int(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_MODE), point), slot)
+    _sync_tree_lanes(tree_width)
 
     # Each contact body sums its points' wrenches, in point order, for
     # :func:`apply_maximal_contact_space_kernel`.
     slots = point_table[articulation, wp.int32(_TABLE_SLOTS)]
     if lane < slots:
-        body_lane = point_table[articulation, wp.int32(_TABLE_SLOT_LANE) + lane]
         total = wp.spatial_vectorf(0.0)
         for point in range(points):
-            if point_table[articulation, wp.int32(_TABLE_POINT_SLOT) + point] == lane:
-                contact = _load_int(
-                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_CONTACT) + point)
+            if _load_int(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_MODE), point)) == lane:
+                total = total + wp.spatial_vectorf(
+                    _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_NORMAL), point)),
+                    _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_NORMAL + 1), point)),
+                    _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_NORMAL + 2), point)),
+                    _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_NORMAL + 3), point)),
+                    _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_NORMAL + 4), point)),
+                    _load(scratch, _cache_index(scratch_offset, wp.int32(_CACHE_NORMAL + 5), point)),
                 )
-                column = _load_int(
-                    scratch, _tree_word(scratch_offset, tree_width, wp.int32(_TREE_POINT_COLUMN) + point)
-                )
-                impulse = _load_point_impulse(scratch, scratch_offset, tree_width, point)
-                if _tree_lane(response, articulation, contact_get_body1(columns, column)) == body_lane:
-                    torque = -wp.cross(cc_get_r0(contacts, contact), impulse)
-                    total = total + wp.spatial_vectorf(
-                        -impulse[0], -impulse[1], -impulse[2], torque[0], torque[1], torque[2]
-                    )
-                else:
-                    torque = wp.cross(cc_get_r1(contacts, contact), impulse)
-                    total = total + wp.spatial_vectorf(
-                        impulse[0], impulse[1], impulse[2], torque[0], torque[1], torque[2]
-                    )
         slot_wrench[articulation, lane] = total
 
 
