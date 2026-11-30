@@ -108,46 +108,6 @@ def _reduce_blocks_kernel(
     wp.tile_store(go, gz)
 
 
-@wp.kernel(enable_backward=False)
-def _reduce_rhs_kernel(
-    level: wp.int32,
-    stride: wp.int32,
-    n: wp.int32,
-    solve: wp.bool,
-    segment_begin: wp.array[wp.int32],
-    segment_end: wp.array[wp.int32],
-    alpha: wp.array[wp.float32],
-    gamma: wp.array[wp.float32],
-    factors: wp.array[wp.float32],
-    rhs: wp.array[wp.float32],
-    x: wp.array[wp.float32],
-):
-    i, _lane = wp.tid()
-    begin = segment_begin[i]
-    end = segment_end[i]
-    base = (level * n + i) * BS
-    dm = wp.array(ptr=_offset_ptr(rhs, base), shape=(BS, 1), dtype=wp.float32)
-    v = wp.tile_load(dm, shape=(BS, 1), storage="shared")
-    if i - stride >= begin:
-        am = wp.array(ptr=_offset_ptr(alpha, (level * n + i) * wp.int32(E)), shape=(BS, BS), dtype=wp.float32)
-        dl = wp.array(ptr=_offset_ptr(rhs, (level * n + i - stride) * BS), shape=(BS, 1), dtype=wp.float32)
-        wp.tile_matmul(wp.tile_load(am, shape=(BS, BS)), wp.tile_load(dl, shape=(BS, 1)), v, alpha=-1.0)
-    if i + stride < end:
-        gm = wp.array(ptr=_offset_ptr(gamma, (level * n + i) * wp.int32(E)), shape=(BS, BS), dtype=wp.float32)
-        dr = wp.array(ptr=_offset_ptr(rhs, (level * n + i + stride) * BS), shape=(BS, 1), dtype=wp.float32)
-        wp.tile_matmul(wp.tile_load(gm, shape=(BS, BS)), wp.tile_load(dr, shape=(BS, 1)), v, alpha=-1.0)
-    if solve:
-        fb = wp.array(ptr=_offset_ptr(factors, ((level + 1) * n + i) * wp.int32(E)), shape=(BS, BS), dtype=wp.float32)
-        xm = wp.array(ptr=_offset_ptr(x, i * BS), shape=(BS, 1), dtype=wp.float32)
-        factor = wp.tile_load(fb, shape=(BS, BS))
-        wp.tile_lower_solve_inplace(factor, v)
-        wp.tile_upper_solve_inplace(wp.tile_transpose(factor), v)
-        wp.tile_store(xm, v)
-    else:
-        dn = wp.array(ptr=_offset_ptr(rhs, ((level + 1) * n + i) * BS), shape=(BS, 1), dtype=wp.float32)
-        wp.tile_store(dn, v)
-
-
 # Iterative refinement needs the cancellation accuracy of an FP64 residual,
 # while native FP64 products dominate this small kernel on GPUs with limited FP64 throughput.
 # Keep the rounded sum in ``hi`` and accumulate both its rounding error and
@@ -230,60 +190,280 @@ def _row_residual(
     return value[0] + value[1]
 
 
-@wp.kernel(enable_backward=False)
-def _residual_kernel(
+# The persistent solve below reproduces the former per-level MathDx tile
+# launches bit for bit with scalar code: ``tile_matmul`` accumulated each output
+# row as an FMA chain in column order starting from zero before subtracting it,
+# the lower triangular solve subtracts with FMAs in column order and multiplies
+# by the rounded reciprocal of the diagonal, and the transposed upper solve does
+# the same in descending column order.
+@wp.func_native("return __fmaf_rn(left, right, value);")
+def _fma(left: wp.float32, right: wp.float32, value: wp.float32) -> wp.float32: ...
+
+
+@wp.func_native("return __fsub_rn(value, amount);")
+def _sub(value: wp.float32, amount: wp.float32) -> wp.float32: ...
+
+
+@wp.func_native("return __frcp_rn(value);")
+def _reciprocal(value: wp.float32) -> wp.float32: ...
+
+
+@wp.func_native("return __fmul_rn(left, right);")
+def _mul(left: wp.float32, right: wp.float32) -> wp.float32: ...
+
+
+@wp.func_native("return __shfl_sync(0xffffffffu, value, source, 16);")
+def _shuffle_half_warp(value: wp.float32, source: wp.int32) -> wp.float32: ...
+
+
+@wp.func
+def _subtract_block_product(
+    value: wp.float32,
+    matrix: wp.array[wp.float32],
+    matrix_row: wp.int32,
+    vector: wp.array[wp.float32],
+    vector_offset: wp.int32,
+) -> wp.float32:
+    accumulated = wp.float32(0.0)
+    for column in range(BS):
+        accumulated = _fma(matrix[matrix_row + column], vector[vector_offset + column], accumulated)
+    return _sub(value, accumulated)
+
+
+@wp.func
+def _reduced_row(
+    level: wp.int32,
+    n: wp.int32,
+    begin: wp.int32,
+    end: wp.int32,
+    task: wp.int32,
+    row: wp.int32,
+    alpha: wp.array[wp.float32],
+    gamma: wp.array[wp.float32],
+    rhs: wp.array[wp.float32],
+) -> wp.float32:
+    """Reduce row ``row`` of task ``task`` by its two neighbors at ``level``."""
+    stride = wp.int32(1) << level
+    block = level * n + task
+    value = rhs[block * wp.int32(BS) + row]
+    if task - stride >= begin:
+        value = _subtract_block_product(
+            value, alpha, block * wp.int32(E) + row * wp.int32(BS), rhs, (block - stride) * wp.int32(BS)
+        )
+    if task + stride < end:
+        value = _subtract_block_product(
+            value, gamma, block * wp.int32(E) + row * wp.int32(BS), rhs, (block + stride) * wp.int32(BS)
+        )
+    return value
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+__syncthreads();
+if (threadIdx.x == 0) {
+    __threadfence();
+    atomicAdd(counter.data, 1);
+    while (*((volatile int*)counter.data) < target) {}
+    __threadfence();
+}
+__syncthreads();
+#endif
+""")
+def _grid_barrier(counter: wp.array[wp.int32], target: wp.int32): ...
+
+
+@wp.func
+def _grid_solve(
+    block: wp.int32,
+    blocks: wp.int32,
+    lane: wp.int32,
+    generation: wp.int32,
+    counter: wp.array[wp.int32],
+    reductions: wp.int32,
     n: wp.int32,
     segment_begin: wp.array[wp.int32],
     segment_end: wp.array[wp.int32],
-    blocks: wp.array[wp.float32],
+    alpha: wp.array[wp.float32],
+    gamma: wp.array[wp.float32],
+    factors: wp.array[wp.float32],
+    rhs: wp.array[wp.float32],
+    x: wp.array[wp.float32],
+) -> wp.int32:
+    """Reduce the right-hand side through every level and solve the last one.
+
+    Each half warp owns one task. Grid barriers separate the levels; returns the
+    barrier generation.
+    """
+    row = lane % wp.int32(BS)
+    half = lane // wp.int32(BS)
+    for level in range(reductions - wp.int32(1)):
+        for pair in range(block * wp.int32(2), n, blocks * wp.int32(2)):
+            task = pair + half
+            if task < n:
+                rhs[((level + wp.int32(1)) * n + task) * wp.int32(BS) + row] = _reduced_row(
+                    level, n, segment_begin[task], segment_end[task], task, row, alpha, gamma, rhs
+                )
+        generation += wp.int32(1)
+        _grid_barrier(counter, generation * blocks)
+    last = reductions - wp.int32(1)
+    for pair in range(block * wp.int32(2), n, blocks * wp.int32(2)):
+        task = pair + half
+        active = task < n
+        if not active:
+            task = pair
+        value = _reduced_row(last, n, segment_begin[task], segment_end[task], task, row, alpha, gamma, rhs)
+        factor = (reductions * n + task) * wp.int32(E)
+        inverse_diagonal = _reciprocal(factors[factor + row * wp.int32(BS) + row])
+        solution = wp.float32(0.0)
+        for column in range(BS):
+            candidate = _mul(value, inverse_diagonal)
+            pivot = _shuffle_half_warp(candidate, column)
+            if row == column:
+                solution = candidate
+            if row > column:
+                value = _fma(-factors[factor + row * wp.int32(BS) + column], pivot, value)
+        value = solution
+        for reverse in range(BS):
+            column = wp.int32(BS - 1) - reverse
+            candidate = _mul(value, inverse_diagonal)
+            pivot = _shuffle_half_warp(candidate, column)
+            if row == column:
+                solution = candidate
+            if row < column:
+                value = _fma(-factors[factor + column * wp.int32(BS) + row], pivot, value)
+        if active:
+            x[task * wp.int32(BS) + row] = solution
+    return generation
+
+
+@wp.kernel(enable_backward=False)
+def _grid_solve_kernel(
+    initialize: wp.bool,
+    corrections: wp.int32,
+    measure: wp.bool,
+    reductions: wp.int32,
+    n: wp.int32,
+    group_count: wp.int32,
+    blocks: wp.int32,
+    counter: wp.array[wp.int32],
+    task_mechanism: wp.array[wp.int32],
+    task_tile: wp.array[wp.int32],
+    task_group: wp.array[wp.int32],
+    dimensions: wp.array[wp.int32],
+    vector_offsets: wp.array[wp.int32],
+    permutation: wp.array[wp.int32],
+    input_rhs: wp.array[wp.float32],
+    segment_begin: wp.array[wp.int32],
+    segment_end: wp.array[wp.int32],
+    blocks_matrix: wp.array[wp.float32],
     lower: wp.array[wp.float32],
     upper: wp.array[wp.float32],
+    alpha: wp.array[wp.float32],
+    gamma: wp.array[wp.float32],
+    factors: wp.array[wp.float32],
     source: wp.array[wp.float32],
-    x: wp.array[wp.float32],
     rhs: wp.array[wp.float32],
-):
-    index = wp.tid()
-    if index < n * wp.int32(BS):
-        rhs[index] = wp.float32(_row_residual(index, segment_begin, segment_end, blocks, lower, upper, source, x))
-
-
-@wp.kernel(enable_backward=False)
-def _add_kernel(n: wp.int32, x: wp.array[wp.float32], delta: wp.array[wp.float32]):
-    i = wp.tid()
-    if i < n:
-        x[i] += delta[i]
-
-
-@wp.kernel(enable_backward=False)
-def _add_norm_kernel(
-    task_group: wp.array[wp.int32],
-    x: wp.array[wp.float32],
     delta: wp.array[wp.float32],
-    norms: wp.array[wp.float32],
-):
-    task, row = wp.tid()
-    index = task * wp.int32(BS) + row
-    updated = x[index] + delta[index]
-    x[index] = updated
-    group = task_group[task]
-    wp.atomic_add(norms, group * wp.int32(2), delta[index] * delta[index])
-    wp.atomic_add(norms, group * wp.int32(2) + wp.int32(1), updated * updated)
-
-
-@wp.kernel(enable_backward=False)
-def _check_norm_kernel(
-    group_count: wp.int32,
+    accumulated: wp.array[wp.float32],
     norms: wp.array[wp.float32],
     refine: wp.array[wp.int32],
 ):
-    group = wp.tid()
-    if group < group_count:
-        correction_squared = norms[group * wp.int32(2)]
-        solution_squared = norms[group * wp.int32(2) + wp.int32(1)]
-        if correction_squared > wp.float32(_REFINEMENT_RELATIVE_TOLERANCE * _REFINEMENT_RELATIVE_TOLERANCE) * wp.max(
-            solution_squared, wp.float32(1.0e-20)
-        ):
-            wp.atomic_max(refine, 0, wp.int32(1))
+    """Solve and correct all tasks in one persistent launch.
+
+    With ``initialize`` the grid gathers ``input_rhs`` and solves once. It then
+    applies ``corrections`` residual corrections; with ``measure`` the last one
+    also records the refinement norms and flags ``refine``. Each block is one
+    warp and every block must be resident, since grid barriers separate the
+    phases.
+    """
+    block, lane = wp.tid()
+    row = lane % wp.int32(BS)
+    half = lane // wp.int32(BS)
+    generation = wp.int32(0)
+    if initialize:
+        for pair in range(block * wp.int32(2), n, blocks * wp.int32(2)):
+            task = pair + half
+            if task < n:
+                mechanism = task_mechanism[task]
+                local_row = task_tile[task] * wp.int32(BS) + row
+                value = wp.float32(0.0)
+                if local_row < dimensions[mechanism]:
+                    vector_offset = vector_offsets[mechanism]
+                    value = input_rhs[vector_offset + permutation[vector_offset + local_row]]
+                source[task * wp.int32(BS) + row] = value
+                rhs[task * wp.int32(BS) + row] = value
+        generation += wp.int32(1)
+        _grid_barrier(counter, generation * blocks)
+        generation = _grid_solve(
+            block,
+            blocks,
+            lane,
+            generation,
+            counter,
+            reductions,
+            n,
+            segment_begin,
+            segment_end,
+            alpha,
+            gamma,
+            factors,
+            rhs,
+            delta,
+        )
+        for pair in range(block * wp.int32(2), n, blocks * wp.int32(2)):
+            task = pair + half
+            if task < n:
+                accumulated[task * wp.int32(BS) + row] = delta[task * wp.int32(BS) + row]
+        generation += wp.int32(1)
+        _grid_barrier(counter, generation * blocks)
+    for correction in range(corrections):
+        for pair in range(block * wp.int32(2), n, blocks * wp.int32(2)):
+            task = pair + half
+            if task < n:
+                index = task * wp.int32(BS) + row
+                rhs[index] = _row_residual(
+                    index, segment_begin, segment_end, blocks_matrix, lower, upper, source, accumulated
+                )
+        generation += wp.int32(1)
+        _grid_barrier(counter, generation * blocks)
+        generation = _grid_solve(
+            block,
+            blocks,
+            lane,
+            generation,
+            counter,
+            reductions,
+            n,
+            segment_begin,
+            segment_end,
+            alpha,
+            gamma,
+            factors,
+            rhs,
+            delta,
+        )
+        record = measure and correction == corrections - wp.int32(1)
+        for pair in range(block * wp.int32(2), n, blocks * wp.int32(2)):
+            task = pair + half
+            if task < n:
+                index = task * wp.int32(BS) + row
+                updated = accumulated[index] + delta[index]
+                accumulated[index] = updated
+                if record:
+                    group = task_group[task]
+                    wp.atomic_add(norms, group * wp.int32(2), delta[index] * delta[index])
+                    wp.atomic_add(norms, group * wp.int32(2) + wp.int32(1), updated * updated)
+        if correction < corrections - wp.int32(1) or measure:
+            generation += wp.int32(1)
+            _grid_barrier(counter, generation * blocks)
+    if measure and block == 0:
+        for group in range(lane, group_count, wp.block_dim()):
+            correction_squared = norms[group * wp.int32(2)]
+            solution_squared = norms[group * wp.int32(2) + wp.int32(1)]
+            if correction_squared > wp.float32(
+                _REFINEMENT_RELATIVE_TOLERANCE * _REFINEMENT_RELATIVE_TOLERANCE
+            ) * wp.max(solution_squared, wp.float32(1.0e-20)):
+                wp.atomic_max(refine, 0, wp.int32(1))
 
 
 @wp.kernel(enable_backward=False)
@@ -333,28 +513,6 @@ def _pack_level_zero_kernel(
         )
         wp.tile_store(upper_block, wp.tile_transpose(value))
     wp.tile_store(lower_block, value)
-
-
-@wp.kernel(enable_backward=False)
-def _initialize_rhs_kernel(
-    task_mechanism: wp.array[wp.int32],
-    task_tile: wp.array[wp.int32],
-    dimensions: wp.array[wp.int32],
-    vector_offsets: wp.array[wp.int32],
-    permutation: wp.array[wp.int32],
-    rhs: wp.array[wp.float32],
-    source: wp.array[wp.float32],
-    workspace: wp.array[wp.float32],
-):
-    task, row = wp.tid()
-    mechanism = task_mechanism[task]
-    local_row = task_tile[task] * wp.int32(BS) + row
-    value = wp.float32(0.0)
-    if local_row < dimensions[mechanism]:
-        vector_offset = vector_offsets[mechanism]
-        value = rhs[vector_offset + permutation[vector_offset + local_row]]
-    source[task * wp.int32(BS) + row] = value
-    workspace[task * wp.int32(BS) + row] = value
 
 
 @wp.kernel(enable_backward=False)
@@ -438,6 +596,10 @@ class BlockTridiagonalPCR:
         self.accumulated = wp.zeros_like(self.source)
         self.needs_refinement = wp.zeros(1, dtype=wp.int32, device=self.device)
         self.refinement_norms = wp.zeros(2 * len(self.mechanisms), dtype=wp.float32, device=self.device)
+        # Persistent grid: every block must be resident, so use at most one per SM.
+        sm_count = self.device.sm_count if self.device.is_cuda else 1
+        self._grid_blocks = max(1, min((self.task_count + 1) // 2, sm_count))
+        self._barrier = wp.zeros(1, dtype=wp.int32, device=self.device)
 
     def compute(self, matrix: wp.array[wp.float32]) -> None:
         """Pack and reduce the current block-tridiagonal matrices."""
@@ -493,76 +655,51 @@ class BlockTridiagonalPCR:
             device=self.device,
         )
 
-    def _solve_workspace(self) -> None:
-        for level in range(self.reductions):
-            wp.launch_tiled(
-                _reduce_rhs_kernel,
-                dim=self.task_count,
-                block_dim=128,
-                inputs=[
-                    level,
-                    1 << level,
-                    self.task_count,
-                    level == self.reductions - 1,
-                    self.segment_begin,
-                    self.segment_end,
-                    self.alpha,
-                    self.gamma,
-                    self.factors,
-                    self.rhs,
-                    self.delta,
-                ],
-                device=self.device,
-            )
+    def _launch_grid_solve(
+        self, initialize: bool, corrections: int, measure: bool, rhs: wp.array[wp.float32] | None = None
+    ) -> None:
+        self._barrier.zero_()
+        wp.launch_tiled(
+            _grid_solve_kernel,
+            dim=self._grid_blocks,
+            block_dim=32,
+            inputs=[
+                initialize,
+                corrections,
+                measure,
+                self.reductions,
+                self.task_count,
+                len(self.mechanisms),
+                self._grid_blocks,
+                self._barrier,
+                self.task_mechanism,
+                self.task_tile,
+                self.task_group,
+                self.dimensions,
+                self.vector_offsets,
+                self.permutation,
+                rhs if rhs is not None else self.source,
+                self.segment_begin,
+                self.segment_end,
+                self.blocks,
+                self.lower,
+                self.upper,
+                self.alpha,
+                self.gamma,
+                self.factors,
+                self.source,
+                self.rhs,
+                self.delta,
+                self.accumulated,
+                self.refinement_norms,
+                self.needs_refinement,
+            ],
+            device=self.device,
+        )
 
     def _refine_twice(self) -> None:
         """Apply two additional mixed-precision residual corrections."""
-        wp.launch(
-            _residual_kernel,
-            dim=self.task_count * BS,
-            inputs=[
-                self.task_count,
-                self.segment_begin,
-                self.segment_end,
-                self.blocks,
-                self.lower,
-                self.upper,
-                self.source,
-                self.accumulated,
-                self.rhs,
-            ],
-            device=self.device,
-        )
-        self._solve_workspace()
-        wp.launch(
-            _add_kernel,
-            dim=self.task_count * BS,
-            inputs=[self.task_count * BS, self.accumulated, self.delta],
-            device=self.device,
-        )
-        wp.launch(
-            _residual_kernel,
-            dim=self.task_count * BS,
-            inputs=[
-                self.task_count,
-                self.segment_begin,
-                self.segment_end,
-                self.blocks,
-                self.lower,
-                self.upper,
-                self.source,
-                self.accumulated,
-                self.rhs,
-            ],
-            device=self.device,
-        )
-        self._solve_workspace()
-        wp.launch(
-            _add_kernel,
-            dim=self.task_count * BS,
-            inputs=[self.task_count * BS, self.accumulated, self.delta],
-            device=self.device,
-        )
+        self._launch_grid_solve(False, 2, False)
 
     def solve(
         self,
@@ -585,79 +722,10 @@ class BlockTridiagonalPCR:
 
         Contains no conditional graph nodes, so it may run on a forked stream.
         """
-        wp.launch(
-            _initialize_rhs_kernel,
-            dim=(self.task_count, BS),
-            inputs=[
-                self.task_mechanism,
-                self.task_tile,
-                self.dimensions,
-                self.vector_offsets,
-                self.permutation,
-                rhs,
-                self.source,
-                self.rhs,
-            ],
-            device=self.device,
-        )
-        self._solve_workspace()
-        wp.copy(self.accumulated, self.delta)
-        if not refine:
-            return
-        wp.launch(
-            _residual_kernel,
-            dim=self.task_count * BS,
-            inputs=[
-                self.task_count,
-                self.segment_begin,
-                self.segment_end,
-                self.blocks,
-                self.lower,
-                self.upper,
-                self.source,
-                self.accumulated,
-                self.rhs,
-            ],
-            device=self.device,
-        )
-        self._solve_workspace()
-        wp.launch(
-            _add_kernel,
-            dim=self.task_count * BS,
-            inputs=[self.task_count * BS, self.accumulated, self.delta],
-            device=self.device,
-        )
-        wp.launch(
-            _residual_kernel,
-            dim=self.task_count * BS,
-            inputs=[
-                self.task_count,
-                self.segment_begin,
-                self.segment_end,
-                self.blocks,
-                self.lower,
-                self.upper,
-                self.source,
-                self.accumulated,
-                self.rhs,
-            ],
-            device=self.device,
-        )
-        self._solve_workspace()
-        self.needs_refinement.zero_()
-        self.refinement_norms.zero_()
-        wp.launch(
-            _add_norm_kernel,
-            dim=(self.task_count, BS),
-            inputs=[self.task_group, self.accumulated, self.delta, self.refinement_norms],
-            device=self.device,
-        )
-        wp.launch(
-            _check_norm_kernel,
-            dim=len(self.mechanisms),
-            inputs=[len(self.mechanisms), self.refinement_norms, self.needs_refinement],
-            device=self.device,
-        )
+        if refine:
+            self.needs_refinement.zero_()
+            self.refinement_norms.zero_()
+        self._launch_grid_solve(True, 2 if refine else 0, refine, rhs)
 
     def finish(self, solution: wp.array[wp.float32], *, refine: bool = True) -> None:
         """Apply conditional refinement and write the solution of :meth:`reduce`."""

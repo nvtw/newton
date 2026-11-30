@@ -1856,7 +1856,12 @@ class FixedPatternPanelLLT:
         self._factored_matrix_bits = wp.full(storage_size, _UNFACTORED_BITS, dtype=wp.int32, device=self.device)
         self._matrix_bits = wp.array(ptr=self.matrix.ptr, dtype=wp.int32, shape=self.matrix.shape, device=self.device)
 
-        pcr_mechanisms = _find_block_tridiagonal_mechanisms(panel_tables, block_size)
+        # The PCR solve synchronizes a persistent CUDA grid.
+        pcr_mechanisms = (
+            _find_block_tridiagonal_mechanisms(panel_tables, block_size)
+            if self.device.is_cuda
+            else np.empty(0, dtype=np.int32)
+        )
         self._pcr = (
             BlockTridiagonalPCR(
                 panel_tables,
