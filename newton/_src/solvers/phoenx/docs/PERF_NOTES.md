@@ -1153,6 +1153,14 @@ slower: box grid 35.7-37.0 against 32.4-33.6 ms, tower grid 100.5-101.0 against
 the divergent branch cost more than the skipped projection; reverted. Removing
 such columns from the colouring (fewer colour steps) remains untested.
 
+With `rigid_gap=0.01` the box grid has 3,600 columns in 900 islands of 3 colours
+and runs 24-27 ms against 32-35 ms at the default 0.1 gap; the island iterate
+kernel still takes about 600 us per launch. Letting one lane walk a whole
+narrow island (at most two columns per colour, claimed in batches of a block's
+island lanes) instead of a block synchronizing after each colour was bitwise
+identical but slower: 38-42 against 24-27 ms on that grid, bed 49-57 against
+46-54 ms, default box grid 33-36 against 32-34 ms; reverted.
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
