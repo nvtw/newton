@@ -1151,6 +1151,14 @@ gives 99 ms and passes all nine bike tests (maximum hinge error beyond chain
 play 0.42 degrees against 1.75 degrees serially on locally extracted meshes);
 the example keeps the serial prepare chosen for drivetrain stability.
 
+Balancing the colour groups (longest-first: each colour, costed by its
+longest column times block passes, goes into the least loaded group) cut the
+worst slab chain from 120 to 79 rows and the frame from 109 to 87-101 ms,
+but the loaded chain then stopped transmitting power (0.2 W, and 2.2 W with
+the joint colours kept in place, against the required 3 W) and left the
+cassette at high cadence. Which colours share a mass copy is part of the
+drivetrain's stability, so the grouping was reverted.
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
