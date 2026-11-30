@@ -12,7 +12,8 @@ from newton._src.solvers.phoenx.articulations.maximal_projector import (
     _TREE_WIDTH,
     MaximalTreeProjector,
     MaximalTreeProjectorData,
-    _make_spatial_shift_transform,
+    _shift_from_parent,
+    _shift_to_parent,
     _solve_spd6,
     _sync_tree,
     _sync_tree_lanes,
@@ -405,8 +406,9 @@ def apply_maximal_contact_impulse_thread(
                 motion = tree.motion[articulation, lane]
                 u = tree.articulated_motion[articulation, lane]
                 projected_rhs = rhs - tree.inverse_d[articulation, lane] * wp.dot(motion, rhs) * u
-                transform = _make_spatial_shift_transform(tree.shift[articulation, lane])
-                response.parent_rhs[articulation, lane] = wp.transpose(transform) @ projected_rhs
+                response.parent_rhs[articulation, lane] = _shift_to_parent(
+                    projected_rhs, tree.shift[articulation, lane]
+                )
         _sync_tree_lanes(tree_width)
         current_depth -= wp.int32(1)
 
@@ -417,12 +419,14 @@ def apply_maximal_contact_impulse_thread(
     current_depth = wp.int32(1)
     while current_depth <= max_depth:
         if lane < body_count and tree.depth[articulation, lane] == current_depth:
-            transform = _make_spatial_shift_transform(tree.shift[articulation, lane])
-            base = transform @ response.velocity[articulation, tree.parent[articulation, lane]]
+            base = _shift_from_parent(
+                response.velocity[articulation, tree.parent[articulation, lane]], tree.shift[articulation, lane]
+            )
             motion = tree.motion[articulation, lane]
-            joint_velocity = tree.inverse_d[articulation, lane] * wp.dot(
-                motion,
-                response.rhs[articulation, lane] - tree.articulated[articulation, lane] @ base,
+            # s^T A v = (A s)^T v: the stored articulated motion replaces the 6x6 inertia.
+            joint_velocity = tree.inverse_d[articulation, lane] * (
+                wp.dot(motion, response.rhs[articulation, lane])
+                - wp.dot(tree.articulated_motion[articulation, lane], base)
             )
             response.joint_velocity[articulation, lane] = joint_velocity
             response.velocity[articulation, lane] = base + joint_velocity * motion

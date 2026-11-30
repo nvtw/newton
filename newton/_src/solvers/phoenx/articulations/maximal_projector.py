@@ -109,6 +109,22 @@ def _make_spatial_shift_transform(shift: wp.vec3f):
     return result
 
 
+@wp.func
+def _shift_to_parent(value: wp.spatial_vectorf, shift: wp.vec3f) -> wp.spatial_vectorf:
+    """``transpose(_make_spatial_shift_transform(shift)) @ value`` without the 6x6 product."""
+    top = wp.vec3f(value[0], value[1], value[2])
+    bottom = wp.vec3f(value[3], value[4], value[5]) + wp.cross(top, shift)
+    return wp.spatial_vectorf(top[0], top[1], top[2], bottom[0], bottom[1], bottom[2])
+
+
+@wp.func
+def _shift_from_parent(value: wp.spatial_vectorf, shift: wp.vec3f) -> wp.spatial_vectorf:
+    """``_make_spatial_shift_transform(shift) @ value`` without the 6x6 product."""
+    bottom = wp.vec3f(value[3], value[4], value[5])
+    top = wp.vec3f(value[0], value[1], value[2]) + wp.cross(shift, bottom)
+    return wp.spatial_vectorf(top[0], top[1], top[2], bottom[0], bottom[1], bottom[2])
+
+
 @wp.func_native("""
 // transpose(T) @ p @ T for T = _make_spatial_shift_transform(shift), with
 // the fused multiply-adds of the two general 6x6 products in their order:
