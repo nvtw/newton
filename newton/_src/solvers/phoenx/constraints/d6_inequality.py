@@ -274,6 +274,20 @@ def prepare_d6_inequalities(
     return v0, w0, v1, w1
 
 
+#: Relative impulse change up to which a sweep leaves a row settled. A joint
+#: held at a bound by a tiny impulse changes it in the last bits between sweeps
+#: of alternating color order; counted as changes, such round-off would keep its
+#: world's later sweeps and the following exact projections busy.
+_SETTLED_RELATIVE_CHANGE = 1.0e-5
+
+
+@wp.func
+def _d6_impulse_changed(old_impulse: wp.float32, new_impulse: wp.float32) -> wp.bool:
+    return wp.abs(new_impulse - old_impulse) > wp.float32(_SETTLED_RELATIVE_CHANGE) * wp.max(
+        wp.abs(old_impulse), wp.abs(new_impulse)
+    )
+
+
 @wp.func
 def iterate_d6_inequalities(
     data: D6JointData,
@@ -292,8 +306,9 @@ def iterate_d6_inequalities(
 ):
     """Solve predictive hard bounds, speed caps, and Coulomb friction.
 
-    Also returns whether any row impulse changed; when none did, the joint
-    left the bodies and its own state untouched.
+    Also returns whether any row impulse changed by more than round-off
+    (see :data:`_SETTLED_RELATIVE_CHANGE`); otherwise the joint left the
+    bodies and its own state untouched up to round-off.
     """
     count = data.row_count[cid]
     changed = wp.bool(False)
@@ -331,7 +346,7 @@ def iterate_d6_inequalities(
                         old_impulse - sor_boost * (relative_velocity - upper_velocity) / effective_mass_inverse,
                     )
                     delta = new_impulse - old_impulse
-                    changed = changed or delta != wp.float32(0.0)
+                    changed = changed or _d6_impulse_changed(old_impulse, new_impulse)
                     data.upper_impulse[cid, row] = new_impulse
                     v0, w0, v1, w1 = _d6_apply_row_impulse(
                         wrench0,
@@ -363,7 +378,7 @@ def iterate_d6_inequalities(
                         old_impulse - sor_boost * (relative_velocity - lower_velocity) / effective_mass_inverse,
                     )
                     delta = new_impulse - old_impulse
-                    changed = changed or delta != wp.float32(0.0)
+                    changed = changed or _d6_impulse_changed(old_impulse, new_impulse)
                     data.lower_impulse[cid, row] = new_impulse
                     v0, w0, v1, w1 = _d6_apply_row_impulse(
                         wrench0,
@@ -394,7 +409,7 @@ def iterate_d6_inequalities(
                         impulse_limit,
                     )
                     delta = new_impulse - old_impulse
-                    changed = changed or delta != wp.float32(0.0)
+                    changed = changed or _d6_impulse_changed(old_impulse, new_impulse)
                     data.friction_impulse[cid, row] = new_impulse
                     v0, w0, v1, w1 = _d6_apply_row_impulse(
                         wrench0,
