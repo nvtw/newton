@@ -1875,7 +1875,11 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                         result.signed_distance = signed_distance
                         query_results[pair_index] = result
                         needs_manifold = True
-                _append_work_index_compacted(needs_manifold, pair_index, manifold_work_items, manifold_work_count)
+                # Refinements fill the back of the manifold queue, so their
+                # contacts are written on the refinement stream.
+                _append_work_index_compacted(
+                    needs_manifold, pair_index, manifold_work_items, manifold_work_count, wp.static(refine_overlap)
+                )
 
         return narrow_phase_gjk_kernel
 
@@ -1904,11 +1908,16 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         query_results: wp.array[ConvexQueryResult],
         manifold_work_items: wp.array[int],
         manifold_work_count: wp.array[int],
+        queue: int,
     ):
         tid = wp.tid()
-        num_work_items = wp.min(manifold_work_items.shape[0], manifold_work_count[0])
+        # Queue 0 is the front (portal and distance results), queue 1 the back (refinements).
+        num_work_items = wp.min(manifold_work_items.shape[0], manifold_work_count[queue])
         for work_index in range(tid, num_work_items, total_num_threads):
-            pair_index = manifold_work_items[work_index]
+            item = work_index
+            if queue != 0:
+                item = manifold_work_items.shape[0] - 1 - work_index
+            pair_index = manifold_work_items[item]
             valid, query = wp.static(prepare_pair)(
                 candidate_pair[pair_index],
                 shape_types,
@@ -3335,7 +3344,7 @@ class NarrowPhase:
             gjk_idx = n
             n += 1
             split_gjk_idx = n if self.split_gjk_mpr else None
-            n += 3 if self.split_gjk_mpr else 0
+            n += 4 if self.split_gjk_mpr else 0
             filtered_gjk_idx = n if self.box_face_sat_gate else None
             n += 1 if self.box_face_sat_gate else 0
             sdf_sdf_idx = n
@@ -3361,7 +3370,9 @@ class NarrowPhase:
             self.filtered_gjk_work_count = (
                 c[filtered_gjk_idx : filtered_gjk_idx + 1] if self.box_face_sat_gate else None
             )
-            self.split_manifold_work_count = c[split_gjk_idx + 2 : split_gjk_idx + 3] if self.split_gjk_mpr else None
+            # Portal and distance results fill the manifold queue from the front;
+            # refinements fill it from the back. Each candidate enters it at most once.
+            self.split_manifold_work_count = c[split_gjk_idx + 2 : split_gjk_idx + 4] if self.split_gjk_mpr else None
             self.shape_pairs_sdf_sdf_count = c[sdf_sdf_idx : sdf_sdf_idx + 1]
             self.shape_pairs_mesh_count = c[mesh_like_idx : mesh_like_idx + 1] if has_mesh_like else None
             self.triangle_pairs_count = c[mesh_like_idx + 1 : mesh_like_idx + 2] if has_mesh_like else None
@@ -3623,8 +3634,19 @@ class NarrowPhase:
                     self.split_manifold_work_items,
                     self.split_manifold_work_count,
                 ]
+                manifold_inputs = [
+                    convex_pairs,
+                    *common_inputs,
+                    writer_data,
+                    self.split_convex_total_num_threads,
+                    self.split_query_results,
+                    self.split_manifold_work_items,
+                    self.split_manifold_work_count,
+                ]
                 # Refinements and separated queries use disjoint queue segments
                 # and results, so their latency tails overlap on two streams.
+                # Each stream also writes the manifolds of its own results: the
+                # few slow refinements no longer hold back the other contacts.
                 main_stream = wp.get_stream(device)
                 fork_event, join_event = self._split_refine_events
                 self._split_refine_stream.wait_event(main_stream.record_event(fork_event))
@@ -3632,6 +3654,15 @@ class NarrowPhase:
                     kernel=self.narrow_phase_refine_kernel,
                     dim=self.split_convex_total_num_threads,
                     inputs=distance_inputs,
+                    device=device,
+                    stream=self._split_refine_stream,
+                    block_dim=_REFINE_BLOCK_DIM,
+                    record_tape=False,
+                )
+                wp.launch(
+                    kernel=self.narrow_phase_manifold_kernel,
+                    dim=self.split_convex_total_num_threads,
+                    inputs=[*manifold_inputs, 1],
                     device=device,
                     stream=self._split_refine_stream,
                     block_dim=_REFINE_BLOCK_DIM,
@@ -3685,23 +3716,15 @@ class NarrowPhase:
                     block_dim=self.split_convex_block_dim,
                     record_tape=False,
                 )
-                main_stream.wait_event(self._split_refine_stream.record_event(join_event))
                 wp.launch(
                     kernel=self.narrow_phase_manifold_kernel,
                     dim=self.split_convex_total_num_threads,
-                    inputs=[
-                        convex_pairs,
-                        *common_inputs,
-                        writer_data,
-                        self.split_convex_total_num_threads,
-                        self.split_query_results,
-                        self.split_manifold_work_items,
-                        self.split_manifold_work_count,
-                    ],
+                    inputs=[*manifold_inputs, 0],
                     device=device,
                     block_dim=self.split_convex_block_dim,
                     record_tape=False,
                 )
+                main_stream.wait_event(self._split_refine_stream.record_event(join_event))
             else:
                 wp.launch(
                     kernel=self.narrow_phase_kernel,
