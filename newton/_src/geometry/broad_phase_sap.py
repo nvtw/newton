@@ -740,10 +740,21 @@ def create_sap_broadphase_kernel(filter_func: Any, filter_data_type: Any, adapti
     return kernel
 
 
+@wp.func
+def _popcount32(bits: wp.uint32) -> int:
+    """Return the number of set bits."""
+    count = int(0)
+    value = bits
+    while value != wp.uint32(0):
+        value = value & (value - wp.uint32(1))
+        count += 1
+    return count
+
+
 def create_sap_chunked_broadphase_kernel(filter_func: Any, filter_data_type: Any):
     _module = f"sap_chunked_broadphase_{filter_func.__name__}_{filter_data_type.__name__}"
 
-    process_pair = _make_sap_process_pair_func(filter_func)
+    accept_pair = _make_sap_accept_pair_func(filter_func)
 
     @wp.kernel(enable_backward=False, module=_module, grid_stride=False)
     def kernel(
@@ -795,6 +806,9 @@ def create_sap_chunked_broadphase_kernel(filter_func: Any, filter_data_type: Any
             shape1_tmp = world_index_map[world_slice_start + local_shape1]
             candidate_count_i = wp.int32(sap_range_in[flat_id])
             first_offset = wp.int32(chunk_offset) * _SAP_SWEEP_CHUNK_SIZE_WP
+            # Test the whole chunk first, then reserve its pairs with one atomic:
+            # the chunk's pairs share shape i and stay adjacent in the output.
+            accepted = wp.uint32(0)
             for lane in range(_SAP_SWEEP_CHUNK_SIZE):
                 offset = first_offset + lane
                 if offset >= candidate_count_i:
@@ -804,7 +818,7 @@ def create_sap_chunked_broadphase_kernel(filter_func: Any, filter_data_type: Any
                 local_shape2 = sap_sort_index_in[idx_j]
                 if local_shape2 >= wp.int32(0):
                     shape2_tmp = world_index_map[world_slice_start + local_shape2]
-                    process_pair(
+                    if accept_pair(
                         shape1_tmp,
                         shape2_tmp,
                         world_id,
@@ -821,10 +835,20 @@ def create_sap_chunked_broadphase_kernel(filter_func: Any, filter_data_type: Any
                         body_flags,
                         include_static_kinematic_pairs,
                         filter_data,
-                        candidate_pair,
-                        candidate_pair_count,
-                        max_candidate_pair,
-                    )
+                    ):
+                        accepted = accepted | (wp.uint32(1) << wp.uint32(lane))
+            if accepted != wp.uint32(0):
+                slot = wp.atomic_add(candidate_pair_count, 0, wp.int32(_popcount32(accepted)))
+                for lane in range(_SAP_SWEEP_CHUNK_SIZE):
+                    if (accepted >> wp.uint32(lane)) & wp.uint32(1) != wp.uint32(0):
+                        j = i + wp.int32(1) + first_offset + wp.int32(lane)
+                        local_shape2 = sap_sort_index_in[world_id * max_shapes_per_world + j]
+                        shape2_tmp = world_index_map[world_slice_start + local_shape2]
+                        if slot < max_candidate_pair:
+                            candidate_pair[slot] = wp.vec2i(
+                                wp.min(shape1_tmp, shape2_tmp), wp.max(shape1_tmp, shape2_tmp)
+                            )
+                        slot += 1
             chunk_id += wp.int64(nsweep_in)
 
     return kernel
