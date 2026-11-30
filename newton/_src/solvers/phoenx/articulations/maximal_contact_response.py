@@ -271,6 +271,60 @@ def maximal_contact_pair_inverse_mass(
     )
 
 
+@wp.func
+def _conditional_mobility(
+    motion: wp.spatial_vectorf,
+    articulated_motion: wp.spatial_vectorf,
+    inverse_d: wp.float32,
+    shift: wp.vec3f,
+    parent_mobility: wp.spatial_matrixf,
+):
+    """Return a joint's conditional map ``G`` and its body's mobility ``G M G^T + d s s^T``.
+
+    With the shift transform ``T`` (identity but ``skew(shift)`` in its upper
+    right block), the motion ``s``, ``u = A s`` and ``d = 1 / (s^T u)``,
+    ``G = (I - d s u^T) T = T - s w^T`` for ``w = d T^T u``. Both congruences
+    then reduce to block shifts and rank-one updates instead of four general
+    6x6 products; ``M`` is the symmetric parent mobility.
+    """
+    skew = wp.skew(shift)
+    u_top = wp.vec3f(articulated_motion[0], articulated_motion[1], articulated_motion[2])
+    u_bottom = wp.vec3f(articulated_motion[3], articulated_motion[4], articulated_motion[5])
+    w_bottom = inverse_d * (wp.transpose(skew) @ u_top + u_bottom)
+    w = wp.spatial_vectorf(
+        inverse_d * u_top[0], inverse_d * u_top[1], inverse_d * u_top[2], w_bottom[0], w_bottom[1], w_bottom[2]
+    )
+    mapping = wp.spatial_matrixf(0.0)
+    for row in range(6):
+        mapping[row, row] = wp.float32(1.0)
+    for row in range(3):
+        for column in range(3):
+            mapping[row, column + 3] = skew[row, column]
+    mapping = mapping - wp.outer(motion, w)
+    # G M = T M - s (M w)^T: T M adds skew times the lower rows to the upper rows.
+    shifted = parent_mobility
+    for row in range(3):
+        for column in range(6):
+            shifted[row, column] = (
+                parent_mobility[row, column]
+                + skew[row, 0] * parent_mobility[3, column]
+                + skew[row, 1] * parent_mobility[4, column]
+                + skew[row, 2] * parent_mobility[5, column]
+            )
+    left = shifted - wp.outer(motion, parent_mobility @ w)
+    # (G M) G^T = (G M) T^T - (G M w) s^T.
+    result = left
+    for row in range(6):
+        for column in range(3):
+            result[row, column] = (
+                left[row, column]
+                + left[row, 3] * skew[column, 0]
+                + left[row, 4] * skew[column, 1]
+                + left[row, 5] * skew[column, 2]
+            )
+    return mapping, result - wp.outer(left @ w, motion) + inverse_d * wp.outer(motion, motion)
+
+
 @wp.kernel(enable_backward=False)
 def _compute_maximal_contact_mobility_kernel(
     tree: MaximalTreeProjectorData,
@@ -302,15 +356,15 @@ def _compute_maximal_contact_mobility_kernel(
     current_depth = wp.int32(1)
     while current_depth <= max_depth:
         if lane < body_count and tree.depth[articulation, lane] == current_depth:
-            motion = tree.motion[articulation, lane]
-            conditional_mobility = tree.inverse_d[articulation, lane] * wp.outer(motion, motion)
-            transform = _make_spatial_shift_transform(tree.shift[articulation, lane])
-            mapping = (identity - conditional_mobility @ tree.articulated[articulation, lane]) @ transform
-            response.conditional_map[articulation, lane] = mapping
-            parent_mobility = response.mobility[articulation, tree.parent[articulation, lane]]
-            response.mobility[articulation, lane] = (
-                mapping @ parent_mobility @ wp.transpose(mapping) + conditional_mobility
+            mapping, mobility = _conditional_mobility(
+                tree.motion[articulation, lane],
+                tree.articulated_motion[articulation, lane],
+                tree.inverse_d[articulation, lane],
+                tree.shift[articulation, lane],
+                response.mobility[articulation, tree.parent[articulation, lane]],
             )
+            response.conditional_map[articulation, lane] = mapping
+            response.mobility[articulation, lane] = mobility
         _sync_tree()
         current_depth += wp.int32(1)
 
