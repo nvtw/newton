@@ -1159,6 +1159,15 @@ the joint colours kept in place, against the required 3 W) and left the
 cassette at high cadence. Which colours share a mass copy is part of the
 drivetrain's stability, so the grouping was reverted.
 
+Graph-mode check: going from 4 to 2 solver iterations saves only 14 ms of the
+109 ms bike frame, so its iterate sweeps are about 28 ms in captured frames;
+the eager per-kernel sums overstate small-kernel scenes. Nsight Compute runs
+the sweep at 386 MHz (even with `--clock-control none`) in the same ~600-690 us
+as eager runs at 1545 MHz. Loading the next row's accumulated impulses before
+the current row stores its own (they share a sector, and stores evict L1) left
+the box grid (32.1-33.1 against 31.9-32.9 ms) and tower grid (107.3-108.2
+against 108.1-109.4 ms) unchanged and was reverted.
+
 ## Batched humanoid comparison
 
 Measured 2026-08-04 on an RTX PRO 6000 Blackwell with 20,000 worlds,
