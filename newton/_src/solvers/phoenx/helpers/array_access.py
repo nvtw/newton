@@ -25,6 +25,8 @@ GPU-only -- ``func_native`` snippets have no CPU fallback.
 
 from __future__ import annotations
 
+from ctypes import sizeof
+
 import warp as wp
 
 __all__ = [
