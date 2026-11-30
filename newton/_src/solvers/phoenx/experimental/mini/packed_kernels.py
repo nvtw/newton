@@ -6,36 +6,7 @@
 import warp as wp
 
 from newton._src.sim import BodyFlags
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-__syncthreads();
-#endif
-"""
-)
-def _block_sync(): ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-__syncwarp();
-#endif
-"""
-)
-def _warp_sync(): ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-__syncwarp(mask);
-#endif
-"""
-)
-def _warp_sync_mask(mask: wp.uint32): ...
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block, sync_lane_mask, sync_lanes
 
 
 @wp.func
@@ -56,11 +27,11 @@ def _sync_logical_world(block_dim: wp.int32, tid: wp.int32):
         warp_lane = tid & wp.int32(31)
         first_lane = warp_lane - warp_lane % block_dim
         mask = ((wp.uint32(1) << wp.uint32(block_dim)) - wp.uint32(1)) << wp.uint32(first_lane)
-        _warp_sync_mask(mask)
+        sync_lane_mask(mask)
     elif block_dim == wp.int32(32):
-        _warp_sync()
+        sync_lanes()
     else:
-        _block_sync()
+        sync_block()
 
 
 @wp.func

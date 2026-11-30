@@ -6,16 +6,7 @@
 import warp as wp
 
 from newton._src.sim import BodyFlags
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-__syncthreads();
-#endif
-"""
-)
-def _block_sync(): ...
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 
 
 @wp.func
@@ -818,6 +809,6 @@ def solve_worlds_kernel(
                         body_inv_inertia,
                     )
                 slot += block_dim
-            _block_sync()
+            sync_block()
             color += wp.int32(1)
         iteration += wp.int32(1)

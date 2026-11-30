@@ -59,6 +59,7 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_set_tangent2_lambda,
 )
 from newton._src.solvers.phoenx.constraints.contact_projection import _contact_project_friction_metric_float32
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 from newton._src.solvers.phoenx.helpers.scan_and_sort import sort_variable_length_int64
 from newton._src.solvers.phoenx.islands.island_builder import UnionFindIslandBuilder
 
@@ -777,16 +778,6 @@ def _make_twist_state_access(length: int):
     return twist_state
 
 
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    __syncthreads();
-#endif
-"""
-)
-def _sync_block(): ...
-
-
 _TWIST_READ = 0
 _TWIST_WRITE = 1
 _TWIST_ADD = 2
@@ -906,7 +897,7 @@ def make_solve_direct_contact_columns_kernel(
                     twist_state(index, twist, _TWIST_WRITE)
                 elif remove_bias:
                     _add_body_twist(bodies, body, wp.float32(-1.0) * bias_velocity[body])
-        _sync_block()
+        sync_block()
 
         dt = wp.float32(1.0) / inverse_dt
         _, mass_coeff, impulse_coeff = soft_constraint_coefficients(DEFAULT_HERTZ_CONTACT, DEFAULT_DAMPING_RATIO, dt)
@@ -1005,7 +996,7 @@ def make_solve_direct_contact_columns_kernel(
                             write_twist(response, bodies, twist1, velocity_body1)
                         else:
                             _apply_raw_contact_wrench(bodies, body1, total1)
-                _sync_block()
+                sync_block()
                 total0 = _shared_wrench(0, total0, _TWIST_READ)
                 total1 = _shared_wrench(1, total1, _TWIST_READ)
                 # Push the run's wrenches to the mechanisms' other bodies. Every
@@ -1026,7 +1017,7 @@ def make_solve_direct_contact_columns_kernel(
                             add_twist(response, bodies, target1, value1)
                     if slot0 >= wp.int32(0) and local_body < body_count0 and target0 != twist0 and target0 != twist1:
                         add_twist(response, bodies, target0, value0)
-                _sync_block()
+                sync_block()
                 run_begin = run_end
 
         for item in range(mechanism_begin, mechanism_end):

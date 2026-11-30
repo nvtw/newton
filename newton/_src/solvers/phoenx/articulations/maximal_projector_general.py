@@ -11,9 +11,10 @@ import numpy as np
 import warp as wp
 
 from newton._src.sim import JointType, Model
-from newton._src.solvers.phoenx.articulations.maximal_projector import _solve_spd6, _sync_warp
+from newton._src.solvers.phoenx.articulations.maximal_projector import _solve_spd6
 from newton._src.solvers.phoenx.body import BodyContainer, mat33_from_sym6
 from newton._src.solvers.phoenx.constraints.constraint_container import ConstraintContainer
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_lanes
 from newton._src.solvers.phoenx.model_adapter import _is_locked_dof
 
 _WARP_SIZE = 32
@@ -202,7 +203,7 @@ def _project_general_maximal_tree_thread(tid: wp.int32, data: GeneralMaximalTree
         data.parent_articulated[articulation, lane] = wp.spatial_matrixf(0.0)
         data.parent_bias[articulation, lane] = wp.spatial_vectorf(0.0)
         data.inverse_d[articulation, lane] = wp.mat33f(0.0)
-    _sync_warp()
+    sync_lanes()
 
     current_depth = max_depth
     while current_depth >= wp.int32(0):
@@ -267,14 +268,14 @@ def _project_general_maximal_tree_thread(tid: wp.int32, data: GeneralMaximalTree
                     data.parent_bias[articulation, lane] = wp.transpose(joint_transform) @ (
                         projected_bias - projected @ offset
                     )
-        _sync_warp()
+        sync_lanes()
         current_depth -= wp.int32(1)
 
     if lane == wp.int32(0) and floating_root:
         data.velocity_out[articulation, lane] = _solve_spd6(
             data.articulated[articulation, lane], data.bias[articulation, lane]
         )
-    _sync_warp()
+    sync_lanes()
 
     current_depth = wp.int32(0)
     while current_depth <= max_depth:
@@ -295,7 +296,7 @@ def _project_general_maximal_tree_thread(tid: wp.int32, data: GeneralMaximalTree
                 for i in range(dof_count):
                     velocity += generalized_velocity[i] * _motion_column(motion, i)
                 data.velocity_out[articulation, lane] = velocity
-        _sync_warp()
+        sync_lanes()
         current_depth += wp.int32(1)
 
     current_depth = max_depth
@@ -310,7 +311,7 @@ def _project_general_maximal_tree_thread(tid: wp.int32, data: GeneralMaximalTree
                 child = data.child_index[articulation, cursor]
                 impulse += wp.transpose(data.transform[articulation, child]) @ data.reaction[articulation, child]
             data.reaction[articulation, lane] = impulse
-        _sync_warp()
+        sync_lanes()
         current_depth -= wp.int32(1)
 
 
@@ -377,9 +378,9 @@ def _project_general_maximal_tree_fused_kernel(
         data,
         idt,
     )
-    _sync_warp()
+    sync_lanes()
     _project_general_maximal_tree_thread(tid, data)
-    _sync_warp()
+    sync_lanes()
     _publish_general_maximal_tree_thread(tid, use_bias, joint_to_cid, constraints, bodies, data)
 
 

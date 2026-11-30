@@ -15,6 +15,7 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
     constraint_get_body2,
 )
 from newton._src.solvers.phoenx.constraints.constraint_joint import _ms_load_body_pair, _ms_store_body_pair
+from newton._src.solvers.phoenx.helpers.lane_collectives import subgroup_shuffle_float
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
 from newton._src.solvers.phoenx.particle import ParticleContainer
 
@@ -260,20 +261,9 @@ def project_physical_bilateral_joint(constraints: ConstraintContainer, bodies: B
 #endif
 """
 )
-def _shuffle_bilateral_rhs(value: wp.float32, source_lane: wp.int32) -> wp.float32: ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    unsigned int mask = (0xffffffffu >> (32 - width)) << (threadIdx.x & (32 - width));
-    return __shfl_sync(mask, value, source_lane, width);
-#else
-    return value;
-#endif
-"""
-)
-def _shuffle_bilateral_rhs_width(value: wp.float32, source_lane: wp.int32, width: wp.int32) -> wp.float32: ...
+def _shuffle_bilateral_lane8(value: wp.float32, source_lane: wp.int32) -> wp.float32:
+    """Return ``value`` of lane ``source_lane`` of the caller's eight-lane joint subgroup."""
+    ...
 
 
 @wp.func_native(
@@ -299,17 +289,6 @@ def _bilateral_lower_row(lower: wp.array[Mat66], cid: wp.int32, lane: wp.int32) 
 def _bilateral_diagonal(diagonal: wp.array[Vec6], cid: wp.int32, lane: wp.int32) -> wp.float32:
     """Entry ``lane`` of joint ``cid``'s stored factor diagonal."""
     ...
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__)
-    unsigned int mask = 0xffu << (threadIdx.x & 24);
-    return __shfl_sync(mask, value, source_lane, 8);
-#else
-    return value;
-#endif
-""")
-def _shuffle_bilateral_response(value: wp.float32, source_lane: wp.int32) -> wp.float32: ...
 
 
 # The scalar compiler fuses the pivot subtraction after a rounded square.
@@ -374,8 +353,8 @@ def _prepare_bilateral_joint_blocks_cooperative(
         other0 = wp.spatial_vector()
         other1 = wp.spatial_vector()
         for component in range(6):
-            other0[component] = _shuffle_bilateral_response(response0[component], j)
-            other1[component] = _shuffle_bilateral_response(response1[component], j)
+            other0[component] = _shuffle_bilateral_lane8(response0[component], j)
+            other1[component] = _shuffle_bilateral_lane8(response1[component], j)
         if lane < count and j <= lane:
             value = _dot6(wrench0, other0) + _dot6(wrench1, other1)
             if j == lane and data.row_dynamic[row]:
@@ -391,7 +370,7 @@ def _prepare_bilateral_joint_blocks_cooperative(
             for j in range(6):
                 if j < i:
                     pivot_local = _subtract_bilateral_pivot(pivot_local, lower_row[j], diagonal[j])
-        pivot = _shuffle_bilateral_rhs(pivot_local, i)
+        pivot = _shuffle_bilateral_lane8(pivot_local, i)
         if i < count:
             diagonal[i] = pivot
             if lane == i:
@@ -401,7 +380,7 @@ def _prepare_bilateral_joint_blocks_cooperative(
             if valid:
                 value = matrix_row[i]
                 for k in range(6):
-                    pivot_row_lower = _shuffle_bilateral_rhs(lower_row[k], i)
+                    pivot_row_lower = _shuffle_bilateral_lane8(lower_row[k], i)
                     if k < i and lane > i and lane < count:
                         value -= lower_row[k] * pivot_row_lower * diagonal[k]
                 if lane > i and lane < count:
@@ -410,7 +389,7 @@ def _prepare_bilateral_joint_blocks_cooperative(
     lower = Mat66()
     for i in range(6):
         for j in range(6):
-            entry = _shuffle_bilateral_rhs(lower_row[j], i)
+            entry = _shuffle_bilateral_lane8(lower_row[j], i)
             if lane == 0:
                 lower[i, j] = entry
     if lane == 0:
@@ -424,7 +403,7 @@ def _prepare_bilateral_joint_blocks_cooperative(
 def _shuffle_bilateral_spatial(value: wp.spatial_vector, source_lane: wp.int32, width: wp.int32) -> wp.spatial_vector:
     result = wp.spatial_vector()
     for component in range(6):
-        result[component] = _shuffle_bilateral_rhs_width(wp.float32(value[component]), source_lane, width)
+        result[component] = subgroup_shuffle_float(wp.float32(value[component]), source_lane, width)
     return result
 
 
@@ -529,13 +508,13 @@ def get_iterate_bilateral_joint_block(
             # reconvergence, and rows past the count are never read.
             lower_row = _bilateral_lower_row(data.lower, cid, tile_lane)
             for forward_row in range(wp.static(row_capacity)):
-                solved = _shuffle_bilateral_rhs_width(rhs_value, forward_row, wp.static(tile_width))
+                solved = subgroup_shuffle_float(rhs_value, forward_row, wp.static(tile_width))
                 if tile_lane > forward_row and tile_lane < count:
                     rhs_value -= lower_row[forward_row] * solved
             if tile_lane < count:
                 rhs_value /= _bilateral_diagonal(data.diagonal, cid, tile_lane)
             for row_lane in range(wp.static(row_capacity)):
-                rhs[row_lane] = _shuffle_bilateral_rhs_width(rhs_value, row_lane, wp.static(tile_width))
+                rhs[row_lane] = subgroup_shuffle_float(rhs_value, row_lane, wp.static(tile_width))
             # Every lane substitutes backward on the gathered solution, adds
             # its own row's impulse, and the leader sums the row wrenches the
             # lanes already hold in ascending row order, as the scalar scatter.

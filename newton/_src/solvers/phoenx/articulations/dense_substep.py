@@ -76,7 +76,6 @@ from newton._src.solvers.phoenx.articulations.reduced import (
     _MidpointWorkspace,
     _pack_transformed_body_inertia,
     _restore_incoming_rates,
-    _shuffle_reduced_spatial,
     _sum_reduced_group_float,
     _sum_reduced_group_vec4,
     _sym_mat66,
@@ -100,8 +99,6 @@ from newton._src.solvers.phoenx.articulations.reduced_contact_block import (
     _PointSweepState,
     _solve_point_sweep,
     _store_point_row_effective_mass,
-    _sync_contact_warp,
-    _warp_ballot,
 )
 from newton._src.solvers.phoenx.body import EXTERNAL_SHARED, BodyContainer, DenseTreeData, mat33_from_sym6
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
@@ -126,6 +123,13 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_set_tangent1_lambda,
     cc_set_tangent2_lambda,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import (
+    lane_ballot,
+    masked_shuffle_spatial,
+    shuffle_lane_float,
+    shuffle_lane_int,
+    sync_lanes,
+)
 
 CHUNK_POINTS = 24
 """Contact points one chunk solves at once with point friction.
@@ -144,30 +148,6 @@ _BLOCKS_PER_SM = 11
 
 _SM_SHARED_BYTES = 84 * 1024
 """Shared memory an SM gives the blocks of one kernel (measured on an RTX PRO 6000 Blackwell)."""
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, source);
-#else
-    return value;
-#endif
-"""
-)
-def _lane_float(value: wp.float32, source: wp.int32) -> wp.float32: ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, source);
-#else
-    return value;
-#endif
-"""
-)
-def _lane_int(value: wp.int32, source: wp.int32) -> wp.int32: ...
 
 
 @wp.func_native(
@@ -362,8 +342,8 @@ def _root_path_sum(value: wp.spatial_vector, parent: wp.int32, max_depth: wp.int
     reach = wp.int32(1)
     while reach <= max_depth:
         source = wp.max(ancestor, wp.int32(0))
-        above = _shuffle_reduced_spatial(total, source, wp.int32(_LANES), _FULL_MASK)
-        next_ancestor = _lane_int(ancestor, source)
+        above = masked_shuffle_spatial(total, source, wp.int32(_LANES), _FULL_MASK)
+        next_ancestor = shuffle_lane_int(ancestor, source)
         total += wp.where(ancestor >= wp.int32(0), above, wp.spatial_vector())
         ancestor = wp.where(ancestor >= wp.int32(0), next_ancestor, ancestor)
         reach += reach
@@ -376,7 +356,7 @@ def _in_first_tree(parent: wp.int32, lane: wp.int32, max_depth: wp.int32) -> wp.
     root = lane
     ancestor = parent
     for _level in range(max_depth + wp.int32(1)):
-        above = _lane_int(parent, wp.max(ancestor, wp.int32(0)))
+        above = shuffle_lane_int(parent, wp.max(ancestor, wp.int32(0)))
         root = wp.where(ancestor >= wp.int32(0), ancestor, root)
         ancestor = wp.where(ancestor >= wp.int32(0), above, ancestor)
     return root == wp.int32(0)
@@ -658,7 +638,9 @@ def make_dense_substep_kernel(
         if tree.joint >= wp.int32(0) and tree.parent < wp.int32(0):
             world = tree.x_p * joint_transform * wp.transform_inverse(tree.x_c)
         origin = wp.transform_point(world, tree.com)
-        origin = wp.vec3(_lane_float(origin[0], 0), _lane_float(origin[1], 0), _lane_float(origin[2], 0))
+        origin = wp.vec3(
+            shuffle_lane_float(origin[0], 0), shuffle_lane_float(origin[1], 0), shuffle_lane_float(origin[2], 0)
+        )
         # A root's frame and anchor follow from its own pose.
         rotation = wp.transform_get_rotation(world)
         root_local = wp.transform(-wp.quat_rotate(rotation, tree.com), rotation)
@@ -688,7 +670,7 @@ def make_dense_substep_kernel(
             anchor = wp.where(is_root, root_anchor, chained_anchor)
             local = wp.where(is_root, root_local, chained_anchor * relative * child_anchor_inverse)
             _store_transform(shared, wp.int32(pose_base) + wp.int32(_MOTION_STRIDE) * lane, local)
-            _sync_contact_warp()
+            sync_lanes()
         if tree.joint >= wp.int32(0):
             if floating_child:
                 position = wp.transform_get_translation(relative)
@@ -750,7 +732,7 @@ def make_dense_substep_kernel(
                 if driven:
                     value += implicit_force[dof]
                 _store(shared, wp.int32(rhs_base) + local, value)
-        _sync_contact_warp()
+        sync_lanes()
         solve_mass(shared, wp.int32(rhs_base), n, lane)
 
     @wp.func
@@ -1076,7 +1058,7 @@ def make_dense_substep_kernel(
                         if tree != bodies.reduced.external_lowest[other]:
                             point_half += wp.int32(1)
             for point_offset in range(chunk_capacity):
-                candidate = _lane_int(point_external, wp.int32(point_offset))
+                candidate = shuffle_lane_int(point_external, wp.int32(point_offset))
                 if external_slot < wp.int32(0) and point_external >= wp.int32(0) and candidate == point_external:
                     external_slot = wp.int32(point_offset)
 
@@ -1094,7 +1076,7 @@ def make_dense_substep_kernel(
             while word < wp.int32(row_cache_words):
                 _store(shared, wp.int32(z_base) + word, row_cache[cache_row, word])
                 word += wp.int32(_LANES)
-            _sync_contact_warp()
+            sync_lanes()
         row_slot = wp.int32(0)
         while row_slot * wp.int32(_LANES) < row_count:
             row = lane + wp.int32(_LANES) * row_slot
@@ -1104,9 +1086,9 @@ def make_dense_substep_kernel(
             row_external_slot = external_slot
             if wp.static(external and not patch):
                 source = wp.min(row // wp.int32(3), wp.int32(_LANES - 1))
-                row_external = _lane_int(point_external, source)
-                row_half = _lane_int(point_half, source)
-                row_external_slot = _lane_int(external_slot, source)
+                row_external = shuffle_lane_int(point_external, source)
+                row_half = shuffle_lane_int(point_half, source)
+                row_external_slot = shuffle_lane_int(external_slot, source)
             gathered_row = packed_row(chunk, point_total, row)
             if row < row_count and cached:
                 body = row_body[packed_articulation, gathered_row]
@@ -1231,7 +1213,7 @@ def make_dense_substep_kernel(
                         prepare,
                     )
             row_slot += wp.int32(1)
-        _sync_contact_warp()
+        sync_lanes()
         if store_rows:
             word = lane
             while word < wp.int32(row_cache_words):
@@ -1279,7 +1261,7 @@ def make_dense_substep_kernel(
                         tangent & wp.int32(1)
                     ]
                 for r in range(row_count):
-                    w += _lane_float(lambda_row, r) * row_entries(shared, r, positions, dofs)
+                    w += shuffle_lane_float(lambda_row, r) * row_entries(shared, r, positions, dofs)
             else:
                 # A point's lane holds its three impulses.
                 point_lambda = wp.vec3(0.0)
@@ -1291,9 +1273,9 @@ def make_dense_substep_kernel(
                     )
                 for point in range(chunk_points):
                     entries_n, entries_t0, entries_t1 = point_entries(shared, point, positions, dofs)
-                    w += _lane_float(point_lambda[0], point) * entries_n
-                    w += _lane_float(point_lambda[1], point) * entries_t0
-                    w += _lane_float(point_lambda[2], point) * entries_t1
+                    w += shuffle_lane_float(point_lambda[0], point) * entries_n
+                    w += shuffle_lane_float(point_lambda[1], point) * entries_t0
+                    w += shuffle_lane_float(point_lambda[2], point) * entries_t1
         mass_coeff = wp.float32(1.0)
         impulse_coeff = wp.float32(0.0)
         if use_bias:
@@ -1373,7 +1355,7 @@ def make_dense_substep_kernel(
             resting = wp.int32(0)
             if wp.static(not patch):
                 if iteration > wp.int32(0) and iteration < total_sweeps - wp.int32(1):
-                    resting = _warp_ballot(
+                    resting = lane_ballot(
                         lane < chunk_points
                         and point_state.skip == wp.int32(0)
                         and point_state.bias > wp.float32(0.0)
@@ -1406,7 +1388,7 @@ def make_dense_substep_kernel(
                         _store(shared, wp.int32(point_load_base) + point, update[2])
                         # Columns that continue in another chunk read the load from there.
                         normal_load[packed_articulation, chunk[0] + point] = update[2]
-                    w += _lane_float(delta_n, point) * entries
+                    w += shuffle_lane_float(delta_n, point) * entries
                 else:
                     row = wp.int32(3) * point
                     delta = wp.vec3(0.0)
@@ -1433,9 +1415,9 @@ def make_dense_substep_kernel(
                         delta = solved.delta
                         point_lam = solved.lam
                     w += (
-                        _lane_float(delta[0], point) * entries_n
-                        + _lane_float(delta[1], point) * entries_t0
-                        + _lane_float(delta[2], point) * entries_t1
+                        shuffle_lane_float(delta[0], point) * entries_n
+                        + shuffle_lane_float(delta[1], point) * entries_t0
+                        + shuffle_lane_float(delta[2], point) * entries_t1
                     )
             if wp.static(patch):
                 # The chunk's columns' tangent rows, after the normals; they read the normal loads.
@@ -1472,7 +1454,10 @@ def make_dense_substep_kernel(
                         )
                         delta_t = tangent_update.delta
                         lambda_t = tangent_update.lambda_new
-                    w += _lane_float(delta_t[0], row) * entries_t0 + _lane_float(delta_t[1], row) * entries_t1
+                    w += (
+                        shuffle_lane_float(delta_t[0], row) * entries_t0
+                        + shuffle_lane_float(delta_t[1], row) * entries_t1
+                    )
         if wp.static(not patch):
             if lane < chunk_points and sweeps > wp.int32(0) and point_state.skip == wp.int32(0):
                 cc_set_normal_lambda(cc, contact, point_lam[0])
@@ -1500,7 +1485,7 @@ def make_dense_substep_kernel(
         for group in range(external_groups):
             if dofs[2 + group] >= wp.int32(0):
                 _store(shared, wp.int32(rhs_base + max_dofs + 1 + _LANES * group) + lane, w[2 + group])
-        _sync_contact_warp()
+        sync_lanes()
         solve_lower(shared, wp.int32(rhs_base), n, lane)
         k = lane
         while k < n:
@@ -1527,7 +1512,7 @@ def make_dense_substep_kernel(
                 else:
                     bodies.velocity[point_external] += delta_linear
                     bodies.angular_velocity[point_external] += delta_angular
-        _sync_contact_warp()
+        sync_lanes()
 
     @wp.func
     def publish_rates(
@@ -1597,7 +1582,7 @@ def make_dense_substep_kernel(
                 for axis in range(3):
                     joint_qd_public[tree.qd_start + axis] = velocity_com[axis]
                     joint_qd_public[tree.qd_start + 3 + axis] = omega_parent[axis]
-        _sync_contact_warp()
+        sync_lanes()
         twist = wp.spatial_vector()
         if tree.joint >= wp.int32(0):
             twist = joint_twist(shared, tree, dof_start)
@@ -1606,7 +1591,7 @@ def make_dense_substep_kernel(
         velocity_com = wp.spatial_top(twist) + wp.cross(omega, x_com)
         # A floating tree gets its incoming linear momentum back through a uniform boost,
         # see ReducedPhoenXArticulation.end_substep.
-        if update_configuration and not integrated and _is_floating(_lane_int(tree.kind, 0)):
+        if update_configuration and not integrated and _is_floating(shuffle_lane_int(tree.kind, 0)):
             # Only the floating tree, the block's first, carries momentum to restore.
             boosted = wp.bool(True)
             if wp.static(forest):
@@ -1846,7 +1831,7 @@ def make_dense_substep_kernel(
                     body_i_s,
                     joint_s,
                 )
-        _sync_contact_warp()
+        sync_lanes()
         k = lane
         while k < n:
             _store(shared, wp.int32(qd_base) + k, joint_qd[dof_start + k])
@@ -1871,7 +1856,7 @@ def make_dense_substep_kernel(
                 dense,
                 wp.bool(relax),
             )
-        _sync_contact_warp()
+        sync_lanes()
         x_com = wp.transform_get_translation(local * body_x_com[tree.child])
 
         held = wp.spatial_vector()
@@ -1904,7 +1889,7 @@ def make_dense_substep_kernel(
                         bias -= idt * held
                         bodies.reduced.deferred_pending[articulation] = wp.int32(1)
                 _store_spatial(shared, wp.int32(first_base) + wp.int32(_MOTION_STRIDE) * lane, bias)
-            _sync_contact_warp()
+            sync_lanes()
             solve_forces(shared, tree, lane, dof_start, wp.int32(first_base), joint_f, implicit_force, n)
             k = lane
             while k < n:
@@ -1912,7 +1897,7 @@ def make_dense_substep_kernel(
                 _store(shared, wp.int32(qd_base) + k, rate)
                 joint_qd[dof_start + k] = rate
                 k += wp.int32(_LANES)
-            _sync_contact_warp()
+            sync_lanes()
 
         if wp.static(relax and coupled):
             # Changes of the impulses between trees against what the biased kernel applied,
@@ -1931,7 +1916,7 @@ def make_dense_substep_kernel(
                     )
                     bodies.reduced.deferred_wrench[tree.child] = wp.spatial_vector()
                     bodies.reduced.biased_wrench[tree.child] = wp.spatial_vector()
-                _sync_contact_warp()
+                sync_lanes()
                 solve_forces(
                     shared,
                     tree,
@@ -1948,7 +1933,7 @@ def make_dense_substep_kernel(
                     _store(shared, wp.int32(qd_base) + k, rate)
                     joint_qd[dof_start + k] = rate
                     k += wp.int32(_LANES)
-                _sync_contact_warp()
+                sync_lanes()
                 if lane == wp.int32(0):
                     bodies.reduced.deferred_pending[articulation] = wp.int32(0)
 
@@ -1998,7 +1983,7 @@ def make_dense_substep_kernel(
                         row_wrench_pair,
                         row_velocity,
                     )
-                _sync_contact_warp()
+                sync_lanes()
                 packed_articulation = articulation * wp.int32(_CACHED_PAGE_COUNT) + wp.min(
                     page, wp.int32(_CACHED_PAGE_COUNT - 1)
                 )
@@ -2013,7 +1998,7 @@ def make_dense_substep_kernel(
                         warm_patch_impulses(
                             cc, packed_articulation, page_points, point_contact, point_column, patch_lambda
                         )
-                    _sync_contact_warp()
+                    sync_lanes()
                 # Chunks of rows that fit the lanes; several chunks alternate within each sweep.
                 chunks = (page_points + wp.int32(chunk_capacity - 1)) // wp.int32(chunk_capacity)
                 # Several chunks first apply every chunk's accumulated impulses, then sweep in turn.
@@ -2133,7 +2118,7 @@ def make_dense_substep_kernel(
             ) + spatial_cross(twist, rates)
             _store_spatial(shared, wp.int32(first_base) + wp.int32(_MOTION_STRIDE) * lane, twist)
             _store_spatial(shared, wp.int32(second_base) + wp.int32(_MOTION_STRIDE) * lane, coriolis)
-            _sync_contact_warp()
+            sync_lanes()
         if tree.joint >= wp.int32(0) and not has_parent and _is_floating(tree.kind):
             root_velocity = twist
         momentum = wp.spatial_vector()
@@ -2148,13 +2133,13 @@ def make_dense_substep_kernel(
                 wp.int32(third_base) + wp.int32(_MOTION_STRIDE) * lane,
                 inertia * coriolis + spatial_cross_dual(twist, momentum),
             )
-        _sync_contact_warp()
+        sync_lanes()
         solve_forces(
             shared, tree, lane, dof_start, wp.int32(third_base), zero_generalized_force, zero_generalized_force, n
         )
         # The explicit step and its energy drift in the frame of a floating root, see
         # _explicit_step_drift_terms.
-        frame = _shuffle_reduced_spatial(_floating_root_frame(root_velocity), wp.int32(0), wp.int32(_LANES), _FULL_MASK)
+        frame = masked_shuffle_spatial(_floating_root_frame(root_velocity), wp.int32(0), wp.int32(_LANES), _FULL_MASK)
         first_tree = wp.bool(True)
         if wp.static(forest):
             # Trees on fixed roots step in the frame at rest and hold no momentum to restore.
@@ -2217,7 +2202,7 @@ def make_dense_substep_kernel(
                 wp.int32(third_base) + wp.int32(_MOTION_STRIDE) * lane,
                 wp.spatial_vector(terms[0], terms[1], terms[2], terms[3], terms[4], terms[5]),
             )
-            _sync_contact_warp()
+            sync_lanes()
         if tree.joint >= wp.int32(0):
             drift = terms[6]
             energy = terms[7]
@@ -2366,7 +2351,7 @@ def make_dense_substep_kernel(
                 local * body_x_com[tree.child], tree.mass, body_inertia[tree.child]
             )
         x_com = wp.transform_get_translation(local * body_x_com[tree.child])
-        _sync_contact_warp()
+        sync_lanes()
         publish_rates(
             shared,
             tree,

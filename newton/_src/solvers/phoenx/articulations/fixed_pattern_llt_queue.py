@@ -7,6 +7,8 @@ from ctypes import sizeof
 
 import warp as wp
 
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
+
 _GET_ARRAY_PTR = """return (uint64_t)arr.data;"""
 
 
@@ -17,16 +19,6 @@ def _get_float_array_ptr(arr: wp.array[wp.float32]) -> wp.uint64: ...
 @wp.func
 def _get_float_array_offset_ptr(arr: wp.array[wp.float32], start: int) -> wp.uint64:
     return _get_float_array_ptr(arr) + wp.uint64(start * wp.static(sizeof(wp.float32._type_)))
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-__syncthreads();
-#endif
-"""
-)
-def _block_sync(): ...
 
 
 @wp.func_native(
@@ -214,7 +206,7 @@ def make_persistent_factor_kernel(block_size: int):
                     while claimed_task == wp.int32(-1):
                         claimed_task = wp.atomic_add(queue, queue_slot, wp.int32(0))
                 worker_task[worker] = claimed_task
-            _block_sync()
+            sync_block()
 
             task = worker_task[worker]
             if task < 0:
@@ -222,7 +214,7 @@ def make_persistent_factor_kernel(block_size: int):
 
             # A clean mechanism retains its factor and publishes no descendants.
             if mechanism_dirty[task_mechanism[task]] == wp.int32(0):
-                _block_sync()
+                sync_block()
                 continue
 
             panel_id = task_panel[task]
@@ -346,7 +338,7 @@ def make_persistent_factor_kernel(block_size: int):
                         if next_diagonal >= 0:
                             slot = wp.atomic_add(tail, wp.int32(0), wp.int32(1))
                             wp.atomic_exch(queue, slot, next_diagonal)
-            _block_sync()
+            sync_block()
 
     return factor_persistent
 
@@ -394,7 +386,7 @@ def make_persistent_product_factor_kernel(block_size: int):
                     while claimed_task == wp.int32(-1):
                         claimed_task = wp.atomic_add(queue, queue_slot, wp.int32(0))
                 worker_task[worker] = claimed_task
-            _block_sync()
+            sync_block()
 
             task = worker_task[worker]
             if task < 0:
@@ -517,7 +509,7 @@ def make_persistent_product_factor_kernel(block_size: int):
                     if old_remaining == wp.int32(1):
                         slot = wp.atomic_add(tail, wp.int32(0), wp.int32(1))
                         wp.atomic_exch(queue, slot, target)
-            _block_sync()
+            sync_block()
 
     return factor_product_persistent
 
@@ -568,7 +560,7 @@ def make_persistent_push_solve_kernel(block_size: int):
                     while claimed_task == wp.int32(-1):
                         claimed_task = wp.atomic_add(queue, queue_slot, wp.int32(0))
                 worker_task[worker] = claimed_task
-            _block_sync()
+            sync_block()
 
             task = worker_task[worker]
             if task < 0:
@@ -672,7 +664,7 @@ def make_persistent_push_solve_kernel(block_size: int):
                     if old_remaining == wp.int32(1):
                         slot = wp.atomic_add(tail, wp.int32(0), wp.int32(1))
                         wp.atomic_exch(queue, slot, owner_diagonal)
-            _block_sync()
+            sync_block()
 
     return solve_push_persistent
 

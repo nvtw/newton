@@ -15,7 +15,6 @@ from newton._src.solvers.phoenx.articulations.fixed_pattern_llt import (
     GROUPED_RHS_ITEM_WIDTH,
     GROUPED_RHS_ITEMS_PER_TASK,
 )
-from newton._src.solvers.phoenx.articulations.fixed_pattern_llt_queue import _block_sync
 from newton._src.solvers.phoenx.body import MOTION_KINEMATIC, BodyContainer, mat33_from_sym6
 from newton._src.solvers.phoenx.constraints.contact_container import (
     ContactContainer,
@@ -24,6 +23,7 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_get_r1,
     cc_get_tangent1,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 
 if TYPE_CHECKING:
     from newton._src.solvers.phoenx.articulations.direct_equality import DirectEqualitySystem
@@ -179,7 +179,7 @@ def _build_endpoint_equality_rhs(
         response.rhs[offset] = wp.float32(0.0)
         response.rhs[offset + wp.int32(1)] = wp.float32(0.0)
         response.rhs[offset + wp.int32(2)] = wp.float32(0.0)
-    _block_sync()
+    sync_block()
 
     if response.body_basis_active.shape[0] > wp.int32(0) and response.body_basis_active[body] == wp.int32(0):
         return

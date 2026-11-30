@@ -5,15 +5,14 @@
 
 import warp as wp
 
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block, sync_lane_mask, sync_lanes
+
 from .packed_kernels import (
-    _block_sync,
     _contact_tangent,
     _effective_mass,
     _mul_world_inertia,
     _prepare_packed_contact,
     _solve_packed_contact,
-    _warp_sync,
-    _warp_sync_mask,
     _xyz,
 )
 
@@ -431,15 +430,15 @@ def solve_mixed_constraints_kernel(
                     sync_mask = wp.uint32(0x00FF0000)
                 elif warp_lane >= wp.int32(8):
                     sync_mask = wp.uint32(0x0000FF00)
-                _warp_sync_mask(sync_mask)
+                sync_lane_mask(sync_mask)
             elif block_dim == wp.int32(16):
                 sync_mask = wp.uint32(0x0000FFFF)
                 if (tid & wp.int32(31)) >= wp.int32(16):
                     sync_mask = wp.uint32(0xFFFF0000)
-                _warp_sync_mask(sync_mask)
+                sync_lane_mask(sync_mask)
             elif block_dim == wp.int32(32):
-                _warp_sync()
+                sync_lanes()
             else:
-                _block_sync()
+                sync_block()
             color += wp.int32(1)
         iteration += wp.int32(1)

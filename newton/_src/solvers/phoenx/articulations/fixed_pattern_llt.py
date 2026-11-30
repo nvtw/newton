@@ -12,13 +12,14 @@ from dataclasses import dataclass
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.phoenx.articulations.fixed_pattern_llt_queue import _block_sync, factor_partial_panel_row
+from newton._src.solvers.phoenx.articulations.fixed_pattern_llt_queue import factor_partial_panel_row
 from newton._src.solvers.phoenx.articulations.fixed_pattern_llt_schedule import (
     PersistentFactorSchedule,
     PersistentProductFactorSchedule,
     PersistentPushSolveSchedule,
 )
 from newton._src.solvers.phoenx.articulations.fixed_pattern_pcr import BlockTridiagonalPCR
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -317,7 +318,7 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
                 dtype=wp.float32,
             )
             wp.tile_store(diagonal_factor, diagonal)
-            _block_sync()
+            sync_block()
 
             panel_begin = backward_start[tile_slot]
             panel_end = backward_start[tile_slot + wp.int32(1)]
@@ -374,7 +375,7 @@ def _make_cooperative_factor_kernel(block_size: int, masked: bool):
                         dtype=wp.float32,
                     )
                     wp.tile_store(panel_factor, wp.tile_transpose(transposed))
-                _block_sync()
+                sync_block()
 
     return factor_cooperative
 
@@ -1405,7 +1406,7 @@ def _make_cooperative_solve_kernel(block_size: int):
                     original = permutation[vector_offset + last_full_tile * block_size + row]
                     solution[vector_offset + original] = value
                     row -= wp.int32(1)
-            _block_sync()
+            sync_block()
             last_full_tile -= wp.int32(1)
 
         for reverse_tile in range(last_full_tile + wp.int32(1)):
@@ -1645,7 +1646,7 @@ def _make_grouped_rhs_batch_solve_kernel(block_size: int):
                     gram[5, gram_item] = gram22
 
         else:
-            _block_sync()
+            sync_block()
             if lane < wp.int32(items_per_task):
                 gram_item = task_item[task * wp.int32(items_per_task) + lane]
                 if task_active and gram_item >= wp.int32(0):

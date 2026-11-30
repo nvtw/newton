@@ -41,6 +41,7 @@ from newton._src.solvers.phoenx.body import (
 )
 from newton._src.solvers.phoenx.constraints.constraint_contact import ContactColumnContainer, ContactViews
 from newton._src.solvers.phoenx.constraints.contact_container import ContactContainer
+from newton._src.solvers.phoenx.helpers.lane_collectives import masked_shuffle_spatial, sync_lane_mask
 from newton._src.solvers.semi_implicit.kernels_body import joint_force
 
 _MAX_JOINT_DOF = 6
@@ -379,7 +380,7 @@ def _restore_incoming_rates(
         for dof in range(joint_qd_start[joint], joint_qd_start[joint + wp.int32(1)]):
             joint_qd[dof] = ws.joint_qd_mid[dof]
         index += tree.width
-    _sync_reduced_group(tree.mask)
+    sync_lane_mask(tree.mask)
 
 
 @wp.func
@@ -426,7 +427,7 @@ def _midpoint_gather_momentum(tree: _MidpointTree, joint_child: wp.array[wp.int3
                 momentum += ws.body_momentum[joint_child[ws.child_joint[child_index]]]
             ws.body_momentum[child] = momentum
             index += tree.width
-        _sync_reduced_group(tree.mask)
+        sync_lane_mask(tree.mask)
 
 
 @wp.func
@@ -550,7 +551,7 @@ def _midpoint_pose_pass(
                 )
             ws.body_momentum[child] = wp.spatial_vector(linear, angular + wp.cross(arm, linear))
             index += tree.width
-        _sync_reduced_group(tree.mask)
+        sync_lane_mask(tree.mask)
     _midpoint_gather_momentum(tree, joint_child, ws)
 
 
@@ -610,7 +611,7 @@ def _midpoint_factor(
                     articulated[row, column] = articulated[row, column] - value
             ws.body_reduced[child] = articulated
             index += tree.width
-        _sync_reduced_group(tree.mask)
+        sync_lane_mask(tree.mask)
 
 
 @wp.func
@@ -657,7 +658,7 @@ def _midpoint_solve(
                     propagated += ws.joint_u[dof_start + wp.int32(row)] * gain
             ws.body_force[child] = propagated
             index += tree.width
-        _sync_reduced_group(tree.mask)
+        sync_lane_mask(tree.mask)
 
     work = wp.float32(0.0)
     for depth in range(tree.max_depth + wp.int32(1)):
@@ -689,7 +690,7 @@ def _midpoint_solve(
                     twist += joint_s[dof] * value
             ws.body_force[child] = twist
             index += tree.width
-        _sync_reduced_group(tree.mask)
+        sync_lane_mask(tree.mask)
     return _sum_reduced_group_float(work, tree.width, tree.mask)
 
 
@@ -758,7 +759,7 @@ def _midpoint_momentum_step(
                 ws.body_articulated[child] = inertia
                 ws.body_momentum[child] = inertia * twist
                 index += tree.width
-            _sync_reduced_group(tree.mask)
+            sync_lane_mask(tree.mask)
         _midpoint_gather_momentum(tree, joint_child, ws)
         scale = wp.float32(0.0)
         moment = wp.float32(0.0)
@@ -790,7 +791,7 @@ def _midpoint_momentum_step(
                 for dof in range(joint_qd_start[joint], joint_qd_start[joint + wp.int32(1)]):
                     ws.joint_qd_mid[dof] = joint_qd[dof]
                 index += tree.width
-            _sync_reduced_group(tree.mask)
+            sync_lane_mask(tree.mask)
             converged = wp.bool(False)
             previous = wp.float32(3.4e38)
             iteration = wp.int32(0)
@@ -819,7 +820,7 @@ def _midpoint_momentum_step(
                             - ws.joint_armature[dof] * ws.joint_qd_mid[dof]
                         )
                     index += tree.width
-                _sync_reduced_group(tree.mask)
+                sync_lane_mask(tree.mask)
                 # The residual's energy norm r M^-1 r measures convergence.
                 residual = _midpoint_solve(tree, joint_parent, joint_child, joint_qd_start, joint_s, ws, ws.joint_step)
                 iteration += wp.int32(1)
@@ -833,7 +834,7 @@ def _midpoint_momentum_step(
                         for dof in range(joint_qd_start[joint], joint_qd_start[joint + wp.int32(1)]):
                             ws.joint_qd_mid[dof] = ws.joint_qd_mid[dof] + ws.joint_step[dof]
                         index += tree.width
-                    _sync_reduced_group(tree.mask)
+                    sync_lane_mask(tree.mask)
                     if residual <= _MIDPOINT_TOLERANCE * scale:
                         converged = wp.bool(True)
                         iteration = max_iterations
@@ -875,7 +876,7 @@ def _midpoint_momentum_step(
                     # exact for any fixed-point residual.
                     ws.joint_force[dof] = ws.joint_momentum[dof]
             index += tree.width
-        _sync_reduced_group(tree.mask)
+        sync_lane_mask(tree.mask)
         _midpoint_factor(tree, joint_child, joint_qd_start, ws.joint_s_mid, ws)
         _midpoint_solve(tree, joint_parent, joint_child, joint_qd_start, ws.joint_s_mid, ws, joint_qd)
         units_left -= units
@@ -894,7 +895,7 @@ def _midpoint_momentum_step(
                     pose * ws.body_x_com[child], ws.body_mass[child], ws.body_inertia[child]
                 )
                 index += tree.width
-            _sync_reduced_group(tree.mask)
+            sync_lane_mask(tree.mask)
 
     if tree.lane == wp.int32(0):
         if floating:
@@ -935,7 +936,7 @@ def _midpoint_momentum_step(
             for axis in range(4):
                 ws.joint_q[coord_start + wp.int32(3 + axis)] = rotation[axis]
         ws.flag[tree.articulation] = wp.int32(1)
-    _sync_reduced_group(tree.mask)
+    sync_lane_mask(tree.mask)
 
 
 @wp.kernel(enable_backward=False, module="unique")
@@ -1724,16 +1725,6 @@ def _compute_reduced_impulse_response_kernel(
 @wp.func_native(
     """
 #if defined(__CUDA_ARCH__)
-    __syncwarp(mask);
-#endif
-"""
-)
-def _sync_reduced_group(mask: wp.uint32): ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
     float result = value;
     for (int offset = width >> 1; offset > 0; offset >>= 1) {
         result += __shfl_down_sync(mask, result, offset, width);
@@ -1763,27 +1754,6 @@ def _sum_reduced_group_vec4(value: wp.vec4, width: wp.int32, mask: wp.uint32) ->
     )
 
 
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    wp::spatial_vector result;
-    for (int component = 0; component < 6; ++component) {
-        result[component] = __shfl_sync(mask, value[component], source_lane, width);
-    }
-    return result;
-#else
-    return value;
-#endif
-"""
-)
-def _shuffle_reduced_spatial(
-    value: wp.spatial_vector,
-    source_lane: wp.int32,
-    width: wp.int32,
-    mask: wp.uint32,
-) -> wp.spatial_vector: ...
-
-
 @wp.kernel(enable_backward=False, module="reduced_impulse_response")
 def _compute_reduced_impulse_response_warp_kernel(
     bodies: BodyContainer,
@@ -1807,7 +1777,7 @@ def _compute_reduced_impulse_response_warp_kernel(
             data.deferred_wrench[child] = wp.spatial_vector()
         if lane < wp.int32(6):
             _compute_reduced_impulse_response_basis(bodies, joint, parent, child, lane)
-        _sync_reduced_group(group_mask)
+        sync_lane_mask(group_mask)
 
 
 @wp.kernel(enable_backward=False, module="reduced_kinematics")
@@ -1882,7 +1852,7 @@ def _compute_reduced_local_kinematics_warp_kernel(
             body_q_local[child] = child_transform
             body_q_com[child] = child_transform * body_x_com[child]
             index += tile_width
-        _sync_reduced_group(group_mask)
+        sync_lane_mask(group_mask)
 
 
 @wp.func
@@ -2079,7 +2049,7 @@ def _make_factor_reduced_warp_kernel(single_dof_only: bool, tile_width: int = 32
                     # (pre-reduction) entry here; its companion launch overwrites it.
                 reduced_inertia[child] = _pack_symmetric_mat66(inertia)
                 index += wp.int32(tile_width)
-            _sync_reduced_group(group_mask)
+            sync_lane_mask(group_mask)
 
     @wp.kernel(enable_backward=False, module=module, grid_stride=False)
     def _factor_reduced_warp_kernel(
@@ -2660,7 +2630,7 @@ def _finish_and_publish_reduced_warp_device(
                     new_body_q = parent_anchor * joint_transform * wp.transform_inverse(joint_x_c[joint])
                 body_q[child] = new_body_q
                 index += tile_width
-            _sync_reduced_group(group_mask)
+            sync_lane_mask(group_mask)
 
     for depth in range(max_depth + wp.int32(1)):
         index = articulation_depth_start[articulation, depth] + lane
@@ -2739,7 +2709,7 @@ def _finish_and_publish_reduced_warp_device(
                 bodies.position[slot] = origin + wp.quat_rotate(rotation, body_com[child])
                 bodies.orientation[slot] = rotation
             index += tile_width
-        _sync_reduced_group(group_mask)
+        sync_lane_mask(group_mask)
 
     if update_configuration:
         if lane == wp.int32(0):
@@ -2779,7 +2749,7 @@ def _finish_and_publish_reduced_warp_device(
                 body_q_local[child] = child_transform
                 body_q_com[child] = child_transform * body_x_com[child]
                 index += tile_width
-            _sync_reduced_group(group_mask)
+            sync_lane_mask(group_mask)
 
     for depth in range(max_depth + wp.int32(1)):
         index = articulation_depth_start[articulation, depth] + lane
@@ -2823,7 +2793,7 @@ def _finish_and_publish_reduced_warp_device(
             bodies.velocity[slot] = wp.spatial_top(com_twist)
             bodies.angular_velocity[slot] = omega
             index += tile_width
-        _sync_reduced_group(group_mask)
+        sync_lane_mask(group_mask)
 
     tree_start = articulation_depth_start[articulation, 0]
     tree_end = articulation_depth_start[articulation, max_depth + wp.int32(1)]
@@ -2857,7 +2827,7 @@ def _finish_and_publish_reduced_warp_device(
                 _boost_root_coordinates(
                     root_joint, joint_qd_start, joint_x_p, joint_s_publish, boost, joint_qd_local, joint_qd_public
                 )
-        _sync_reduced_group(group_mask)
+        sync_lane_mask(group_mask)
 
 
 @wp.kernel(enable_backward=False, module="reduced_publish", grid_stride=False)
@@ -3389,8 +3359,8 @@ def _make_advance_reduced_articulations_warp_ops(
             if active:
                 joint = articulation_depth_joint[index]
                 parent_lane = joint_parent_lane[joint]
-            parent_velocity = _shuffle_reduced_spatial(previous_velocity, parent_lane, tile_width, group_mask)
-            parent_coriolis = _shuffle_reduced_spatial(previous_coriolis, parent_lane, tile_width, group_mask)
+            parent_velocity = masked_shuffle_spatial(previous_velocity, parent_lane, tile_width, group_mask)
+            parent_coriolis = masked_shuffle_spatial(previous_coriolis, parent_lane, tile_width, group_mask)
             velocity = wp.spatial_vector()
             coriolis = wp.spatial_vector()
             if active:
@@ -3451,7 +3421,7 @@ def _make_advance_reduced_articulations_warp_ops(
                 body_bias[bias_slot] = bias
             previous_velocity = velocity
             previous_coriolis = coriolis
-            _sync_reduced_group(group_mask)
+            sync_lane_mask(group_mask)
 
         incoming_momentum = wp.vec3(0.0)
         if wp.static(include_coriolis and include_external):
@@ -3528,7 +3498,7 @@ def _make_advance_reduced_articulations_warp_ops(
                         propagated += joint_u_matrix[dof_start + wp.int32(column)] * d_inv_u[column]
                 body_work[body_slot] = propagated
                 index += tile_width
-            _sync_reduced_group(group_mask)
+            sync_lane_mask(group_mask)
 
         if use_dense:
             data = bodies.reduced
@@ -3556,7 +3526,7 @@ def _make_advance_reduced_articulations_warp_ops(
         local_dissipation = wp.float32(0.0)
         frame = wp.spatial_vector()
         if wp.static(include_coriolis and not include_external):
-            frame = _shuffle_reduced_spatial(_floating_root_frame(root_velocity), wp.int32(0), tile_width, group_mask)
+            frame = masked_shuffle_spatial(_floating_root_frame(root_velocity), wp.int32(0), tile_width, group_mask)
         for depth in range(max_depth + wp.int32(1)):
             index = articulation_depth_start[articulation, depth] + lane
             depth_end = articulation_depth_start[articulation, depth + wp.int32(1)]
@@ -3566,11 +3536,11 @@ def _make_advance_reduced_articulations_warp_ops(
             if active:
                 joint = articulation_depth_joint[index]
                 parent_lane = joint_parent_lane[joint]
-            parent_acceleration = _shuffle_reduced_spatial(previous_acceleration, parent_lane, tile_width, group_mask)
-            twist = _shuffle_reduced_spatial(previous_twist, parent_lane, tile_width, group_mask)
+            parent_acceleration = masked_shuffle_spatial(previous_acceleration, parent_lane, tile_width, group_mask)
+            twist = masked_shuffle_spatial(previous_twist, parent_lane, tile_width, group_mask)
             drift_rate = wp.spatial_vector()
             if wp.static(include_coriolis and not include_external):
-                drift_rate = _shuffle_reduced_spatial(previous_drift_rate, parent_lane, tile_width, group_mask)
+                drift_rate = masked_shuffle_spatial(previous_drift_rate, parent_lane, tile_width, group_mask)
             child_acceleration = wp.spatial_vector()
             if active:
                 child = joint_child[joint]
@@ -3635,7 +3605,7 @@ def _make_advance_reduced_articulations_warp_ops(
             previous_acceleration = child_acceleration
             previous_twist = twist
             previous_drift_rate = drift_rate
-            _sync_reduced_group(group_mask)
+            sync_lane_mask(group_mask)
 
         if wp.static(include_coriolis and not include_external):
             # Every lane sees the same group sums, so the branch is uniform per tree,

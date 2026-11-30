@@ -184,7 +184,7 @@ def get_average_and_soft_sweep(phase: str, *, soft_pd: bool, sleeping: bool, pat
     row-parallel prepare built.
     """
     from newton._src.solvers.phoenx.constraints import constraint_contact_solve as solve  # noqa: PLC0415
-    from newton._src.solvers.phoenx.constraints.contact_tgs_cooperative import shuffle_vec  # noqa: PLC0415
+    from newton._src.solvers.phoenx.helpers.lane_collectives import subgroup_shuffle_vec3  # noqa: PLC0415
     from newton._src.solvers.phoenx.mass_splitting.kernels import (  # noqa: PLC0415
         subgroup_average8_velocity,
         subgroup_broadcast8_velocity,
@@ -265,8 +265,8 @@ def get_average_and_soft_sweep(phase: str, *, soft_pd: bool, sleeping: bool, pat
                 w = bodies.angular_velocity[body]
             if count == 0:
                 return
-            v = shuffle_vec(v, 0, 8)
-            w = shuffle_vec(w, 0, 8)
+            v = subgroup_shuffle_vec3(v, 0, 8)
+            w = subgroup_shuffle_vec3(w, 0, 8)
         subgroup_broadcast8_velocity(copies, start, end, lane, v, w)
 
     return average_and_sweep

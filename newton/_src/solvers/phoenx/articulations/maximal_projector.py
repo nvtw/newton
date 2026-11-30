@@ -25,28 +25,19 @@ from newton._src.solvers.phoenx.constraints.constraint_joint import (
     _OFF_LA2_B1,
     _OFF_LA2_B2,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block, sync_lanes
 from newton._src.solvers.phoenx.simulation_kernels import _rotation_quaternion
 
 _TREE_WIDTH = 64
-
-_SYNC_WARP_CUDA = """__syncwarp();"""
-
-
-@wp.func_native(_SYNC_WARP_CUDA)
-def _sync_warp(): ...
-
-
-@wp.func_native("__syncthreads();")
-def _sync_tree(): ...
 
 
 @wp.func
 def _sync_tree_lanes(tree_width: wp.int32):
     """Synchronize the lanes of one tree: its warp when it fits one, else its block."""
     if tree_width <= wp.int32(32):
-        _sync_warp()
+        sync_lanes()
     else:
-        _sync_tree()
+        sync_block()
 
 
 @wp.func
@@ -411,7 +402,7 @@ def _project_tree_velocities(
 
     All lanes of the articulation block must call this together — the
     ``lane < body_count`` guards sit INSIDE the depth loops with the warp syncs
-    outside so every lane reaches every :func:`_sync_tree`.
+    outside so every lane reaches every :func:`sync_block`.
     """
     if lane < body_count:
         spatial_mass = _make_spatial_mass(data.body_mass[articulation, lane], data.body_inertia[articulation, lane])
@@ -420,7 +411,7 @@ def _project_tree_velocities(
         data.parent_articulated[articulation, lane] = wp.spatial_matrixf(0.0)
         data.parent_bias[articulation, lane] = wp.spatial_vectorf(0.0)
         data.inverse_d[articulation, lane] = wp.float32(0.0)
-    _sync_tree()
+    sync_block()
 
     current_depth = max_depth
     while current_depth >= wp.int32(0):
@@ -451,14 +442,14 @@ def _project_tree_velocities(
                 data.parent_bias[articulation, lane] = wp.transpose(joint_transform) @ (
                     projected_bias - projected @ offset
                 )
-        _sync_tree()
+        sync_block()
         current_depth -= wp.int32(1)
 
     if lane == wp.int32(0):
         data.velocity_out[articulation, lane] = _solve_spd6(
             data.articulated[articulation, lane], data.bias[articulation, lane]
         )
-    _sync_tree()
+    sync_block()
 
     current_depth = wp.int32(1)
     while current_depth <= max_depth:
@@ -472,7 +463,7 @@ def _project_tree_velocities(
                 data.bias[articulation, lane] - data.articulated[articulation, lane] @ base,
             )
             data.velocity_out[articulation, lane] = base + joint_velocity * joint_motion
-        _sync_tree()
+        sync_block()
         current_depth += wp.int32(1)
 
 
@@ -497,7 +488,7 @@ def _project_tree_reactions(
                 child_transform = _make_spatial_shift_transform(data.shift[articulation, child])
                 impulse += wp.transpose(child_transform) @ data.reaction[articulation, child]
             data.reaction[articulation, lane] = impulse
-        _sync_tree()
+        sync_block()
         current_depth -= wp.int32(1)
 
 
@@ -537,7 +528,7 @@ def _factor_tree_response(
             data.body_mass[articulation, lane], data.body_inertia[articulation, lane]
         )
         data.inverse_d[articulation, lane] = wp.float32(0.0)
-    _sync_tree()
+    sync_block()
 
     current_depth = max_depth
     while current_depth >= wp.int32(0):
@@ -558,7 +549,7 @@ def _factor_tree_response(
                 data.parent_articulated[articulation, lane] = _shift_congruence(
                     projected, data.shift[articulation, lane]
                 )
-        _sync_tree()
+        sync_block()
         current_depth -= wp.int32(1)
 
 
@@ -641,7 +632,7 @@ def _project_maximal_tree_positions_kernel(
 
     Each iteration runs gather -> tree solve -> pose apply entirely
     warp-locally (every body belongs to exactly one free-root tree), with
-    :func:`_sync_tree` between phases so iteration ``k+1`` reads the poses
+    :func:`sync_block` between phases so iteration ``k+1`` reads the poses
     written by iteration ``k``. The reaction recursion is skipped — the
     position path never publishes joint impulses.
     """
@@ -654,7 +645,7 @@ def _project_maximal_tree_positions_kernel(
     for _newton_iter in range(3):
         if lane < body_count:
             _gather_position_lane(joint_to_cid, constraints, bodies, data, articulation, lane)
-        _sync_tree()
+        sync_block()
         _project_tree_velocities(
             data,
             articulation,
@@ -664,7 +655,7 @@ def _project_maximal_tree_positions_kernel(
         )
         if lane < body_count:
             _apply_position_lane(bodies, data, articulation, lane)
-        _sync_tree()
+        sync_block()
 
 
 def find_full_coordinate_revolute_trees(model: Model) -> tuple[tuple[int, ...], ...]:

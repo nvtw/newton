@@ -43,11 +43,16 @@ from newton._src.solvers.phoenx.articulations.reduced_contact_block import (
     _CACHED_PAGE_COUNT,
     _MAX_ROWS,
     _store_point_row_effective_mass,
-    _sync_contact_group,
-    _sync_contact_warp,
 )
 from newton._src.solvers.phoenx.body import BodyContainer, DenseTreeData
 from newton._src.solvers.phoenx.constraints.contact_container import ContactContainer
+from newton._src.solvers.phoenx.helpers.lane_collectives import (
+    lane_ballot,
+    shuffle_lane_float,
+    shuffle_lane_int,
+    sync_lane_mask,
+    sync_lanes,
+)
 
 DENSE_DOF_BUCKETS = (16, 24, 32, 40, 48, 56, 64)
 """Compile-time DOF capacities of the dense backend; larger trees keep the articulated-body path."""
@@ -340,7 +345,7 @@ def dense_tree_solve(
                 )
             rhs[dof_start + k] = value / dense.factor[base + dense.dof_entry[dof_base + k + wp.int32(1)] - wp.int32(1)]
             index += width
-        _sync_contact_group(mask)
+        sync_lane_mask(mask)
     path_base = dense.template_path_start[template]
     for level in range(
         dense.template_depth_start[template], dense.template_depth_start[template + wp.int32(1)] - wp.int32(1)
@@ -356,7 +361,7 @@ def dense_tree_solve(
                 entry += wp.int32(1)
             solution[dof_start + i] = value / dense.factor[base + diagonal_entry]
             index += width
-        _sync_contact_group(mask)
+        sync_lane_mask(mask)
 
 
 @wp.kernel(enable_backward=False)
@@ -451,44 +456,6 @@ def _store_word(base: _shared_handle, index: wp.int32, value: wp.uint32): ...
 )
 def _warp_max_int(value: wp.int32) -> wp.int32:
     """Return the largest ``value`` among the lanes of the warp."""
-    ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, source);
-#else
-    return value;
-#endif
-"""
-)
-def _lane_float(value: wp.float32, source: wp.int32) -> wp.float32: ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, source);
-#else
-    return value;
-#endif
-"""
-)
-def _lane_int(value: wp.int32, source: wp.int32) -> wp.int32: ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return (int)__ballot_sync(0xffffffffu, value);
-#else
-    return value ? 1 : 0;
-#endif
-"""
-)
-def _warp_ballot(value: wp.bool) -> wp.int32:
-    """Return the mask of the lanes whose ``value`` is true."""
     ...
 
 
@@ -733,7 +700,7 @@ def make_dense_tree_ops(
         heights = (
             dense.template_height_start[template + wp.int32(1)] - wp.int32(1) - dense.template_height_start[template]
         )
-        _sync_contact_warp()
+        sync_lanes()
         return heights
 
     @wp.func
@@ -827,7 +794,7 @@ def make_dense_tree_ops(
             dof = lane + wp.int32(r * _LANES)
             if dof < n:
                 _store(shared, wp.int32(diagonal_base) + dof, diagonal[r])
-        _sync_contact_warp()
+        sync_lanes()
 
         # Composite spatial inertias: each lane sums its joints' subtrees in registers.
         for r in range(joint_rounds):
@@ -845,7 +812,7 @@ def make_dense_tree_ops(
                     )
                 for component in range(21):
                     inertia[r * 21 + component] = composite[component]
-        _sync_contact_warp()
+        sync_lanes()
         for r in range(joint_rounds):
             joint = lane + wp.int32(r * _LANES)
             if joint < joint_count:
@@ -855,7 +822,7 @@ def make_dense_tree_ops(
                         wp.int32(inertia_base) + wp.int32(_INERTIA_STRIDE) * joint + wp.int32(component),
                         inertia[r * 21 + component],
                     )
-        _sync_contact_warp()
+        sync_lanes()
 
         # CRBA in path layout: M[i, k] = S_k . (I_c(joint(i)) S_i) for the ancestors k of i.
         row = lane
@@ -885,7 +852,7 @@ def make_dense_tree_ops(
             _store(shared, wp.int32(diagonal_base) + row, value)
             _store(shared, diagonal_entry, value)
             row += wp.int32(_LANES)
-        _sync_contact_warp()
+        sync_lanes()
 
         # The composite inertias are spent: stage the factorization's tables over them.
         for chunk in range(0, cold_rounds, _STAGE_ROUNDS):
@@ -898,7 +865,7 @@ def make_dense_tree_ops(
                 word = lane + wp.int32((chunk + r) * _LANES)
                 if word < wp.int32(cold_words):
                     _store_word(shared, wp.int32(cold_target) + word, words[r])
-        _sync_contact_warp()
+        sync_lanes()
 
         # M = L^T L by height levels: lane (k, t) forms entry t of row k from the scaled
         # rows of k's descendants, H_kt - sum_i L_ik L_it, and scales it by L_kk, which it
@@ -923,7 +890,7 @@ def make_dense_tree_ops(
                     value = value / pivot
                 _store(shared, entry + t, value)
                 pair += wp.int32(_LANES)
-            _sync_contact_warp()
+            sync_lanes()
 
         if store:
             base = dense.factor_start[articulation]
@@ -955,7 +922,7 @@ def make_dense_tree_ops(
             entry = lane + wp.int32(r * _LANES)
             if entry < entry_count:
                 _store(shared, entry, values[r])
-        _sync_contact_warp()
+        sync_lanes()
 
     @wp.func
     def load_row(shared: _shared_handle, vector_base: wp.int32, n: wp.int32, row: wp.int32) -> wp.vec4:
@@ -1004,7 +971,7 @@ def make_dense_tree_ops(
             candidate = value0 * row0[1]
             if wp.static(two_rows):
                 candidate = wp.where(k >= wp.int32(_LANES), value1 * row1[1], candidate)
-            z = _lane_float(candidate, k & wp.int32(_LANES - 1))
+            z = shuffle_lane_float(candidate, k & wp.int32(_LANES - 1))
             factor0 = wp.where(((mask >> lane) & wp.int32(1)) != wp.int32(0), factor0, wp.float32(0.0))
             value0 = wp.where(lane == k, z, value0 - factor0 * z)
             if wp.static(two_rows):
@@ -1015,7 +982,7 @@ def make_dense_tree_ops(
         store_row(shared, vector_base, n, lane, value0)
         if wp.static(two_rows):
             store_row(shared, vector_base, n, lane + wp.int32(_LANES), value1)
-        _sync_contact_warp()
+        sync_lanes()
 
     @wp.func
     def solve_lower(shared: _shared_handle, vector_base: wp.int32, n: wp.int32, lane: wp.int32):
@@ -1049,7 +1016,7 @@ def make_dense_tree_ops(
             if wp.static(two_rows):
                 value1 = wp.where(depth1 == level, value1 * row1[1], value1)
                 _store(shared, slot1, value1)
-            _sync_contact_warp()
+            sync_lanes()
             # Rows at or above this level reread an entry of their own and leave their value.
             index0 = entry0 + wp.min(level, wp.max(depth0, wp.int32(0)))
             reduced0 = value0 - _load(shared, index0) * _load(
@@ -1313,21 +1280,21 @@ def _make_dense_link_response_kernel(
                 data.impulse_response[link, 3] = response3
                 data.impulse_response[link, 4] = response4
                 data.impulse_response[link, 5] = response5
-            _sync_contact_warp()
-            holding = _warp_ballot(member and path_length > wp.int32(0) and wp.length_sq(wrench) > wp.float32(0.0))
+            sync_lanes()
+            holding = lane_ballot(member and path_length > wp.int32(0) and wp.length_sq(wrench) > wp.float32(0.0))
             while holding != wp.int32(0):
                 joint = _lowest_lane(holding)
                 holding = holding & (holding - wp.int32(1))
                 w = wp.spatial_vector(
-                    _lane_float(wrench[0], joint),
-                    _lane_float(wrench[1], joint),
-                    _lane_float(wrench[2], joint),
-                    _lane_float(wrench[3], joint),
-                    _lane_float(wrench[4], joint),
-                    _lane_float(wrench[5], joint),
+                    shuffle_lane_float(wrench[0], joint),
+                    shuffle_lane_float(wrench[1], joint),
+                    shuffle_lane_float(wrench[2], joint),
+                    shuffle_lane_float(wrench[3], joint),
+                    shuffle_lane_float(wrench[4], joint),
+                    shuffle_lane_float(wrench[5], joint),
                 )
-                entry_start = _lane_int(path_entry, joint)
-                length = _lane_int(path_length, joint)
+                entry_start = shuffle_lane_int(path_entry, joint)
+                length = shuffle_lane_int(path_length, joint)
                 z_joint = wp.int32(z_base) + (joint - group_start) * wp.int32(link_stride)
                 position = lane
                 while position < length:
@@ -1337,7 +1304,7 @@ def _make_dense_link_response_kernel(
                     )
                     position += wp.int32(_LANES)
             # The next group's paths take the same words.
-            _sync_contact_warp()
+            sync_lanes()
         k = lane
         while k < n:
             data.deferred_rate[dof_start + k] = _load(shared, wp.int32(rate_base) + k)
@@ -1498,7 +1465,7 @@ def _make_dense_contact_rows_kernel(max_dofs: int, entry_capacity: int, patch_ro
             if dof <= n:
                 _store_int(shared, wp.int32(dof_entry_base) + dof, dof_entry[r])
                 _store_int(shared, wp.int32(desc_start_base) + dof, desc_start[r])
-        _sync_contact_warp()
+        sync_lanes()
 
         row = lane
         while row < row_count:

@@ -100,6 +100,13 @@ from newton._src.solvers.phoenx.helpers.data_packing import (
     reinterpret_float_as_int,
     reinterpret_int_as_float,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import (
+    lane_ballot,
+    masked_shuffle_spatial,
+    shuffle_lane_float,
+    sync_lane_mask,
+    sync_lanes,
+)
 from newton._src.solvers.phoenx.helpers.scan_and_sort import sort_variable_length_int64
 
 _POINTS_PER_PAGE = 32
@@ -1189,16 +1196,6 @@ def _gather_reduced_contact_blocks_kernel(
         point_offset = column_end
 
 
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    __syncwarp();
-#endif
-    """
-)
-def _sync_patch_gather_warp(): ...
-
-
 @wp.func
 def _gather_packed_patch_points(
     articulation: wp.int32,
@@ -1396,7 +1393,7 @@ def _gather_packed_patch_points(
                 global_point += lane_count
             point_offset = column_end
 
-    _sync_patch_gather_warp()
+    sync_lanes()
     if active and lane == wp.int32(0):
         point = wp.int32(0)
         column_ordinal = wp.int32(0)
@@ -1801,7 +1798,7 @@ def _finalize_reduced_contact_patch_rows_kernel(
         row_velocity[packed_articulation, scratch] = wp.dot(relative, t0)
         row_velocity[packed_articulation, scratch + wp.int32(1)] = wp.dot(relative, wp.cross(n, t0))
 
-    _sync_patch_gather_warp()
+    sync_lanes()
     if not first_in_column:
         return
 
@@ -2375,37 +2372,6 @@ def _make_build_packed_rows_ops(patch_rows: bool = False):
     )
 
 
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    __syncwarp(mask);
-#endif
-"""
-)
-def _sync_contact_group(mask: wp.uint32): ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    wp::spatial_vector result;
-    for (int component = 0; component < 6; ++component) {
-        result[component] = __shfl_sync(mask, value[component], source_lane, width);
-    }
-    return result;
-#else
-    return value;
-#endif
-"""
-)
-def _shuffle_contact_spatial(
-    value: wp.spatial_vector,
-    source_lane: wp.int32,
-    width: wp.int32,
-    mask: wp.uint32,
-) -> wp.spatial_vector: ...
-
-
 @functools.cache
 def _make_build_packed_patch_rows_warp_kernel():
     module = wp.get_module("reduced_contact_patch_rows_depth_warp")
@@ -2508,7 +2474,7 @@ def _make_build_packed_patch_rows_warp_kernel():
                                     data.joint_d_inv[dof_start + wp.int32(dof_row), dof_column] * projected[dof_column]
                                 )
                         propagated_wrench -= data.joint_u[dof_start + wp.int32(dof_row)] * reduced[dof_row]
-        _sync_contact_group(group_mask)
+        sync_lane_mask(group_mask)
 
         previous_delta = wp.spatial_vector()
         for depth in range(max_depth + wp.int32(1)):
@@ -2520,7 +2486,7 @@ def _make_build_packed_patch_rows_warp_kernel():
             if active:
                 joint = articulation_depth_joint[index]
                 parent_lane = joint_parent_lane[joint]
-            parent_delta = _shuffle_contact_spatial(previous_delta, parent_lane, tile_width, group_mask)
+            parent_delta = masked_shuffle_spatial(previous_delta, parent_lane, tile_width, group_mask)
             child_delta = wp.spatial_vector()
             if active:
                 child_delta = parent_delta
@@ -2539,7 +2505,7 @@ def _make_build_packed_patch_rows_warp_kernel():
                         packed_response[packed_row, dof_start] = response_value
                     child_delta += data.joint_s[dof_start] * response_value
                     previous_delta = child_delta
-                    _sync_contact_group(group_mask)
+                    sync_lane_mask(group_mask)
                     continue
                 rhs = _vec6(0.0)
                 generalized_delta = _vec6(0.0)
@@ -2564,7 +2530,7 @@ def _make_build_packed_patch_rows_warp_kernel():
                             packed_response[packed_row, dof] = response_value
                         child_delta += data.joint_s[dof] * response_value
             previous_delta = child_delta
-            _sync_contact_group(group_mask)
+            sync_lane_mask(group_mask)
 
     return _build_packed_patch_rows_warp_kernel
 
@@ -2644,62 +2610,6 @@ def _make_transpose_response_kernel():
 
 
 _transpose_generalized_contact_response_kernel = _make_transpose_response_kernel()
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    __syncwarp();
-#endif
-"""
-)
-def _sync_contact_warp(): ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, 0);
-#else
-    return value;
-#endif
-"""
-)
-def _broadcast_contact_scalar(value: wp.float32) -> wp.float32: ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    __syncthreads();
-#endif
-"""
-)
-def _sync_contact_block(): ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return (int)__ballot_sync(0xffffffffu, value);
-#else
-    return value ? 1 : 0;
-#endif
-"""
-)
-def _warp_ballot(value: wp.bool) -> wp.int32: ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, source);
-#else
-    return value;
-#endif
-"""
-)
-def _lane_contact_scalar(value: wp.float32, source: wp.int32) -> wp.float32: ...
 
 
 @wp.func
@@ -2990,9 +2900,9 @@ def _make_solve_generalized_contact_tile_ops(max_dofs: int):
                     lambda0 = cc_get_normal_lambda(cc, contact)
                     lambda1 = cc_get_tangent1_lambda(cc, contact)
                     lambda2 = cc_get_tangent2_lambda(cc, contact)
-                lambda0 = _broadcast_contact_scalar(lambda0)
-                lambda1 = _broadcast_contact_scalar(lambda1)
-                lambda2 = _broadcast_contact_scalar(lambda2)
+                lambda0 = shuffle_lane_float(lambda0, 0)
+                lambda1 = shuffle_lane_float(lambda1, 0)
+                lambda2 = shuffle_lane_float(lambda2, 0)
                 row = wp.int32(3) * point
                 packed_row = storage_page * wp.int32(_MAX_ROWS) + row
                 response0 = wp.tile_load(
@@ -3053,13 +2963,13 @@ def _make_solve_generalized_contact_tile_ops(max_dofs: int):
             impulse_coeff,
         )
         # Contacts between two links of the tree read their velocity from the rates.
-        internal = _warp_ballot(own_internal)
+        internal = lane_ballot(own_internal)
         for iteration in range(iterations):
             # Between the first and the last sweep, skip the points that are apart and carry no
             # normal impulse, as the fused sweep does; the last sweep projects every point.
             resting = wp.int32(0)
             if iteration > wp.int32(0) and iteration < iterations - wp.int32(1):
-                resting = _warp_ballot(
+                resting = lane_ballot(
                     own
                     and point_state.skip == wp.int32(0)
                     and point_state.bias > wp.float32(0.0)
@@ -3147,9 +3057,9 @@ def _make_solve_generalized_contact_tile_ops(max_dofs: int):
                     delta2 = solved.delta[2]
                     point_lam = solved.lam
 
-                delta0 = _lane_contact_scalar(delta0, point)
-                delta1 = _lane_contact_scalar(delta1, point)
-                delta2 = _lane_contact_scalar(delta2, point)
+                delta0 = shuffle_lane_float(delta0, point)
+                delta1 = shuffle_lane_float(delta1, point)
+                delta2 = shuffle_lane_float(delta2, point)
                 generalized_delta += delta0 * response0 + delta1 * response1 + delta2 * response2
         if own and point_state.skip == wp.int32(0):
             cc_set_normal_lambda(cc, own_contact, point_lam[0])
@@ -3159,7 +3069,7 @@ def _make_solve_generalized_contact_tile_ops(max_dofs: int):
         wp.tile_store(generalized_delta_out[articulation], generalized_delta)
         if not fuse_apply:
             return
-        _sync_contact_warp()
+        sync_lanes()
 
         for depth in range(max_depth + wp.int32(1)):
             index = articulation_depth_start[articulation, depth] + lane
@@ -3184,7 +3094,7 @@ def _make_solve_generalized_contact_tile_ops(max_dofs: int):
                 local_com_position = wp.transform_get_translation(data.body_q_com[child])
                 bodies.velocity[slot] += wp.spatial_top(delta) + wp.cross(delta_omega, local_com_position)
                 index += wp.int32(_BLOCK_DIM)
-            _sync_contact_warp()
+            sync_lanes()
 
     _solve_generalized_contact_tile_device.__annotations__["generalized_delta_out"] = wp.array2d[wp.float32]
     _solve_generalized_contact_tile_device = wp.func(
@@ -3246,7 +3156,7 @@ def _make_solve_generalized_contact_tile_ops(max_dofs: int):
                 row_velocity,
             )
         if refresh_velocity:
-            _sync_contact_warp()
+            sync_lanes()
         _solve_generalized_contact_tile_device(
             articulation,
             lane,
@@ -3533,7 +3443,7 @@ def _make_solve_patch_contact_tile_kernel(
                     offset=dof_start_articulation,
                     storage="register",
                 )
-                lambda_n = _broadcast_contact_scalar(lambda_n)
+                lambda_n = shuffle_lane_float(lambda_n, 0)
                 generalized_delta += response * lambda_n
 
             point = wp.int32(0)
@@ -3565,8 +3475,8 @@ def _make_solve_patch_contact_tile_kernel(
                     offset=dof_start_articulation,
                     storage="register",
                 )
-                lambda_t[0] = _broadcast_contact_scalar(lambda_t[0])
-                lambda_t[1] = _broadcast_contact_scalar(lambda_t[1])
+                lambda_t[0] = shuffle_lane_float(lambda_t[0], 0)
+                lambda_t[1] = shuffle_lane_float(lambda_t[1], 0)
                 generalized_delta += response1 * lambda_t[0]
                 generalized_delta += response2 * lambda_t[1]
                 column_ordinal += wp.int32(1)
@@ -3626,7 +3536,7 @@ def _make_solve_patch_contact_tile_kernel(
                     )
                     delta_n = normal_update[0]
                     normal_load[packed_articulation, point] = normal_update[1]
-                delta_n = _broadcast_contact_scalar(delta_n)
+                delta_n = shuffle_lane_float(delta_n, 0)
                 generalized_delta += response * delta_n
 
             point = wp.int32(0)
@@ -3709,8 +3619,8 @@ def _make_solve_patch_contact_tile_kernel(
                         use_bias,
                         sor_boost,
                     )
-                delta_t[0] = _broadcast_contact_scalar(delta_t[0])
-                delta_t[1] = _broadcast_contact_scalar(delta_t[1])
+                delta_t[0] = shuffle_lane_float(delta_t[0], 0)
+                delta_t[1] = shuffle_lane_float(delta_t[1], 0)
                 generalized_delta += response1 * delta_t[0]
                 generalized_delta += response2 * delta_t[1]
                 column_ordinal += wp.int32(1)
@@ -3718,7 +3628,7 @@ def _make_solve_patch_contact_tile_kernel(
                     point += wp.int32(1)
 
         wp.tile_store(generalized_delta_out[articulation], generalized_delta)
-        _sync_contact_warp()
+        sync_lanes()
 
         if wp.static(shuffle_apply):
             previous_delta = wp.spatial_vector()
@@ -3731,9 +3641,7 @@ def _make_solve_patch_contact_tile_kernel(
                 if active:
                     joint = articulation_depth_joint[index]
                     parent_lane = joint_parent_lane[joint]
-                parent_delta = _shuffle_contact_spatial(
-                    previous_delta, parent_lane, wp.int32(32), wp.uint32(4294967295)
-                )
+                parent_delta = masked_shuffle_spatial(previous_delta, parent_lane, wp.int32(32), wp.uint32(4294967295))
                 child_delta = wp.spatial_vector()
                 if active:
                     child_delta = parent_delta
@@ -3749,7 +3657,7 @@ def _make_solve_patch_contact_tile_kernel(
                     local_com_position = wp.transform_get_translation(data.body_q_com[child])
                     bodies.velocity[slot] += wp.spatial_top(child_delta) + wp.cross(delta_omega, local_com_position)
                 previous_delta = child_delta
-                _sync_contact_warp()
+                sync_lanes()
         else:
             for depth in range(max_depth + wp.int32(1)):
                 index = articulation_depth_start[articulation, depth] + lane
@@ -3774,7 +3682,7 @@ def _make_solve_patch_contact_tile_kernel(
                     local_com_position = wp.transform_get_translation(data.body_q_com[child])
                     bodies.velocity[slot] += wp.spatial_top(delta) + wp.cross(delta_omega, local_com_position)
                     index += wp.int32(_BLOCK_DIM)
-                _sync_contact_warp()
+                sync_lanes()
 
     if occupancy_bound:
         return wp.kernel(enable_backward=False, launch_bounds=(32, _PATCH_SOLVE_MIN_BLOCKS_PER_SM), module=module)(

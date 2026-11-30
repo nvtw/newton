@@ -15,10 +15,10 @@ from newton._src.solvers.phoenx.articulations.maximal_projector import (
     _shift_from_parent,
     _shift_to_parent,
     _solve_spd6,
-    _sync_tree,
     _sync_tree_lanes,
 )
 from newton._src.solvers.phoenx.body import BodyContainer
+from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 
 
 @wp.func
@@ -352,7 +352,7 @@ def _compute_maximal_contact_mobility_kernel(
         response.delassus_dirty[articulation] = wp.int32(1)
         response.mobility[articulation, lane] = _inverse_spd6(tree.articulated[articulation, lane])
         response.conditional_map[articulation, lane] = identity
-    _sync_tree()
+    sync_block()
 
     current_depth = wp.int32(1)
     while current_depth <= max_depth:
@@ -366,7 +366,7 @@ def _compute_maximal_contact_mobility_kernel(
             )
             response.conditional_map[articulation, lane] = mapping
             response.mobility[articulation, lane] = mobility
-        _sync_tree()
+        sync_block()
         current_depth += wp.int32(1)
 
 

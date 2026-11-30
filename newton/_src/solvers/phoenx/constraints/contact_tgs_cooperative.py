@@ -27,25 +27,8 @@ from newton._src.solvers.phoenx.constraints.contact_tgs import (
     get_solve_contact_tgs,
     record_impulse,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import subgroup_shuffle_float, subgroup_shuffle_vec3
 from newton._src.solvers.phoenx.helpers.math_helpers import apply_pair_velocity_impulse
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__)
-    unsigned int mask = (0xffffffffu >> (32 - width)) << (threadIdx.x & (32 - width));
-    return __shfl_sync(mask, value, source, width);
-#else
-    return value;
-#endif
-""")
-def shuffle(value: wp.float32, source: wp.int32, width: wp.int32) -> wp.float32: ...
-
-
-@wp.func
-def shuffle_vec(value: wp.vec3f, source: int, width: int):
-    return wp.vec3f(
-        shuffle(value[0], source, width), shuffle(value[1], source, width), shuffle(value[2], source, width)
-    )
 
 
 @functools.cache
@@ -97,12 +80,12 @@ def get_solve_rows_cooperative(
                     cached.bias = cc_get_bias(cc, k_load)
                 prior = cc_get_normal_lambda(cc, k_load)
             for source in range(wp.min(wp.static(lanes), size - base)):
-                normal = shuffle_vec(cached.normal, source, wp.static(lanes))
-                r0 = shuffle_vec(cached.r0, source, wp.static(lanes))
-                r1 = shuffle_vec(cached.r1, source, wp.static(lanes))
-                effective_mass = shuffle(cached.effective_mass, source, wp.static(lanes))
-                bias = shuffle(cached.bias, source, wp.static(lanes))
-                old = shuffle(prior, source, wp.static(lanes))
+                normal = subgroup_shuffle_vec3(cached.normal, source, wp.static(lanes))
+                r0 = subgroup_shuffle_vec3(cached.r0, source, wp.static(lanes))
+                r1 = subgroup_shuffle_vec3(cached.r1, source, wp.static(lanes))
+                effective_mass = subgroup_shuffle_float(cached.effective_mass, source, wp.static(lanes))
+                bias = subgroup_shuffle_float(cached.bias, source, wp.static(lanes))
+                old = subgroup_shuffle_float(prior, source, wp.static(lanes))
                 # Keep identical ordered arithmetic active across the subgroup;
                 # only lane zero writes impulses and the final body state.
                 if biased or bias <= 0.0:

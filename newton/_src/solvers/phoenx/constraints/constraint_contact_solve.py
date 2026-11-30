@@ -139,12 +139,12 @@ from newton._src.solvers.phoenx.constraints.contact_projection import (
     contact_project_velocity_update,
     contact_project_velocity_update_no_soft_pd,
 )
-from newton._src.solvers.phoenx.constraints.contact_tgs_cooperative import shuffle_vec
 from newton._src.solvers.phoenx.constraints.contact_warm_start import store_row_warm_start
 from newton._src.solvers.phoenx.contact_endpoints import (
     SHAPE_ENDPOINT_KIND_CLOTH_TRIANGLE,
     SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON,
 )
+from newton._src.solvers.phoenx.helpers.lane_collectives import subgroup_shuffle_vec3 as shuffle_vec
 from newton._src.solvers.phoenx.helpers.math_helpers import (
     apply_pair_spatial_impulse,
     apply_pair_velocity_impulse,
