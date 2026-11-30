@@ -320,7 +320,7 @@ class Example:
             solver_iterations=args.iterations,
             velocity_iterations=1,
             direct_joint_projection_passes=args.direct_joint_projection_passes,
-            parallel_contact_prepare=False,
+            parallel_contact_prepare=True,
             enable_body_pair_grouping=self.body_pair_grouping,
             contact_chunk_size=args.contact_chunk_size,
             mass_splitting=True,
