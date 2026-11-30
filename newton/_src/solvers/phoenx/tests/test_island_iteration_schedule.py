@@ -10,8 +10,10 @@ import warp as wp
 import newton
 from newton._src.solvers.phoenx.islands.iteration_schedule import (
     _MERGED_THREADS,
+    _count_small_island_steps,
     _index_colors,
     _key_island_order,
+    _merge_wide_islands,
     _merged_grid_sync,
     _sync_island_warps,
 )
@@ -78,6 +80,48 @@ class TestIslandIterationSchedule(unittest.TestCase):
         wp.utils.radix_sort_pairs(keys, order, len(roots), end_bit=color_capacity.bit_length())
         # Spans: island 4 -> 9, 1 -> 8, 3 -> 2, 0 -> 2 (ties keep their index order).
         np.testing.assert_array_equal(order.numpy()[:4], [4, 1, 3, 0])
+
+    def test_many_small_islands_join_the_merged_island(self):
+        """Merge every island once the small islands' color steps outnumber the parallel blocks' colors.
+
+        Islands share no body, so their colors swept together by the grid keep
+        each island's color order; the narrow ones only stay apart while the
+        blocks walk them in fewer rounds than the step has colors.
+        """
+        device = "cpu"
+        num_bodies = 6
+        # Roots 0, 2 and 4 own two columns each in colors 0 and 1; key 6 is the merged island.
+        keys = [0, 2, 4, 6, 0, 2, 4]
+        sizes = wp.array([2, 0, 2, 0, 2, 0, 1], dtype=int, device=device)
+        first_color = wp.array([0, 0, 0, 0, 0, 0, 0], dtype=int, device=device)
+        last_color = wp.array([1, 0, 1, 0, 1, 0, 1], dtype=int, device=device)
+        num_colors = wp.array([2], dtype=int, device=device)
+
+        def merge(parallel_islands):
+            small_steps = wp.zeros(1, dtype=int, device=device)
+            wp.launch(
+                _count_small_island_steps,
+                num_bodies,
+                [sizes, first_color, last_color, 4, small_steps],
+                device=device,
+            )
+            # Three islands of two colors each.
+            self.assertEqual(int(small_steps.numpy()[0]), 6)
+            merged = wp.array(keys, dtype=int, device=device)
+            wp.launch(
+                _merge_wide_islands,
+                len(keys),
+                [merged, sizes, first_color, last_color, num_bodies, 4, small_steps, num_colors, parallel_islands],
+                device=device,
+            )
+            return merged.numpy()
+
+        # Three blocks walk the six color steps in two rounds: no more than the two colors.
+        np.testing.assert_array_equal(merge(3), keys)
+        # Two blocks would need three rounds, so the grid sweeps every island.
+        np.testing.assert_array_equal(merge(2), [6] * len(keys))
+        # Per-body iteration requests keep the islands apart.
+        np.testing.assert_array_equal(merge(0), keys)
 
     @unittest.skipUnless(wp.is_cuda_available(), "Island iteration scheduling requires CUDA")
     def test_split_block_barriers_allow_several_blocks_per_sm(self):

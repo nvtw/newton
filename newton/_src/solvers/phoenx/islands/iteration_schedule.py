@@ -51,6 +51,7 @@ def _reset_roots(
     starts: wp.array[int],
     ends: wp.array[int],
     count: wp.array[int],
+    small_steps: wp.array[int],
 ):
     """Make every body its own root and clear the per-root island census.
 
@@ -67,6 +68,7 @@ def _reset_roots(
         starts[body] = 0
         ends[body] = 0
         count[0] = 0
+        small_steps[0] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -153,6 +155,25 @@ def _key_columns(
     slots[slot] = slot
 
 
+@wp.func
+def _is_wide(sizes: wp.array[int], first_color: wp.array[int], last_color: wp.array[int], key: int, merge_width: int):
+    return sizes[key] > merge_width * (last_color[key] - first_color[key] + 1)
+
+
+@wp.kernel(enable_backward=False)
+def _count_small_island_steps(
+    sizes: wp.array[int],
+    first_color: wp.array[int],
+    last_color: wp.array[int],
+    merge_width: int,
+    small_steps: wp.array[int],
+):
+    """Sum the color spans of the islands that stay small: the block color steps they need."""
+    root = wp.tid()
+    if sizes[root] > 0 and not _is_wide(sizes, first_color, last_color, root, merge_width):
+        wp.atomic_add(small_steps, 0, last_color[root] - first_color[root] + 1)
+
+
 @wp.kernel(enable_backward=False)
 def _merge_wide_islands(
     keys: wp.array[int],
@@ -161,15 +182,29 @@ def _merge_wide_islands(
     last_color: wp.array[int],
     num_bodies: int,
     merge_width: int,
+    small_steps: wp.array[int],
+    num_colors: wp.array[int],
+    parallel_islands: int,
 ):
     slot = wp.tid()
     key = keys[slot]
+    if key >= num_bodies:
+        return
     # An island whose colors are on average wider than one block's lanes needs
     # several block passes per color; narrower, deeper ones would only add grid
     # barriers. Wide islands join the shared key of the immovable pairs, which
     # may run in any color group: sorted by slot, they form one island whose
     # color runs span all of them.
-    if key < num_bodies and sizes[key] > merge_width * (last_color[key] - first_color[key] + 1):
+    #
+    # Small islands advance one block color step at a time, so the blocks
+    # walk their color steps in about ``small_steps / parallel_islands``
+    # rounds. Once that exceeds the colors of the whole step, which the
+    # merged island crosses with one grid-wide step each, every island joins
+    # it: islands share no body, so their c-th colors form one wide color
+    # and each keeps its color order.
+    if _is_wide(sizes, first_color, last_color, key, merge_width) or (
+        parallel_islands > 0 and small_steps[0] > parallel_islands * num_colors[0]
+    ):
         keys[slot] = num_bodies
 
 
@@ -561,6 +596,8 @@ class IslandIterationSchedule:
         self.starts = wp.empty_like(self.roots)
         self.ends = wp.empty_like(self.roots)
         self.count = wp.empty(1, dtype=int, device=device)
+        #: Color steps of the islands that stay small, against which all islands merge.
+        self.small_steps = wp.empty(1, dtype=int, device=device)
         self.sizes = wp.empty(num_bodies + 1, dtype=int, device=device)
         self.first_color = wp.empty_like(self.sizes)
         self.last_color = wp.empty_like(self.sizes)
@@ -588,7 +625,16 @@ class IslandIterationSchedule:
         wp.launch(
             _reset_roots,
             num_bodies + 1,
-            [self.entries, self.sizes, self.first_color, self.last_color, self.starts, self.ends, self.count],
+            [
+                self.entries,
+                self.sizes,
+                self.first_color,
+                self.last_color,
+                self.starts,
+                self.ends,
+                self.count,
+                self.small_steps,
+            ],
             device=world.device,
         )
         wp.launch(
@@ -626,10 +672,29 @@ class IslandIterationSchedule:
             ],
             device=world.device,
         )
+        # The merged island runs as many sweeps as its most demanding body, so
+        # small islands only join it when every island runs the same count.
+        parallel_islands = 0 if world.body_solver_iterations is not None else max(1, int(world.device.sm_count))
+        wp.launch(
+            _count_small_island_steps,
+            num_bodies,
+            [self.sizes, self.first_color, self.last_color, int(self.merge_width), self.small_steps],
+            device=world.device,
+        )
         wp.launch(
             _merge_wide_islands,
             capacity,
-            [self.keys, self.sizes, self.first_color, self.last_color, num_bodies, int(self.merge_width)],
+            [
+                self.keys,
+                self.sizes,
+                self.first_color,
+                self.last_color,
+                num_bodies,
+                int(self.merge_width),
+                self.small_steps,
+                partition.num_colors,
+                parallel_islands,
+            ],
             device=world.device,
         )
         if world.body_solver_iterations is not None:
