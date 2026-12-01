@@ -46,13 +46,17 @@ __all__ = [
     "_accumulate_temporal_contact_impulse_kernel",
     "_apply_joint_drive_control_kernel",
     "_apply_joint_forces_kernel",
+    "_body_unbalanced_wrench_kernel",
     "_contact_impulse_to_force_wrapper_kernel",
     "_export_body_qdd_kernel",
     "_export_body_state_kernel",
+    "_gather_body_parent_wrenches_kernel",
     "_import_body_state_kernel",
     "_init_phoenx_body_container_kernel",
     "_seed_kinematic_initial_pose_kernel",
+    "_snapshot_body_momentum_kernel",
     "_snapshot_pre_step_velocity_kernel",
+    "_subtract_body_contact_wrenches_kernel",
 ]
 
 
@@ -646,3 +650,132 @@ def _contact_impulse_to_force_wrapper_kernel(
             moment = -moment
             lever = cc_get_r1(cc, k)
     force_out[out_k] = wp.spatial_vector(f, wp.cross(lever, f) + moment)
+
+
+# ---------------------------------------------------------------------------
+# BODY_PARENT_F: incoming parent-joint wrenches from each body's momentum balance
+# ---------------------------------------------------------------------------
+
+
+@wp.func
+def _body_world_inertia(rotation: wp.quatf, inertia: wp.mat33f) -> wp.mat33f:
+    r = wp.quat_to_matrix(rotation)
+    return r * inertia * wp.transpose(r)
+
+
+@wp.kernel(enable_backward=False)
+def _snapshot_body_momentum_kernel(
+    bodies: BodyContainer,
+    body_mass: wp.array[wp.float32],
+    body_inertia: wp.array[wp.mat33f],
+    momentum: wp.array[wp.spatial_vector],
+):
+    """Store each body's linear momentum and angular momentum about its COM at the step start."""
+    body = wp.tid()
+    slot = body + 1
+    inertia = _body_world_inertia(bodies.orientation[slot], body_inertia[body])
+    momentum[body] = wp.spatial_vector(body_mass[body] * bodies.velocity[slot], inertia * bodies.angular_velocity[slot])
+
+
+@wp.kernel(enable_backward=False)
+def _body_unbalanced_wrench_kernel(
+    bodies: BodyContainer,
+    body_mass: wp.array[wp.float32],
+    body_inertia: wp.array[wp.mat33f],
+    momentum: wp.array[wp.spatial_vector],
+    body_f: wp.array[wp.spatial_vector],
+    gravity: wp.array[wp.vec3f],
+    inv_dt: wp.float32,
+    wrench: wp.array[wp.spatial_vector],
+):
+    """Momentum change per step less gravity and applied wrench: what contacts and joints supplied.
+
+    Linear part first, torque about the body's end-of-step COM second, world frame.
+    """
+    body = wp.tid()
+    slot = body + 1
+    mass = body_mass[body]
+    inertia = _body_world_inertia(bodies.orientation[slot], body_inertia[body])
+    start = momentum[body]
+    force = (mass * bodies.velocity[slot] - wp.spatial_top(start)) * inv_dt
+    torque = (inertia * bodies.angular_velocity[slot] - wp.spatial_bottom(start)) * inv_dt
+    if bodies.affected_by_gravity[slot] != 0:
+        force -= mass * gravity[bodies.world_id[slot]]
+    applied = body_f[body]
+    wrench[body] = wp.spatial_vector(force - wp.spatial_top(applied), torque - wp.spatial_bottom(applied))
+
+
+@wp.kernel(enable_backward=False)
+def _subtract_body_contact_wrenches_kernel(
+    rigid_contact_count: wp.array[wp.int32],
+    capacity: wp.int32,
+    cid_of_contact: wp.array[wp.int32],
+    cc: ContactContainer,
+    impulse_sum: wp.array[wp.vec3f],
+    moment_sum: wp.array[wp.vec3f],
+    idt: wp.float32,
+    sort_perm: wp.array[wp.int32],
+    has_perm: wp.int32,
+    shape0: wp.array[wp.int32],
+    shape1: wp.array[wp.int32],
+    sorted_shape0: wp.array[wp.int32],
+    shape_body: wp.array[wp.int32],
+    bodies: BodyContainer,
+    wrench: wp.array[wp.spatial_vector],
+):
+    """Remove each contact's step-average wrench from both of its bodies' unbalanced wrenches.
+
+    Uses the per-contact impulses that :func:`_contact_impulse_to_force_wrapper_kernel`
+    reports; the torque of a contact is taken about each body's end-of-step COM.
+    """
+    k = wp.tid()
+    if k >= _active_contact_count(rigid_contact_count, capacity) or cid_of_contact[k] < wp.int32(0):
+        return
+    impulse = impulse_sum[k] * idt
+    moment = moment_sum[k] * idt
+    newton_k = k
+    flipped = False
+    if has_perm != 0:
+        newton_k = sort_perm[k]
+        flipped = sorted_shape0[k] != shape0[newton_k]
+    slot0 = shape_body[shape0[newton_k]]
+    slot1 = shape_body[shape1[newton_k]]
+    if flipped:
+        temporary = slot0
+        slot0 = slot1
+        slot1 = temporary
+    # The container's impulse acts on its second body and its reaction on the first.
+    if slot1 > wp.int32(0):
+        wp.atomic_sub(wrench, slot1 - 1, wp.spatial_vector(impulse, wp.cross(cc_get_r1(cc, k), impulse) + moment))
+    if slot0 > wp.int32(0):
+        wp.atomic_sub(wrench, slot0 - 1, wp.spatial_vector(-impulse, -wp.cross(cc_get_r0(cc, k), impulse) - moment))
+
+
+@wp.kernel(enable_backward=False)
+def _gather_body_parent_wrenches_kernel(
+    articulation_start: wp.array[wp.int32],
+    articulation_end: wp.array[wp.int32],
+    joint_parent: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    bodies: BodyContainer,
+    wrench: wp.array[wp.spatial_vector],
+    body_parent_f: wp.array[wp.spatial_vector],
+):
+    """Walk each articulation from the leaves: a body's joint carries its own unbalanced wrench and its children's."""
+    articulation = wp.tid()
+    start = articulation_start[articulation]
+    end = articulation_end[articulation]
+    for reverse in range(end - start):
+        joint = end - 1 - reverse
+        child = joint_child[joint]
+        if child < 0:
+            continue
+        carried = wrench[child]
+        body_parent_f[child] = carried
+        parent = joint_parent[joint]
+        if parent >= 0:
+            force = wp.spatial_top(carried)
+            lever = bodies.position[child + 1] - bodies.position[parent + 1]
+            wrench[parent] = wrench[parent] + wp.spatial_vector(
+                force, wp.spatial_bottom(carried) + wp.cross(lever, force)
+            )

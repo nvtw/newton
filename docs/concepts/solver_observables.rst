@@ -133,8 +133,9 @@ Standard observables
      - Incoming parent-joint wrenches on rigid bodies
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverFeatherstone`,
-       :class:`~newton.solvers.SolverSteel`, and
-       :class:`~newton.solvers.SolverXPBD`
+       :class:`~newton.solvers.SolverSteel`,
+       :class:`~newton.solvers.SolverXPBD`, and
+       :class:`~newton.solvers.SolverPhoenX`
    * - ``CONTACT_F`` / ``observables.contact_f``
      - Contact spatial forces in the row layout of the step's contacts
      - :class:`~newton.solvers.SolverMuJoCo`,
@@ -163,7 +164,10 @@ out. Like :class:`~newton.solvers.SolverMuJoCo`, it reconstructs the wrench from
 inertia, without joint armature, so a dynamic joint's projected wrench is its generalized load
 (``joint_f``, explicit passive spring and damping forces, and joint-space rows) less
 ``armature * qdd``. :class:`~newton.solvers.SolverFeatherstone` reports the start-of-step inverse
-dynamics at zero joint acceleration instead.
+dynamics at zero joint acceleration instead. :class:`~newton.solvers.SolverPhoenX`
+reports the step-average wrench from each body's momentum change, less gravity,
+``body_f`` and its contacts, with the same rigid-inertia convention; see its
+class documentation for the cases it leaves out.
 
 :class:`~newton.solvers.SolverSteel` reports only the linear part of each rigid
 contact force; the torque part is zero. Contacts without solved rows, such as rows

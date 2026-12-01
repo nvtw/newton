@@ -31,16 +31,20 @@ from newton._src.sim.shape_contact_pairs import _shape_contact_pair_count_for_ma
 from newton._src.solvers.phoenx.adapter_kernels import (
     _apply_joint_drive_control_kernel,
     _apply_joint_forces_kernel,
+    _body_unbalanced_wrench_kernel,
     _contact_impulse_to_force_wrapper_kernel,
     _export_body_qdd_kernel,
     _export_body_state_fd_kernel,
     _export_body_state_kernel,
+    _gather_body_parent_wrenches_kernel,
     _import_body_forces_kernel,
     _import_body_state_kernel,
     _init_phoenx_body_container_kernel,
     _seed_kinematic_initial_pose_kernel,
+    _snapshot_body_momentum_kernel,
     _snapshot_pre_step_pose_kernel,
     _snapshot_pre_step_velocity_kernel,
+    _subtract_body_contact_wrenches_kernel,
 )
 from newton._src.solvers.phoenx.articulations.block_joint_system import BlockJointSystem, MixedJointSystem
 from newton._src.solvers.phoenx.articulations.dense_substep import DenseSubstep, dense_substep_blockers
@@ -397,9 +401,11 @@ class SolverPhoenX(SolverBase):
         supported for moving surfaces.
 
     Observables:
-        Request :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` or
-        :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_QDD` with
-        :meth:`observables` and pass the container to :meth:`step`.
+        Request :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F`,
+        :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_QDD` or
+        :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F` with
+        :meth:`observables` and pass the container to :meth:`step`. Each is
+        computed only on the steps that request it.
 
         ``contact_f`` holds rigid contact wrenches on body0 in the collision
         pipeline's contact order. Temporal forces (``solver_scheme="tgs"``) are
@@ -415,9 +421,31 @@ class SolverPhoenX(SolverBase):
         ``body_qdd`` is the finite difference of each body's world-frame
         center-of-mass velocity over the outer step, ``(qd_out - qd_in) / dt``,
         so it includes impulses divided by ``dt``.
+
+        ``body_parent_f`` is the wrench the parent applies to each body through
+        its articulation joint, averaged over the outer step: linear force [N]
+        first, torque [N·m] about the body's end-of-step center of mass second,
+        world frame. It follows from each body's momentum change over the step,
+        less gravity, :attr:`~newton.State.body_f` and the step-average contact
+        wrenches that ``contact_f`` reports, plus the wrenches its child joints
+        carry. Joint drives, limits, joint friction, ``joint_f``, mimic rows and
+        joint equalities act across their joint and are part of its wrench; body
+        damping is too. Like :class:`~newton.solvers.SolverMuJoCo`, the
+        reconstruction uses the bodies' rigid mass and inertia without joint
+        armature. Bodies outside every articulation report zero. Loop-closing
+        joints are not separated: their reaction on a body is reported as part
+        of that body's parent-joint wrench. Contact wrenches are summed with
+        atomics, so the values are not bitwise deterministic. Not available with
+        ``solver_scheme="tgs"``.
     """
 
-    SUPPORTED_OBSERVABLES = frozenset({SolverBase.ObservableKind.CONTACT_F, SolverBase.ObservableKind.BODY_QDD})
+    SUPPORTED_OBSERVABLES = frozenset(
+        {
+            SolverBase.ObservableKind.CONTACT_F,
+            SolverBase.ObservableKind.BODY_QDD,
+            SolverBase.ObservableKind.BODY_PARENT_F,
+        }
+    )
 
     supports_penetration_free = True
 
@@ -1082,6 +1110,9 @@ class SolverPhoenX(SolverBase):
         # Always allocated; the FD launch runs only when BODY_QDD is requested.
         self._qdd_vel_prev = wp.zeros(max(1, n_newton_bodies), dtype=wp.vec3f, device=self.device)
         self._qdd_omega_prev = wp.zeros(max(1, n_newton_bodies), dtype=wp.vec3f, device=self.device)
+        # body_parent_f buffers: start-of-step momenta and per-body unbalanced wrenches.
+        self._parent_f_momentum = wp.zeros(max(1, n_newton_bodies), dtype=wp.spatial_vector, device=self.device)
+        self._parent_f_wrench = wp.zeros(max(1, n_newton_bodies), dtype=wp.spatial_vector, device=self.device)
 
         # Identity orientation everywhere so the first _update_inertia is well-defined.
         self.bodies.orientation.assign(np.tile([0.0, 0.0, 0.0, 1.0], (num_bodies_phoenx, 1)).astype(np.float32))
@@ -2238,6 +2269,11 @@ class SolverPhoenX(SolverBase):
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
             else None
         )
+        body_parent_f = (
+            observables.body_parent_f
+            if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
+            else None
+        )
         if control is None:
             # Alias Model per-DOF arrays (no clone). Matches XPBD/Featherstone.
             control = self.model.control(clone_variables=False)
@@ -2309,6 +2345,14 @@ class SolverPhoenX(SolverBase):
         # body_qdd readout: snapshot pre-step velocity so FD covers the outer dt.
         if body_qdd is not None:
             self._snapshot_pre_step_velocity()
+        if body_parent_f is not None and self.model.body_count:
+            wp.launch(
+                _snapshot_body_momentum_kernel,
+                dim=int(self.model.body_count),
+                inputs=[self.bodies, self.model.body_mass, self.model.body_inertia],
+                outputs=[self._parent_f_momentum],
+                device=self.device,
+            )
 
         # When sleeping is enabled, hand the broad-phase per-shape AABB
         # arrays to the world so it can compute body diagonals for the
@@ -2328,7 +2372,7 @@ class SolverPhoenX(SolverBase):
         if penetration_free is not None:
             self.world._penetration_free.check_reference(penetration_free, state_in.body_q, self.world.bodies)
 
-        record_forces = contacts is not None and contact_f is not None
+        record_forces = contacts is not None and (contact_f is not None or body_parent_f is not None)
         if self.solver_scheme == "tgs":
             self.world._temporal_contact_state.record_wrenches = int(record_forces)
         else:
@@ -2358,6 +2402,8 @@ class SolverPhoenX(SolverBase):
             self._export_body_qdd(body_qdd, dt=float(dt))
         if contact_f is not None:
             self._write_contact_forces(contacts, contact_f)
+        if body_parent_f is not None:
+            self._write_body_parent_wrenches(contacts, state_in.body_f, body_parent_f, float(dt))
         # Reduced coordinates are authoritative; maximal mode reconstructs them by IK.
         if self._reduced_articulation is not None:
             self._reduced_articulation.export_step(state_out)
@@ -2516,6 +2562,85 @@ class SolverPhoenX(SolverBase):
         if flags & int(ModelFlags.SHAPE_PROPERTIES):
             if self.model.shape_material_mu is not None and self.model.shape_count > 0:
                 self._install_shape_materials()
+
+    @property
+    def supported_observables(self) -> frozenset[str]:
+        """Observable kinds this configuration supports; see the class docstring."""
+        if self.solver_scheme == "tgs":
+            return self.SUPPORTED_OBSERVABLES - {SolverBase.ObservableKind.BODY_PARENT_F}
+        return self.SUPPORTED_OBSERVABLES
+
+    def _write_body_parent_wrenches(
+        self, contacts: Contacts | None, body_f: wp.array, out: wp.array[wp.spatial_vector], dt: float
+    ) -> None:
+        """Write the step-average incoming joint wrenches into ``out`` (see the class docstring)."""
+        out.zero_()
+        model = self.model
+        if not model.body_count or not model.articulation_count or dt <= 0.0:
+            return
+        wrench = self._parent_f_wrench
+        wp.launch(
+            _body_unbalanced_wrench_kernel,
+            dim=int(model.body_count),
+            inputs=[
+                self.bodies,
+                model.body_mass,
+                model.body_inertia,
+                self._parent_f_momentum,
+                body_f,
+                self.world.gravity,
+                wp.float32(1.0 / dt),
+            ],
+            outputs=[wrench],
+            device=self.device,
+        )
+        if (
+            contacts is not None
+            and self._shape_body is not None
+            and contacts.rigid_contact_max > 0
+            and self.world._record_contact_impulses
+        ):
+            scratch = self.world._ingest_scratch
+            if scratch is not None and scratch.sort_perm is not None:
+                sort_perm, sorted_shape0, has_perm = scratch.sort_perm, scratch.sorted_shape0, 1
+            else:
+                sort_perm, sorted_shape0, has_perm = self._sort_perm_placeholder, contacts.rigid_contact_shape0, 0
+            wp.launch(
+                _subtract_body_contact_wrenches_kernel,
+                dim=int(contacts.rigid_contact_max),
+                inputs=[
+                    contacts.rigid_contact_count,
+                    wp.int32(contacts.rigid_contact_max),
+                    self.world._cid_of_contact_cur,
+                    self.world._contact_container,
+                    self.world._contact_impulse_sum,
+                    self.world._contact_moment_sum,
+                    wp.float32(1.0 / dt),
+                    sort_perm,
+                    wp.int32(has_perm),
+                    contacts.rigid_contact_shape0,
+                    contacts.rigid_contact_shape1,
+                    sorted_shape0,
+                    self._shape_body,
+                    self.bodies,
+                ],
+                outputs=[wrench],
+                device=self.device,
+            )
+        wp.launch(
+            _gather_body_parent_wrenches_kernel,
+            dim=int(model.articulation_count),
+            inputs=[
+                model.articulation_start,
+                model.articulation_end,
+                model.joint_parent,
+                model.joint_child,
+                self.bodies,
+                wrench,
+            ],
+            outputs=[out],
+            device=self.device,
+        )
 
     def _write_contact_forces(self, contacts: Contacts | None, force: wp.array) -> None:
         """Write the last step's contact wrenches into ``force`` (see the class docstring)."""
