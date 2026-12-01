@@ -47,6 +47,7 @@ from newton._src.solvers.phoenx.articulations.dense_substep import DenseSubstep,
 from newton._src.solvers.phoenx.articulations.direct_contact_gs import DirectContactRunSchedule
 from newton._src.solvers.phoenx.articulations.direct_contact_response import DirectContactResponse
 from newton._src.solvers.phoenx.articulations.direct_equality import DirectEqualitySystem, _drive_dof_masks
+from newton._src.solvers.phoenx.articulations.joint_coupling import MaximalJointCouplingSystem
 from newton._src.solvers.phoenx.articulations.maximal_contact_gs import MaximalContactRunSchedule
 from newton._src.solvers.phoenx.articulations.maximal_contact_response import MaximalContactResponse
 from newton._src.solvers.phoenx.articulations.maximal_projector import (
@@ -71,6 +72,7 @@ from newton._src.solvers.phoenx.dynamic import Dynamics
 from newton._src.solvers.phoenx.materials import CombineMode, Material, material_table_from_list
 from newton._src.solvers.phoenx.model_adapter import (
     JointInitArrays,
+    build_joint_coupling_rows,
     build_joint_init_arrays,
 )
 from newton._src.solvers.phoenx.simulation import PhoenXWorld
@@ -1115,6 +1117,17 @@ class SolverPhoenX(SolverBase):
             reserved_joints=reserved_joints,
         )
         num_joints = self._joint_constraints.num_joint_columns
+        joint_couplings = build_joint_coupling_rows(model)
+        if joint_couplings is not None:
+            if articulation_mode not in ("maximal", "reduced"):
+                raise NotImplementedError(
+                    "Mimic joints and joint equalities require joint_mode 'maximal_direct', 'maximal_pgs' or 'reduced'"
+                )
+            if solver_scheme != "soft" or temporal_iterations or float(sleeping_velocity_threshold) > 0.0:
+                raise NotImplementedError(
+                    "Mimic joints and joint equalities require solver_scheme='soft' without temporal_iterations "
+                    "or sleeping"
+                )
         num_particles = int(getattr(model, "particle_count", 0) or 0)
         num_cloth_triangles = int(getattr(model, "tri_count", 0) or 0)
         num_cloth_bending = int(getattr(model, "edge_count", 0) or 0)
@@ -1500,6 +1513,7 @@ class SolverPhoenX(SolverBase):
                         contact_friction_model=contact_friction_model,
                         backend=backend,
                         external_rigid_rows=external_rigid_rows,
+                        joint_couplings=joint_couplings,
                     )
 
                 def build_fused() -> ReducedPhoenXArticulation | None:
@@ -1543,6 +1557,12 @@ class SolverPhoenX(SolverBase):
                 if dynamic_capacity is not None and dynamic_capacity.body_count:
                     # Reserved rows are static until filled; runtime bodies need gravity and integration.
                     self.world._has_maximal_dynamic_bodies = True
+
+        maximal_couplings = (
+            joint_couplings if self._reduced_articulation is None else self._reduced_articulation.maximal_coupling_rows
+        )
+        if maximal_couplings is not None:
+            self.world._joint_couplings = MaximalJointCouplingSystem(model, maximal_couplings)
 
         self._direct_equality_system: DirectEqualitySystem | None = None
         # The experimental maximal tree projector already owns structural tree

@@ -12,6 +12,7 @@ slot 0 is the static world anchor, so Newton body ``i`` maps to PhoenX slot
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import warp as wp
@@ -30,7 +31,9 @@ from newton._src.solvers.phoenx.constraints.constraint_joint import (
 )
 
 __all__ = [
+    "JointCouplingRows",
     "JointInitArrays",
+    "build_joint_coupling_rows",
     "build_joint_init_arrays",
 ]
 
@@ -561,3 +564,169 @@ def build_joint_init_arrays(
         num_drive_columns=int(drive_cid_np.size),
         has_velocity_limits=has_velocity_limits,
     )
+
+
+@dataclass(frozen=True)
+class JointCouplingRows:
+    """Host plan of the bilateral rows that couple two joint coordinates.
+
+    A mimic relationship (:attr:`~newton.Model.joint_mimic_joint`) adds one row per
+    follower DOF and a MuJoCo ``JOINT`` equality (``model.mujoco.equality_constraint_*``)
+    adds one row. Each row holds ``q_follower = p(q_leader)``, where ``p`` is the
+    mimic's ``offset + multiplier * q`` or the equality's quartic ``polycoef``
+    polynomial; an equality without a second joint holds ``q_follower = polycoef[0]``.
+    The solver reads the coefficients and the equalities' enabled flags from the
+    model on every step.
+
+    Rows are sorted by world, so one thread can sweep the rows of a world in order.
+    """
+
+    follower_joint: np.ndarray
+    """Follower joint per row."""
+    leader_joint: np.ndarray
+    """Leader joint per row, -1 for a row that fixes the follower coordinate."""
+    follower_dof: np.ndarray
+    """Follower DOF (``joint_qd`` index) per row."""
+    leader_dof: np.ndarray
+    """Leader DOF per row, -1 without a leader."""
+    follower_coord: np.ndarray
+    """Follower coordinate (``joint_q`` index) per row."""
+    leader_coord: np.ndarray
+    """Leader coordinate per row, -1 without a leader."""
+    equality: np.ndarray
+    """Source equality row, -1 for a mimic row."""
+    world: np.ndarray
+    """World of each row, -1 for the global world."""
+
+    @property
+    def count(self) -> int:
+        """Number of rows."""
+        return int(self.follower_joint.shape[0])
+
+    def subset(self, rows: np.ndarray) -> JointCouplingRows:
+        """Return the rows selected by the boolean mask or index array ``rows``, in order."""
+        return JointCouplingRows(
+            *(np.ascontiguousarray(getattr(self, name)[rows]) for name in self.__dataclass_fields__)
+        )
+
+
+def _equality_field(mujoco, name: str, count: int, default: int) -> np.ndarray:
+    values = getattr(mujoco, f"equality_constraint_{name}", None)
+    return values.numpy() if values is not None else np.full(count, default, dtype=np.int32)
+
+
+def build_joint_coupling_rows(model: newton.Model) -> JointCouplingRows | None:
+    """Collect the mimic and MuJoCo joint-equality rows of ``model``.
+
+    Args:
+        model: Finalized Newton model.
+
+    Returns:
+        The rows sorted by world, or ``None`` when the model couples no joint
+        coordinates.
+
+    Raises:
+        NotImplementedError: If a row names a joint whose coordinate and velocity
+            counts differ (BALL, FREE, DISTANCE, ROD), or an equality endpoint that
+            is not one DOF of its joint.
+    """
+    joint_count = int(model.joint_count)
+    if joint_count == 0:
+        return None
+
+    mimic = model.joint_mimic_joint.numpy() if model.joint_mimic_joint is not None else None
+    mujoco = getattr(model, "mujoco", None)
+    equality_count = int(getattr(mujoco, "equality_constraint_count", 0) or 0) if mujoco is not None else 0
+    has_equalities = equality_count > 0 and getattr(mujoco, "equality_constraint_type", None) is not None
+    if (mimic is None or not np.any(mimic >= 0)) and not has_equalities:
+        return None
+
+    joint_q_start = model.joint_q_start.numpy().astype(np.int64)
+    joint_qd_start = model.joint_qd_start.numpy().astype(np.int64)
+    joint_world = model.joint_world.numpy() if model.joint_world is not None else np.zeros(joint_count, np.int32)
+    q_count = np.diff(joint_q_start)
+    qd_count = np.diff(joint_qd_start)
+    joint_type = model.joint_type.numpy()
+    rows: list[tuple[int, int, int, int, int, int, int, int]] = []
+
+    def coordinate(joint: int, dof: int, label: str) -> int:
+        if q_count[joint] != qd_count[joint]:
+            raise NotImplementedError(
+                f"SolverPhoenX: {label} names joint {joint} ({newton.JointType(int(joint_type[joint])).name}), "
+                "whose coordinate and velocity counts differ; only REVOLUTE, PRISMATIC and D6 joints "
+                "can be coupled."
+            )
+        return int(joint_q_start[joint] + (dof - joint_qd_start[joint]))
+
+    if mimic is not None:
+        for follower in np.flatnonzero(mimic >= 0).tolist():
+            leader = int(mimic[follower])
+            label = f"mimic joint {follower}"
+            for offset in range(int(qd_count[follower])):
+                follower_dof = int(joint_qd_start[follower]) + offset
+                leader_dof = int(joint_qd_start[leader]) + offset
+                rows.append(
+                    (
+                        follower,
+                        leader,
+                        follower_dof,
+                        leader_dof,
+                        coordinate(follower, follower_dof, label),
+                        coordinate(leader, leader_dof, label),
+                        -1,
+                        int(joint_world[follower]),
+                    )
+                )
+
+    if has_equalities:
+        from newton._src.solvers.mujoco.enums import EqType  # noqa: PLC0415
+
+        eq_type = mujoco.equality_constraint_type.numpy()
+        joint1 = _equality_field(mujoco, "joint1", equality_count, -1)
+        joint2 = _equality_field(mujoco, "joint2", equality_count, -1)
+        joint1_dof = _equality_field(mujoco, "joint1_dof", equality_count, -1)
+        joint2_dof = _equality_field(mujoco, "joint2_dof", equality_count, -1)
+
+        def endpoint_dof(row: int, joint: int, selector: int, label: str) -> int:
+            if selector < 0:
+                if qd_count[joint] != 1:
+                    raise NotImplementedError(
+                        f"SolverPhoenX: {label} of equality_constraint row {row} names joint {joint} with "
+                        f"{int(qd_count[joint])} DOFs and no DOF selector."
+                    )
+                return int(joint_qd_start[joint])
+            if not joint_qd_start[joint] <= selector < joint_qd_start[joint + 1]:
+                raise NotImplementedError(
+                    f"SolverPhoenX: {label} of equality_constraint row {row} selects DOF {selector}, "
+                    f"which does not belong to joint {joint}."
+                )
+            return int(selector)
+
+        for row in np.flatnonzero(eq_type == int(EqType.JOINT)).tolist():
+            follower = int(joint1[row])
+            if follower < 0:
+                continue
+            leader = int(joint2[row])
+            label = f"equality_constraint row {row}"
+            follower_dof = endpoint_dof(row, follower, int(joint1_dof[row]), "joint1")
+            leader_dof = endpoint_dof(row, leader, int(joint2_dof[row]), "joint2") if leader >= 0 else -1
+            if leader_dof == follower_dof:
+                raise ValueError(f"SolverPhoenX: {label} couples DOF {follower_dof} to itself.")
+            rows.append(
+                (
+                    follower,
+                    leader,
+                    follower_dof,
+                    leader_dof,
+                    coordinate(follower, follower_dof, label),
+                    coordinate(leader, leader_dof, label) if leader >= 0 else -1,
+                    row,
+                    int(joint_world[follower]),
+                )
+            )
+
+    if not rows:
+        return None
+    table = np.asarray(rows, dtype=np.int32)
+    table = table[np.argsort(table[:, 7], kind="stable")]
+    return JointCouplingRows(*(np.ascontiguousarray(table[:, column]) for column in range(8)))

@@ -23,6 +23,7 @@ from newton._src.solvers.featherstone.kernels import (
 )
 from newton._src.solvers.phoenx.articulations.dense_tree import DenseTreeOperator, dense_tree_solve
 from newton._src.solvers.phoenx.articulations.direct_equality import drive_target_position
+from newton._src.solvers.phoenx.articulations.joint_coupling import ReducedJointCouplingSystem
 from newton._src.solvers.phoenx.articulations.reduced_contact import (
     flush_deferred_articulation,
     reduced_contact_iterate,
@@ -42,6 +43,7 @@ from newton._src.solvers.phoenx.body import (
 from newton._src.solvers.phoenx.constraints.constraint_contact import ContactColumnContainer, ContactViews
 from newton._src.solvers.phoenx.constraints.contact_container import ContactContainer
 from newton._src.solvers.phoenx.helpers.lane_collectives import masked_shuffle_spatial, sync_lane_mask
+from newton._src.solvers.phoenx.model_adapter import JointCouplingRows
 from newton._src.solvers.semi_implicit.kernels_body import joint_force
 
 _MAX_JOINT_DOF = 6
@@ -4728,6 +4730,7 @@ class ReducedPhoenXArticulation:
         contact_friction_model: str = "point",
         backend: str = "aba",
         external_rigid_rows: bool = False,
+        joint_couplings: JointCouplingRows | None = None,
     ):
         if backend not in ("aba", "dense"):
             raise ValueError(f"backend must be 'aba' or 'dense', got {backend!r}")
@@ -4851,6 +4854,12 @@ class ReducedPhoenXArticulation:
         self.body_is_reduced_np = body_is_reduced_np.astype(bool)
         self.tree_joint_mask_np = tree_joint_mask_np.astype(bool)
         self.loop_system = ReducedLoopSystem(model, self.body_is_reduced_np)
+        #: Mimic and joint-equality rows between joints of one tree; None without such rows.
+        self.coupling_system: ReducedJointCouplingSystem | None = None
+        #: Coupling rows between joints that no tree owns, for the maximal-coordinate solve.
+        self.maximal_coupling_rows: JointCouplingRows | None = joint_couplings
+        if joint_couplings is not None:
+            self._build_coupling_system(model, joint_couplings, body_articulation_np, joint_child)
         self.contact_block_system = ReducedContactBlockSystem(
             model,
             articulation_depth_start=self.system.advance_articulation_depth_start,
@@ -4878,6 +4887,7 @@ class ReducedPhoenXArticulation:
                 dense.has_fallback
                 or self.contact_block_system.requires_impulse_response
                 or bool(self.loop_system.joint_indices_np.size)
+                or self.coupling_system is not None
             )
             self.contact_block_system.dense_rows = dense
         # Fused substep of dense trees with private contacts, installed by the solver. A relax
@@ -4912,6 +4922,39 @@ class ReducedPhoenXArticulation:
             outputs=[bodies],
             device=model.device,
         )
+
+    def _build_coupling_system(
+        self,
+        model: Model,
+        rows: JointCouplingRows,
+        body_articulation: np.ndarray,
+        joint_child: np.ndarray,
+    ) -> None:
+        """Take the coupling rows between joints of one tree; leave rows between unowned joints."""
+        owned = self.tree_joint_mask_np
+        leader = rows.leader_joint
+        follower_owned = owned[rows.follower_joint]
+        leader_owned = np.where(leader >= 0, owned[np.maximum(leader, 0)], follower_owned)
+        if np.any(follower_owned != leader_owned):
+            row = int(np.flatnonzero(follower_owned != leader_owned)[0])
+            raise NotImplementedError(
+                f"SolverPhoenX: coupling row {row} joins joint {int(rows.follower_joint[row])} and joint "
+                f"{int(leader[row])}, of which only one belongs to a reduced articulation."
+            )
+        follower_tree = body_articulation[joint_child[rows.follower_joint] + 1]
+        leader_tree = np.where(leader >= 0, body_articulation[joint_child[np.maximum(leader, 0)] + 1], follower_tree)
+        split = follower_owned & (follower_tree != leader_tree)
+        if np.any(split):
+            row = int(np.flatnonzero(split)[0])
+            raise NotImplementedError(
+                f"SolverPhoenX: coupling row {row} joins joints of two reduced articulations; "
+                "reduced coupling rows must stay within one tree."
+            )
+        if np.any(follower_owned):
+            self.coupling_system = ReducedJointCouplingSystem(
+                model, rows.subset(follower_owned), follower_tree[follower_owned]
+            )
+        self.maximal_coupling_rows = rows.subset(~follower_owned) if np.any(~follower_owned) else None
 
     def invalidate_kinematics(self) -> None:
         """Force reconstruction after a model-property change."""
@@ -5381,6 +5424,16 @@ class ReducedPhoenXArticulation:
             )
             if world._reduced_contacts_active_this_step and self.contact_block_system.requires_impulse_response:
                 self._refresh_impulse_response()
+        if self.coupling_system is not None:
+            self.coupling_system.solve(
+                self.bodies,
+                self.state.joint_q,
+                idt,
+                world.sor_boost,
+                iterations,
+                use_bias=not relax,
+                warmstart=not relax,
+            )
         self.loop_system.solve(
             self.model,
             self.bodies,

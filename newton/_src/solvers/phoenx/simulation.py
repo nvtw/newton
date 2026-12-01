@@ -310,6 +310,7 @@ from newton._src.solvers.phoenx.temporal_contacts import (
 
 if TYPE_CHECKING:
     from newton._src.sim import Model, State
+    from newton._src.solvers.phoenx.articulations.joint_coupling import MaximalJointCouplingSystem
     from newton._src.solvers.phoenx.articulations.reduced import ReducedPhoenXArticulation
     from newton._src.solvers.phoenx.islands.iteration_schedule import IslandIterationSchedule
     from newton._src.solvers.phoenx.penetration_free import PhoenXPenetrationFree
@@ -869,6 +870,8 @@ class PhoenXWorld:
         self._contact_ingest_count = 0
         self._reduced_constraints_active_this_step = False
         self._has_reduced_loops = False
+        #: Mimic and joint-equality rows between maximal-coordinate joints; None without such rows.
+        self._joint_couplings: MaximalJointCouplingSystem | None = None
         self._partition_active_this_step = True
         self._has_maximal_dynamic_bodies = True
         self._joint_pgs_ownership_active = False
@@ -2110,7 +2113,7 @@ class PhoenXWorld:
             body_pair_grouping=self._enable_body_pair_grouping,
             contact_capacity=self._contact_container.impulses.shape[1],
         )
-        self._has_reduced_loops = articulation.loop_system.count > 0
+        self._has_reduced_loops = articulation.loop_system.count > 0 or articulation.coupling_system is not None
         # Contacts that move a body but touch no tree go to the regular solver, which the
         # reduced system's fallback would solve far slower.
         self._free_rigid_contacts_classic = bool(articulation.contact_block_system.free_rigid_pairs_possible)
@@ -3725,6 +3728,9 @@ class PhoenXWorld:
             if self.max_contact_columns > 0 and self._contact_cols.angular_impulse.shape[0] > 0:
                 # The rows start cold in each substep: one row per column converges in a sweep.
                 self._contact_cols.angular_impulse.zero_()
+            if self._joint_couplings is not None:
+                # The joint and contact sweeps that follow restore the joints the rows push.
+                self._joint_couplings.solve(self.bodies, idt, self.sor_boost, self.solver_iterations, relax=False)
             self._dispatcher.solve(idt)
             if self._restitution_targets is not None and self._contact_views is not None:
                 self._scatter_colored_contact_rows()
@@ -3774,6 +3780,10 @@ class PhoenXWorld:
                     split_dynamics=True,
                 )
             self._refresh_owned_relax_geometry(idt)
+            if self._joint_couplings is not None:
+                self._joint_couplings.solve(
+                    self.bodies, idt, self.sor_boost, self._active_velocity_iterations, relax=True
+                )
             self._dispatcher.relax(idt)
             if self._temporal_local_joints is not None:
                 self._temporal_local_joints.finish_temporal_iterations()

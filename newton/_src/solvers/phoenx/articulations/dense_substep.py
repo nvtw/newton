@@ -2555,6 +2555,8 @@ def dense_substep_blockers(articulation) -> list[str]:
         reasons.append("contacts within a tree that its block does not own")
     if articulation.loop_system.count:
         reasons.append("loop joints")
+    if articulation.coupling_system is not None:
+        reasons.append("mimic joints or joint equalities")
     if articulation.system.runtime_slots:
         reasons.append("runtime articulation slots")
     model = articulation.model

@@ -522,7 +522,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - |no|
      - |no|
      - |yes|
-     - |no|
+     - |yes| :sup:`24`
      - |no|
      - |no|
    * - Mimic joints
@@ -531,7 +531,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - |yes| :sup:`4`
      - |yes| :sup:`5`
      - |yes| :sup:`6`
-     - |no|
+     - |yes| :sup:`23`
      - |yes| :sup:`5`
      - |no|
    * - Particle-body attachments
@@ -565,6 +565,8 @@ motion; see :ref:`passive-joint-springs` for details.
 | :sup:`21` See :ref:`Particle-body attachments` for authoring and semantics. Attachments spanning two
   solvers are coupled by :class:`~newton.solvers.experimental.coupled.SolverCoupledADMM` instead.
 | :sup:`22` Steel enforces JOINT equalities between two REVOLUTE or PRISMATIC joints of one articulation, using their constant and linear ``polycoef`` terms, and CONNECT and WELD equalities through the loop joints the MJCF and USD importers convert them to. It rejects any other enabled equality row.
+| :sup:`23` PhoenX enforces each mimic relationship as one soft bilateral row per follower coordinate, with the stiff default spring and damping ratio of its other joint rows. ``joint_mode="reduced"`` solves rows between joints of one tree through the tree's articulated-body factor (REVOLUTE, PRISMATIC and D6 joints); ``"maximal_direct"`` and ``"maximal_pgs"`` apply them as body torques or forces across REVOLUTE and PRISMATIC joints before the joint sweeps, and reject other joint types. Coefficients are read every step. Rows that join a reduced and a maximal joint, sleeping, ``solver_scheme="tgs"`` and ``temporal_iterations`` are rejected.
+| :sup:`24` PhoenX enforces JOINT equalities like its mimic rows (:sup:`23`), using all five ``polycoef`` terms and the rows' enabled flags; a row without a second joint fixes the first joint's coordinate to ``polycoef[0]``. A DoF selector picks one DoF of a multi-DoF reduced joint. CONNECT and WELD equalities are enforced through the loop joints the MJCF and USD importers convert them to; other equality rows are ignored.
 
 .. _Particle-body attachments:
 
