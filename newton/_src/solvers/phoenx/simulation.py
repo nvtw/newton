@@ -2985,9 +2985,18 @@ class PhoenXWorld:
         """
         use_bias = self.temporal_iterations or iteration == self.max_solver_iterations - 1
         gate = {"skip_unless": self._sweep_changed} if after_idle_sweep and not use_bias else {}
-        direct.solve(use_bias=use_bias, **gate)
-        if not self._owned_contacts_resolve_bounds():
-            direct.resolve_bounded_drives(idt, use_bias=use_bias, **gate)
+
+        def project() -> None:
+            direct.solve(use_bias=use_bias, **gate)
+            if not self._owned_contacts_resolve_bounds():
+                direct.resolve_bounded_drives(idt, use_bias=use_bias, **gate)
+
+        if gate and getattr(direct, "_fused_projection", True) is None:
+            # Every launch of an idle sweep's projection returns at once, so
+            # one conditional node replaces them.
+            wp.capture_if(self._sweep_changed, on_true=project)
+        else:
+            project()
 
     def _owned_contacts_resolve_bounds(self) -> bool:
         """Whether each temporal sweep's owned contact pass tests the motor caps.
