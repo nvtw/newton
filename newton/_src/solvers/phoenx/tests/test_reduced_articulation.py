@@ -5321,7 +5321,8 @@ class TestReducedVelocityProductStep(unittest.TestCase):
         # by up to about 1% of the fastest one.
         np.testing.assert_allclose(_link_axial_spin(state), initial_spins, atol=1.0)
         momentum = _total_momentum(model, state)
-        np.testing.assert_allclose(momentum[:3], initial_momentum[:3], atol=1.0e-3)
+        # Float32 rounding moves the 10 kg m/s linear momentum by about 1e-4 of itself.
+        np.testing.assert_allclose(momentum[:3], initial_momentum[:3], atol=2.0e-4 * np.abs(initial_momentum[:3]).max())
         np.testing.assert_allclose(momentum[3:], initial_momentum[3:], atol=2.0e-3 * np.abs(initial_momentum[3:]).max())
 
     def test_tumbling_rope_from_articulation_rain_stays_finite_without_energy_gain(self):
