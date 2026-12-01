@@ -1001,6 +1001,45 @@ and contact sweeps one by one, delay the divergence (bounded to frame
 iterations than the block solve gives it; `maximal_direct` solves drives
 and loops in one exact system and stays stable.
 
+### Direct tree loop solve (2026-12-02)
+
+The loop rows are bilateral, so the soft block sweeps converge to the
+solution of `(A + g D) delta = -(v + b + g D lambda)` (`A` the tree's
+loop Delassus matrix, `D` its diagonal blocks, `g = c / m = 0.062` from the
+soft coefficients at the Nyquist clamp). One block of 32 lanes per tree
+now gathers the active rows, factors that system with a pivot-guarded
+Cholesky in global scratch and applies the summed impulse in one tree
+traversal; one thread per Delassus column assembles `A` in interleaved
+scratch copies. A regression test matches the solve against 4000 numpy
+sweeps; the 8-sweep kernel missed them by up to 75%.
+
+DR Legs reduced, 1024 worlds, RTX 3080 Laptop, 4 substeps x 8 iterations:
+
+| Step | ms/frame (best of 3) | Kernel |
+| --- | --- | --- |
+| row-space sweeps, 6 tiled colour assemblies | 198 | sweeps 15 ms x 8, assembly 1 ms x 48 |
+| one tiled assembly launch for all loops | - | 5.6 ms x 8 (no gain: tile barriers, not occupancy) |
+| per-column assembly, copy-major scratch | 88 | assembly 3.8 ms, direct 4.2 ms per call |
+| interleaved scratch copies, compacted rows | 47 | assembly 0.87 ms, direct 1.8 ms per call |
+
+`drlegs_check.py phoenx reduced` (8 worlds, walking, 5 s): the sweeps went
+non-finite (pelvis at 1.18 m at 2 s, NaN at 5 s); the direct solve stays
+finite with 1.4-2.3 mm loop gaps, but DR Legs still falls at about 3 s,
+like MuJoCo Warp and Steel. The contacts still follow the loops in one
+block pass per solve.
+
+Refuted or hazardous on this toolchain (Warp 1.20.0.dev20261117, CUDA 13.4):
+
+- `wp.tile_cholesky_inplace` / `tile_cholesky_solve_inplace` (mathdx or the
+  scalar fallback) and hand-written factors on `storage="shared"` tiles hung
+  the GPU whenever a lane-dependent loop sat between block barriers, even
+  with uniform trip counts. Plain `wp.launch` kernels with
+  `sync_block` and global scratch, as in `maximal_projector.py`, run.
+- An unguarded Cholesky went NaN within 1 s of DR Legs: rows the loop
+  blocks keep can still depend on other loops' rows (smallest eigenvalue
+  of `A + g D` 1e-10 of its largest), so pivots below 1e-5 of their row's
+  diagonal now keep a zero impulse, as the loop blocks' own factors do.
+
 ## Full-coordinate robots on a laptop GPU (2026-11-29)
 
 RTX 3080 Laptop, `maximal_direct`, 1024 worlds, 4 substeps x 8 iterations,

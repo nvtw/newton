@@ -131,6 +131,149 @@ def _wrench_about_origin(wrench: wp.spatial_vector, origin: wp.vec3f) -> wp.spat
 
 
 @wp.func
+def _clear_articulation_wrenches(bodies: BodyContainer, articulation: wp.int32):
+    """Zero the wrench and response scratch of one articulation's bodies."""
+    data = bodies.reduced
+    for joint in range(data.articulation_start[articulation], data.articulation_end[articulation]):
+        child = data.joint_child[joint]
+        data.body_work[child] = wp.spatial_vector()
+        data.body_acceleration[child] = wp.spatial_vector()
+
+
+@wp.func
+def _articulation_scratch_response(
+    bodies: BodyContainer,
+    articulation: wp.int32,
+    body_work: wp.array[wp.spatial_vector],
+    body_response: wp.array[wp.spatial_vector],
+    joint_work: wp.array[wp.float32],
+    joint_response: wp.array[wp.float32],
+    copies: wp.int32,
+    copy: wp.int32,
+):
+    """Solve an articulation's response to the negated origin wrenches seeded in ``body_work``.
+
+    Leaves the link responses in ``body_response`` and the joint responses in
+    ``joint_response``; one traversal answers any number of seeded wrenches. The scratch
+    holds ``copies`` interleaved copies: body ``b`` and dof ``d`` of ``copy`` sit at rows
+    ``b * copies + copy`` and ``d * copies + copy``.
+    """
+    data = bodies.reduced
+    start = data.articulation_start[articulation]
+    end = data.articulation_end[articulation]
+    for reverse in range(end - start):
+        joint = end - wp.int32(1) - reverse
+        parent = data.joint_parent[joint]
+        child = data.joint_child[joint]
+        dof_start = data.joint_qd_start[joint]
+        dof_end = data.joint_qd_start[joint + wp.int32(1)]
+        dof_count = dof_end - dof_start
+        p = body_work[child * copies + copy]
+        reduced_force = _vec6(0.0)
+        d_inv_u = _vec6(0.0)
+
+        for row in range(6):
+            if wp.int32(row) < dof_count:
+                dof = dof_start + wp.int32(row)
+                reduced_force[row] = -wp.dot(data.joint_s[dof], p)
+                joint_work[dof * copies + copy] = reduced_force[row]
+        for row in range(6):
+            if wp.int32(row) < dof_count:
+                for column in range(6):
+                    if wp.int32(column) < dof_count:
+                        d_inv_u[row] += data.joint_d_inv[dof_start + wp.int32(row), column] * reduced_force[column]
+
+        propagated = p
+        for column in range(6):
+            if wp.int32(column) < dof_count:
+                propagated += data.joint_u[dof_start + wp.int32(column)] * d_inv_u[column]
+        if parent >= wp.int32(0):
+            body_work[parent * copies + copy] = body_work[parent * copies + copy] + propagated
+
+    for joint in range(start, end):
+        parent = data.joint_parent[joint]
+        child = data.joint_child[joint]
+        dof_start = data.joint_qd_start[joint]
+        dof_end = data.joint_qd_start[joint + wp.int32(1)]
+        dof_count = dof_end - dof_start
+        parent_acceleration = wp.spatial_vector()
+        if parent >= wp.int32(0):
+            parent_acceleration = body_response[parent * copies + copy]
+
+        rhs = _vec6(0.0)
+        response = _vec6(0.0)
+        for row in range(6):
+            if wp.int32(row) < dof_count:
+                dof = dof_start + wp.int32(row)
+                rhs[row] = joint_work[dof * copies + copy] - wp.dot(data.joint_u[dof], parent_acceleration)
+        for row in range(6):
+            if wp.int32(row) < dof_count:
+                for column in range(6):
+                    if wp.int32(column) < dof_count:
+                        response[row] += data.joint_d_inv[dof_start + wp.int32(row), column] * rhs[column]
+
+        child_acceleration = parent_acceleration
+        for row in range(6):
+            if wp.int32(row) < dof_count:
+                dof = dof_start + wp.int32(row)
+                joint_response[dof * copies + copy] = response[row]
+                child_acceleration += data.joint_s[dof] * response[row]
+        body_response[child * copies + copy] = child_acceleration
+
+
+@wp.func
+def _articulation_seeded_wrench_response(bodies: BodyContainer, articulation: wp.int32):
+    """Solve :func:`_articulation_scratch_response` in the articulation's own scratch.
+
+    Leaves the link responses in ``body_acceleration`` and the joint responses in
+    ``generalized_response``.
+    """
+    data = bodies.reduced
+    _articulation_scratch_response(
+        bodies,
+        articulation,
+        data.body_work,
+        data.body_acceleration,
+        data.joint_work,
+        data.generalized_response,
+        wp.int32(1),
+        wp.int32(0),
+    )
+
+
+@wp.func
+def _apply_articulation_response(bodies: BodyContainer, articulation: wp.int32):
+    """Add :func:`_articulation_seeded_wrench_response`'s joint response to the velocities."""
+    data = bodies.reduced
+    start = data.articulation_start[articulation]
+    end = data.articulation_end[articulation]
+    for joint in range(start, end):
+        dof_start = data.joint_qd_start[joint]
+        dof_end = data.joint_qd_start[joint + wp.int32(1)]
+        for dof in range(dof_start, dof_end):
+            data.joint_qd[dof] += data.generalized_response[dof]
+
+    # Reconstruct every link twist because one impulse generally changes
+    # all descendants and ancestors in the articulation.
+    for joint in range(start, end):
+        parent = data.joint_parent[joint]
+        child = data.joint_child[joint]
+        twist = wp.spatial_vector()
+        if parent >= wp.int32(0):
+            twist = data.body_acceleration[parent]
+        dof_start = data.joint_qd_start[joint]
+        dof_end = data.joint_qd_start[joint + wp.int32(1)]
+        for dof in range(dof_start, dof_end):
+            twist += data.joint_s[dof] * data.joint_qd[dof]
+        data.body_acceleration[child] = twist
+        slot = child + wp.int32(1)
+        omega = wp.spatial_bottom(twist)
+        bodies.angular_velocity[slot] = omega
+        local_com_position = wp.transform_get_translation(data.body_q_com[child])
+        bodies.velocity[slot] = wp.spatial_top(twist) + wp.cross(omega, local_com_position)
+
+
+@wp.func
 def _articulation_pair_wrench_response(
     bodies: BodyContainer,
     body_slot0: wp.int32,
@@ -148,12 +291,7 @@ def _articulation_pair_wrench_response(
     origin = data.articulation_origin[articulation]
     local_wrench0 = _wrench_about_origin(wrench0, origin)
     local_wrench1 = _wrench_about_origin(wrench1, origin)
-    start = data.articulation_start[articulation]
-    end = data.articulation_end[articulation]
-    for joint in range(start, end):
-        child = data.joint_child[joint]
-        data.body_work[child] = wp.spatial_vector()
-        data.body_acceleration[child] = wp.spatial_vector()
+    _clear_articulation_wrenches(bodies, articulation)
 
     for side in range(2):
         body_slot = body_slot0
@@ -165,97 +303,15 @@ def _articulation_pair_wrench_response(
             target_body = body_slot - wp.int32(1)
             data.body_work[target_body] = data.body_work[target_body] - wrench
 
-    for reverse in range(end - start):
-        joint = end - wp.int32(1) - reverse
-        parent = data.joint_parent[joint]
-        child = data.joint_child[joint]
-        dof_start = data.joint_qd_start[joint]
-        dof_end = data.joint_qd_start[joint + wp.int32(1)]
-        dof_count = dof_end - dof_start
-        p = data.body_work[child]
-        reduced_force = _vec6(0.0)
-        d_inv_u = _vec6(0.0)
-
-        for row in range(6):
-            if wp.int32(row) < dof_count:
-                dof = dof_start + wp.int32(row)
-                reduced_force[row] = -wp.dot(data.joint_s[dof], p)
-                data.joint_work[dof] = reduced_force[row]
-        for row in range(6):
-            if wp.int32(row) < dof_count:
-                for column in range(6):
-                    if wp.int32(column) < dof_count:
-                        d_inv_u[row] += data.joint_d_inv[dof_start + wp.int32(row), column] * reduced_force[column]
-
-        propagated = p
-        for column in range(6):
-            if wp.int32(column) < dof_count:
-                propagated += data.joint_u[dof_start + wp.int32(column)] * d_inv_u[column]
-        if parent >= wp.int32(0):
-            data.body_work[parent] = data.body_work[parent] + propagated
-
-    for joint in range(start, end):
-        parent = data.joint_parent[joint]
-        child = data.joint_child[joint]
-        dof_start = data.joint_qd_start[joint]
-        dof_end = data.joint_qd_start[joint + wp.int32(1)]
-        dof_count = dof_end - dof_start
-        parent_acceleration = wp.spatial_vector()
-        if parent >= wp.int32(0):
-            parent_acceleration = data.body_acceleration[parent]
-
-        rhs = _vec6(0.0)
-        response = _vec6(0.0)
-        for row in range(6):
-            if wp.int32(row) < dof_count:
-                dof = dof_start + wp.int32(row)
-                rhs[row] = data.joint_work[dof] - wp.dot(data.joint_u[dof], parent_acceleration)
-        for row in range(6):
-            if wp.int32(row) < dof_count:
-                for column in range(6):
-                    if wp.int32(column) < dof_count:
-                        response[row] += data.joint_d_inv[dof_start + wp.int32(row), column] * rhs[column]
-
-        child_acceleration = parent_acceleration
-        for row in range(6):
-            if wp.int32(row) < dof_count:
-                dof = dof_start + wp.int32(row)
-                data.generalized_response[dof] = response[row]
-                child_acceleration += data.joint_s[dof] * response[row]
-        data.body_acceleration[child] = child_acceleration
+    _articulation_seeded_wrench_response(bodies, articulation)
 
     effective_inverse_mass = wp.float32(0.0)
     if body_slot0 >= wp.int32(0):
         effective_inverse_mass += wp.dot(local_wrench0, data.body_acceleration[body_slot0 - wp.int32(1)])
     if body_slot1 >= wp.int32(0):
         effective_inverse_mass += wp.dot(local_wrench1, data.body_acceleration[body_slot1 - wp.int32(1)])
-
     if apply:
-        for joint in range(start, end):
-            dof_start = data.joint_qd_start[joint]
-            dof_end = data.joint_qd_start[joint + wp.int32(1)]
-            for dof in range(dof_start, dof_end):
-                data.joint_qd[dof] += data.generalized_response[dof]
-
-        # Reconstruct every link twist because one impulse generally changes
-        # all descendants and ancestors in the articulation.
-        for joint in range(start, end):
-            parent = data.joint_parent[joint]
-            child = data.joint_child[joint]
-            twist = wp.spatial_vector()
-            if parent >= wp.int32(0):
-                twist = data.body_acceleration[parent]
-            dof_start = data.joint_qd_start[joint]
-            dof_end = data.joint_qd_start[joint + wp.int32(1)]
-            for dof in range(dof_start, dof_end):
-                twist += data.joint_s[dof] * data.joint_qd[dof]
-            data.body_acceleration[child] = twist
-            slot = child + wp.int32(1)
-            omega = wp.spatial_bottom(twist)
-            bodies.angular_velocity[slot] = omega
-            local_com_position = wp.transform_get_translation(data.body_q_com[child])
-            bodies.velocity[slot] = wp.spatial_top(twist) + wp.cross(omega, local_com_position)
-
+        _apply_articulation_response(bodies, articulation)
     return effective_inverse_mass
 
 

@@ -2987,6 +2987,112 @@ class TestReducedArticulation(unittest.TestCase):
                 self.assertTrue(np.all(np.isfinite(state0.joint_q.numpy())))
                 self.assertGreater(float(np.linalg.norm(state0.joint_q.numpy() - initial_q)), 0.05)
 
+    def test_tree_loop_solve_reaches_block_gauss_seidel_fixed_point(self):
+        device = wp.get_preferred_device()
+        if not device.is_cuda:
+            self.skipTest("reduced articulation tests require CUDA")
+
+        # Two coincident loop joints per four-bar make the loop Delassus matrix singular and
+        # its block sweeps converge slowly; the direct solve must still reach their limit.
+        model, _loop_joints = _make_four_bar_clusters(device, worlds=1, articulations_per_world=4, loop_copies=2)
+        state0 = model.state()
+        state1 = model.state()
+        qd = state0.joint_qd.numpy()
+        qd_start = model.joint_qd_start.numpy()
+        for articulation, joint in enumerate(model.articulation_start.numpy()[: model.articulation_count]):
+            qd[int(qd_start[joint]) : int(qd_start[joint]) + 3] = (0.7 + 0.1 * articulation, -0.4, 0.2)
+        state0.joint_qd.assign(qd)
+        newton.eval_fk(model, state0.joint_q, state0.joint_qd, state0)
+
+        solver = newton.solvers.SolverPhoenX(
+            model,
+            joint_mode="reduced",
+            substeps=1,
+            solver_iterations=4,
+            velocity_iterations=1,
+        )
+        loop_system = solver._reduced_articulation.loop_system
+        self.assertTrue(loop_system.contact_space)
+        self.assertEqual(loop_system.max_tree_loops, 2)
+        bodies = solver._reduced_articulation.bodies
+        joints = loop_system.loop_joint.numpy()
+        endpoints = (model.joint_parent.numpy()[joints] + 1, model.joint_child.numpy()[joints] + 1)
+
+        def row_velocities():
+            omega = bodies.angular_velocity.numpy()
+            twist = np.concatenate([bodies.velocity.numpy() - np.cross(omega, bodies.position.numpy()), omega], 1)
+            result = 0.0
+            for side, wrench in enumerate((loop_system.row_wrench0, loop_system.row_wrench1)):
+                side_twist = np.where((endpoints[side] > 0)[:, None], twist[endpoints[side]], 0.0)
+                result = result + np.einsum("lrk,lk->lr", wrench.numpy(), side_twist)
+            return result
+
+        captured = {}
+        solve = loop_system.solve
+
+        def recording_solve(*args, **kwargs):
+            if captured:
+                solve(*args, **kwargs)
+                return
+            captured["multiplier"] = loop_system.multiplier.numpy().copy()
+            captured["twists"] = (bodies.velocity.numpy().copy(), bodies.angular_velocity.numpy().copy())
+            solve(*args, **kwargs)
+            captured["after"] = row_velocities()
+            velocity, angular = captured["twists"]
+            current = (bodies.velocity.numpy().copy(), bodies.angular_velocity.numpy().copy())
+            bodies.velocity.assign(velocity)
+            bodies.angular_velocity.assign(angular)
+            captured["before"] = row_velocities()
+            bodies.velocity.assign(current[0])
+            bodies.angular_velocity.assign(current[1])
+            captured["warmstart"] = kwargs["warmstart"]
+            captured["bias"] = (
+                loop_system.row_bias.numpy() if kwargs["use_bias"] else 0.0 * loop_system.row_bias.numpy()
+            )
+
+        loop_system.solve = recording_solve
+        dt = 1.0 / 1000.0
+        solver.step(state0, state1, model.control(), None, dt)
+        self.assertTrue(captured["warmstart"])
+
+        # Soft coefficients of the rigid loop rows: omega is clamped to pi / dt.
+        omega_dt = np.pi
+        softness = 1.0 / (omega_dt * (2.0 + omega_dt))
+        counts = loop_system.row_count.numpy()
+        inverse = loop_system.inverse_mass.numpy()
+        coupling = loop_system.coupling.numpy()
+        multiplier = loop_system.multiplier.numpy()
+        tree_start = loop_system.tree_start.numpy()
+        tree_loops = loop_system.tree_loops.numpy()
+        stride = loop_system.max_tree_loops
+        for tree in range(loop_system.tree_count):
+            loops = tree_loops[tree_start[tree] : tree_start[tree + 1]]
+            rows = [(s, l, r) for s, l in enumerate(loops) for r in range(counts[l]) if inverse[l, r, r] != 0.0]
+            delassus = np.array([[coupling[lj * stride + si, ri, rj] for (_, lj, rj) in rows] for (si, _, ri) in rows])
+            blocks = [[i for i, row in enumerate(rows) if row[0] == s] for s in range(len(loops))]
+            diagonal = np.zeros_like(delassus)
+            for block in blocks:
+                diagonal[np.ix_(block, block)] = delassus[np.ix_(block, block)]
+
+            def gather(values, rows=rows):
+                return np.array([values[l, r] for (_, l, r) in rows], dtype=np.float64)
+
+            start = gather(captured["multiplier"])
+            bias = gather(captured["bias"])
+            velocity = gather(captured["before"]) + delassus @ start
+            reference = start.copy()
+            for sweep in range(4000):
+                for block in blocks if sweep % 2 == 0 else blocks[::-1]:
+                    step = -np.linalg.solve(delassus[np.ix_(block, block)], velocity[block] + bias[block])
+                    delta = (step - softness * reference[block]) / (1.0 + softness)
+                    reference[block] += delta
+                    velocity += delassus[:, block] @ delta
+            solved = gather(multiplier)
+            np.testing.assert_allclose(solved, reference, rtol=0.0, atol=2.0e-3 * np.max(np.abs(reference)))
+            # The bodies end where the sweeps would stop: no further sweep would move them.
+            residual = gather(captured["after"]) + bias + softness * diagonal @ solved
+            self.assertLess(float(np.max(np.abs(residual))), 2.0e-3 * float(np.max(np.abs(gather(captured["before"])))))
+
     def test_cached_impulse_response_matches_aba_under_graph_capture(self):
         device = wp.get_preferred_device()
         if not device.is_cuda:
