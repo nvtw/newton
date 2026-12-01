@@ -1200,6 +1200,14 @@ stores; a coalesced row layout would need every consumer changed.
 
 ## Kapla and bottle-bed follow-ups (2026-11-30)
 
+Merged warps per island block (bitwise identical): 6 instead of 4 slows the
+tower grid to 110-131 ms (base 98) and the bed to 54-59 ms (base 47-50); 2
+speeds the tower grid to 92.2 ms but slows the box grid from 12.8 to 13.5 ms.
+No count wins everywhere, so the split stays at 4. Replacing the contact tile
+index division and modulo by a shift and mask is unchanged (the compiler
+already does it). Kapla has no separated rows (0 of 249k), so dormant columns
+cannot reach it.
+
 Kapla runs its iterate as about 800 per-color launches per frame because
 overflow mass splitting with packed contact headers and rows and the
 endpoint-owner partitioner excludes the persistent island sweep. Switching
