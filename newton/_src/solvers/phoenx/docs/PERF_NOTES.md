@@ -1210,6 +1210,28 @@ to 52.3 ms, about 200 lines for 1%). `prepare_direct_equality_rows` (about
 575 us per launch on G1 with hands) is L1TEX bound by strided spatial-vector
 stores; a coalesced row layout would need every consumer changed.
 
+## Full-coordinate robots, round 9 (2026-12-01)
+
+RTX 3080 Laptop (power-braked), `maximal_direct`, 1024 worlds, captured
+frames, steady repeats; all changes bitwise on the 29-DOF G1 (G1 with hands,
+H1 and DR Legs hashes differ run to run).
+
+| Commit | Change | Effect |
+| --- | --- | --- |
+| `8c40b3f9d` | Direct rows stored local-major (`[structural, local]` indexing through transposed views) | Row preparation 978 -> 129 us per launch (eager G1 with hands); G1 with hands 56.1 -> 53.7, 29-DOF G1 38.4 -> 36.6 ms |
+| `8c1b7dfda` | One graph conditional on `_sweep_changed` replaces the idle sweep's gated right-hand side, solve, apply and bound-scan launches | 29-DOF G1 34.05 -> 33.6, G1 with hands 49.8 -> 49.1, H1 25.7 -> 25.4 ms |
+| `ff18db837` | Diagonal pass stores each row's endpoint responses; assembly reuses them | 29-DOF G1 33.8 -> 33.3, G1 with hands 49.3 -> 48.6, DR Legs 107.2 -> 105.7 ms |
+| `06f956e9e` | Assembly reads packed per-entry and per-row records (static endpoint incidence) instead of chasing joints | Assembly 623 -> 529 us; G1 with hands 48.8 -> 48.3, DR Legs 105.4 -> 104.4 ms |
+
+The local-major layout costs the per-body gather its same-joint adjacency
+(44 -> 109 us eager). Measured and not kept: sorting each body's incidences
+local-major (G1 with hands 49.7 -> 49.8 ms, changes the summation order);
+an incidence-ordered wrench copy written by the diagonal pass for the CUDA
+gathers (bitwise, but 29-DOF G1 33.1 -> 33.8, G1 with hands 48.5 -> 49.3 ms:
+the scattered copy stores cost more than the gather saves). Nsight on the
+assembly before the packed records: L1TEX-bound (80.8% pipe, 36% excess
+sectors), 2.77M entries for 1024 G1 with hands.
+
 ## Kapla and bottle-bed follow-ups (2026-11-30)
 
 Merged warps per island block (bitwise identical): 6 instead of 4 slows the
