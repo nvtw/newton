@@ -55,7 +55,7 @@ class TestDirectBodyWrenchDescriptors(unittest.TestCase):
             body_rows=np.array([row for rows in incidence for row in rows], dtype=np.int32),
             body_row_start=starts,
         )
-        descriptor = _build_body_row_wrench_descriptors(topology, structural, parent, child, 6)
+        descriptor = _build_body_row_wrench_descriptors(topology, structural, parent, child, len(structural))
         np.testing.assert_array_equal(descriptor[:, 0], topology.body_rows)
 
         rng = np.random.default_rng(614)
@@ -72,7 +72,7 @@ class TestDirectBodyWrenchDescriptors(unittest.TestCase):
             for row in rows:
                 joint = row_joint[row]
                 side = 0 if parent[joint] + 1 == body else 1
-                flat = structural[joint] * 6 + row_local[row]
+                flat = row_local[row] * len(structural) + structural[joint]
                 encoded = descriptor[starts[body] + rows.index(row), 1]
                 self.assertEqual(int(encoded), 2 * int(flat) + side)
                 value = (wrench0, wrench1)[side][structural[joint], row_local[row]]
@@ -92,8 +92,8 @@ class TestDirectBodyWrenchDescriptors(unittest.TestCase):
                 inputs=[
                     wp.array(starts, dtype=wp.int32, device="cpu"),
                     wp.array(descriptor, dtype=wp.vec2i, device="cpu"),
-                    wp.array(wrench0.reshape(-1, 6), dtype=wp.spatial_vector, device="cpu"),
-                    wp.array(wrench1.reshape(-1, 6), dtype=wp.spatial_vector, device="cpu"),
+                    wp.array(wrench0.transpose(1, 0, 2).reshape(-1, 6), dtype=wp.spatial_vector, device="cpu"),
+                    wp.array(wrench1.transpose(1, 0, 2).reshape(-1, 6), dtype=wp.spatial_vector, device="cpu"),
                     wp.array(delta, device="cpu"),
                     wp.array(scale, device="cpu"),
                     bodies,

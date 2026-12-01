@@ -97,9 +97,13 @@ def _build_body_row_wrench_descriptors(
     joint_to_structural: np.ndarray,
     joint_parent: np.ndarray,
     joint_child: np.ndarray,
-    row_width: int,
+    structural_count: int,
 ) -> np.ndarray:
-    """Cache endpoint addresses without changing body incidence order."""
+    """Cache endpoint addresses without changing body incidence order.
+
+    Row wrenches are stored local-major, so a row's flat address is
+    ``local * structural_count + structural``.
+    """
     rows = topology.body_rows
     joints = topology.row_joint[rows]
     bodies = np.repeat(
@@ -110,7 +114,7 @@ def _build_body_row_wrench_descriptors(
     child = joint_child[joints] + 1
     if not np.all((bodies == parent) | (bodies == child)):
         raise ValueError("Equality body incidence must reference a joint endpoint")
-    source = joint_to_structural[joints] * row_width + topology.row_local[rows]
+    source = topology.row_local[rows] * structural_count + joint_to_structural[joints]
     side = (bodies != parent).astype(np.int32)
     return np.column_stack((rows, source * 2 + side)).astype(np.int32)
 
@@ -2712,23 +2716,28 @@ class DirectEqualitySystem:
             joint_types[self.topology.joints], (int(JointType.REVOLUTE), int(JointType.PRISMATIC))
         )
         row_width = max(int(self.topology.row_local.max()) + 1, int(prepared_counts.max()))
-        row_shape = (structural_count, row_width)
-        self.row_wrench0 = wp.zeros(row_shape, dtype=wp.spatial_vector, device=device)
-        self.row_wrench1 = wp.zeros(row_shape, dtype=wp.spatial_vector, device=device)
-        self.row_bias = wp.zeros(row_shape, dtype=wp.float32, device=device)
+        # Rows are indexed ``[structural, local]`` but stored local-major, so
+        # the one-thread-per-joint preparation stores neighbouring joints'
+        # rows at neighbouring addresses instead of ``row_width`` apart.
+        storage_shape = (row_width, structural_count)
+        wrench0_storage = wp.zeros(storage_shape, dtype=wp.spatial_vector, device=device)
+        wrench1_storage = wp.zeros(storage_shape, dtype=wp.spatial_vector, device=device)
+        self.row_wrench0 = wrench0_storage.transpose()
+        self.row_wrench1 = wrench1_storage.transpose()
+        self.row_bias = wp.zeros(storage_shape, dtype=wp.float32, device=device).transpose()
         descriptor = _build_body_row_wrench_descriptors(
             self.topology,
             joint_to_structural,
             np.asarray(model.joint_parent.numpy(), dtype=np.int32),
             np.asarray(model.joint_child.numpy(), dtype=np.int32),
-            row_width,
+            structural_count,
         )
         self._body_row_wrench_descriptors = wp.array(descriptor, dtype=wp.vec2i, device=device)
-        self._apply_wrench0 = self.row_wrench0.flatten()
-        self._apply_wrench1 = self.row_wrench1.flatten()
-        self.row_error = wp.zeros(row_shape, dtype=wp.float32, device=device)
-        self.row_stiffness = wp.zeros(row_shape, dtype=wp.float32, device=device)
-        self.row_damping = wp.zeros(row_shape, dtype=wp.float32, device=device)
+        self._apply_wrench0 = wrench0_storage.flatten()
+        self._apply_wrench1 = wrench1_storage.flatten()
+        self.row_error = wp.zeros(storage_shape, dtype=wp.float32, device=device).transpose()
+        self.row_stiffness = wp.zeros(storage_shape, dtype=wp.float32, device=device).transpose()
+        self.row_damping = wp.zeros(storage_shape, dtype=wp.float32, device=device).transpose()
         row_direct_drive = np.zeros(row_count, dtype=bool)
         row_bounded_drive = np.zeros(row_count, dtype=bool)
         row_target_q = np.zeros(row_count, dtype=np.int32)
