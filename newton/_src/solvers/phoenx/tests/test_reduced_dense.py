@@ -25,19 +25,22 @@ def _require_cuda(test: unittest.TestCase) -> wp.Device:
     return device
 
 
-def _make_legged_fleet(device, *, worlds: int, gravity: float = -9.81) -> newton.Model:
-    """Floating trunk with two driven three-link legs standing on a ground plane, replicated."""
+def _make_legged_fleet(
+    device, *, worlds: int, gravity: float = -9.81, legs: int = 2, segments: int = 3
+) -> newton.Model:
+    """Floating trunk with driven ``segments``-link legs standing on a ground plane, replicated."""
     template = newton.ModelBuilder(gravity=(0.0, 0.0, gravity), up_axis=newton.Axis.Z)
     trunk = template.add_link(mass=6.0)
     template.add_shape_box(trunk, hx=0.2, hy=0.12, hz=0.08)
     joints = [template.add_joint_free(parent=-1, child=trunk)]
-    for side in (-1.0, 1.0):
+    for leg in range(legs):
         parent = trunk
-        offset = wp.vec3(0.0, 0.1 * side, -0.08)
-        for segment in range(3):
+        x = 0.0 if legs <= 2 else -0.15 + 0.3 * (leg // 2) / (legs // 2 - 1)
+        offset = wp.vec3(x, 0.1 * (-1.0 if leg % 2 == 0 else 1.0), -0.08)
+        for segment in range(segments):
             link = template.add_link(mass=0.8)
             template.add_shape_capsule(link, radius=0.03, half_height=0.08)
-            axis = newton.Axis.Y if segment != 1 else newton.Axis.X
+            axis = newton.Axis.Y if segment % 3 != 1 else newton.Axis.X
             joints.append(
                 template.add_joint_revolute(
                     parent=parent,
@@ -53,7 +56,8 @@ def _make_legged_fleet(device, *, worlds: int, gravity: float = -9.81) -> newton
             parent = link
             offset = wp.vec3(0.0, 0.0, -0.11)
     template.add_articulation(joints)
-    template.joint_q[2] = 0.75
+    # Each segment reaches 0.22 m below its joint; the feet start 1 cm above the ground.
+    template.joint_q[2] = 0.09 + 0.22 * segments
     template.add_ground_plane()
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity), up_axis=newton.Axis.Z)
     builder.replicate(template, world_count=worlds)
@@ -1091,6 +1095,41 @@ class TestReducedDenseBackend(unittest.TestCase):
         trunk_height = dense_body.reshape(model.articulation_count, -1, 7)[:, 0, 2]
         self.assertTrue(np.all(trunk_height > 0.3), trunk_height)
         np.testing.assert_allclose(dense_q, aba_q, rtol=0.0, atol=2.0e-3)
+
+    def test_fused_substep_runs_trees_beyond_a_warp_like_the_articulated_body_path_under_graph_capture(self):
+        """Four nine-link legs make 37 joints, which the fused substep runs on two warps."""
+        device = _require_cuda(self)
+        model = _make_legged_fleet(device, worlds=3, legs=4, segments=9)
+        self.assertGreater(int(model.articulation_end.numpy()[0] - model.articulation_start.numpy()[0]), 32)
+
+        def simulate(backend: str) -> tuple[np.ndarray, np.ndarray]:
+            solver = newton.solvers.SolverPhoenX(
+                model, joint_mode="reduced", reduced_backend=backend, substeps=2, solver_iterations=4
+            )
+            self.assertEqual(solver._reduced_articulation.fused_substep is not None, backend == "auto")
+            state0, state1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+            control = model.control()
+            control.joint_target_q.assign(model.joint_q)
+            contacts = model.contacts()
+            with wp.ScopedCapture(device=device) as capture:
+                for _ in range(2):
+                    model.collide(state0, contacts)
+                    solver.step(state0, state1, control, contacts, 1.0 / 60.0)
+                    state0, state1 = state1, state0
+            for _ in range(60):
+                wp.capture_launch(capture.graph)
+            return state0.joint_q.numpy(), state0.body_q.numpy()
+
+        fused_q, fused_body = simulate("auto")
+        repeat_q, _ = simulate("auto")
+        aba_q, _ = simulate("aba")
+        np.testing.assert_array_equal(fused_q, repeat_q)
+        self.assertTrue(np.all(np.isfinite(fused_q)))
+        # The trunks stand on their legs.
+        trunk_height = fused_body.reshape(model.articulation_count, -1, 7)[:, 0, 2]
+        self.assertTrue(np.all(trunk_height > 0.07 + 0.22 * 9), trunk_height)
+        np.testing.assert_allclose(fused_q, aba_q, rtol=0.0, atol=2.0e-3)
 
     def test_dense_backend_conserves_momentum_of_free_tree_under_graph_capture(self):
         """Without contacts or gravity, a spinning floating tree keeps its spatial momentum."""

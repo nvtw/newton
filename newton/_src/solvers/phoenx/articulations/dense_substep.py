@@ -16,9 +16,12 @@ per substep and dense bucket:
 * the relax kernel repeats the factorization at the integrated pose, solves
   the contacts without bias, and publishes the corrected velocities.
 
-Each lane owns one joint and its child body. Tree recurrences run by depth
-levels on shared memory, and subtree sums read the shared per-body values
-directly, so no pass chains global loads level after level.
+Each lane owns one joint and its child body. Trees of 33 to 64 joints run on
+two warps: thread ``t`` owns joint ``t`` in the per-joint phases, and the first
+warp alone factors, solves, and sweeps the contacts while the second waits.
+Tree recurrences run by depth levels on shared memory, and subtree sums read
+the shared per-body values directly, so no pass chains global loads level
+after level.
 
 Contacts are solved in contact space. Each lane owns one row ``r`` with
 Jacobian ``J_r``, and ``z_r = L^-T J_r^T`` is supported on the root path of the
@@ -128,6 +131,7 @@ from newton._src.solvers.phoenx.helpers.lane_collectives import (
     masked_shuffle_spatial,
     shuffle_lane_float,
     shuffle_lane_int,
+    sync_block,
     sync_lanes,
 )
 
@@ -172,6 +176,20 @@ def _warp_sum_int(value: wp.int32) -> wp.int32: ...
 """
 )
 def _warp_any(value: wp.bool) -> wp.bool: ...
+
+
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+    return __syncthreads_or(value) != 0;
+#else
+    return value;
+#endif
+"""
+)
+def _block_any(value: wp.bool) -> wp.bool:
+    """Return whether any thread of the block holds ``value``; also a block barrier."""
+    ...
 
 
 @wp.func_native(
@@ -534,7 +552,9 @@ def make_dense_substep_kernel(
 
     Args:
         max_dofs: DOF capacity of the bucket.
-        joint_capacity: Joint capacity of the bucket, at most one joint per lane.
+        joint_capacity: Joint capacity of the bucket, at most two warps of joints. Trees
+            beyond one warp's joints run on two warps: thread ``t`` owns joint ``t`` in the
+            per-joint phases, and the first warp alone factors, solves, and sweeps the contacts.
         entry_capacity: Factor entries of the bucket's largest template.
         path_capacity: Longest root-to-DOF path of the bucket's templates.
         subtree_capacity: Longest subtree list of the bucket's templates.
@@ -547,9 +567,16 @@ def make_dense_substep_kernel(
         forest: Run blocks that hold several trees: a floating-base tree first, if any,
             then trees on fixed roots. Frames stay about the first root's COM.
     """
+    warps = (joint_capacity + _LANES - 1) // _LANES
+    if warps > 2:
+        raise ValueError(f"the fused dense substep runs trees of at most {2 * _LANES} joints")
+    threads = _LANES * warps
+    # The per-joint phases synchronize every thread of the tree; the warp's own phases its lanes.
+    sync_tree = sync_lanes if warps == 1 else sync_block
     # Scratch after the factor's tables: the composite inertias while factoring, then the tree
-    # recurrences and the contact pages share one region; the rates and a solve vector follow.
-    tree_words = 3 * _MOTION_STRIDE * _LANES
+    # recurrences and the contact pages share one region; the rates and a solve vector follow,
+    # and with two warps the words that pass the warps' partial sums and broadcasts.
+    tree_words = 3 * _MOTION_STRIDE * threads
     # A chunk's rows: their vectors z by path position, the DOFs of those positions as bytes,
     # their start velocities, z . z, and the points' normal loads. Lane l forms rows l and
     # l + 32. The solve vector ends with a spare DOF that the padding of short paths addresses.
@@ -575,6 +602,10 @@ def make_dense_substep_kernel(
     row_cache_slots = (_POINTS_PER_PAGE + chunk_capacity - 1) // chunk_capacity
     qd_offset = max(tree_words, contact_words, _INERTIA_STRIDE * joint_capacity)
     scratch_words = qd_offset + 2 * max_dofs + 1 + external_dofs
+    # The broadcast words are loaded as float4 words.
+    broadcast_offset = 4 * ((scratch_words + 3) // 4)
+    if warps > 1:
+        scratch_words = broadcast_offset + 8
     ops = make_dense_tree_ops(max_dofs, joint_capacity, entry_capacity, subtree_capacity, scratch_words)
     layout = ops.layout
     shared_base = _make_shared_base(layout.size, layout.tables)
@@ -586,8 +617,8 @@ def make_dense_substep_kernel(
     # The link frames are formed before and after the recurrences on the three spatial arrays.
     pose_base = layout.scratch
     first_base = layout.scratch
-    second_base = first_base + _MOTION_STRIDE * _LANES
-    third_base = second_base + _MOTION_STRIDE * _LANES
+    second_base = first_base + _MOTION_STRIDE * threads
+    third_base = second_base + _MOTION_STRIDE * threads
     z_base = layout.scratch
     z_dof_byte = 4 * (z_base + row_words)
     start_velocity_base = z_base + row_words + byte_words
@@ -596,6 +627,7 @@ def make_dense_substep_kernel(
     gather = _gather_packed_patch_points if patch else _gather_packed_contact_points
     qd_base = layout.scratch + qd_offset
     rhs_base = qd_base + max_dofs
+    broadcast_base = layout.scratch + broadcast_offset
     motion_base = layout.motion
     dof_entry = layout.dof_entry
     path = layout.path
@@ -607,6 +639,80 @@ def make_dense_substep_kernel(
         f"_{int(patch)}_{int(relax)}_{int(external)}_{int(pairs)}_{int(forest)}_{int(coupled)}",
         dense_unroll(layout, joint_capacity),
     )
+
+    @wp.func
+    def broadcast_spatial(shared: _shared_handle, value: wp.spatial_vector, lane: wp.int32) -> wp.spatial_vector:
+        """Return the ``value`` of the tree's first thread to every thread of the tree."""
+        result = wp.spatial_vector()
+        if wp.static(warps == 1):
+            result = masked_shuffle_spatial(value, wp.int32(0), wp.int32(_LANES), _FULL_MASK)
+        else:
+            if lane == wp.int32(0):
+                _store_spatial(shared, wp.int32(broadcast_base), value)
+            sync_block()
+            result = _load_motion(shared, wp.int32(broadcast_base))
+            sync_block()
+        return result
+
+    @wp.func
+    def tree_sum(shared: _shared_handle, value: wp.vec4, lane: wp.int32) -> wp.vec4:
+        """Return the sum of ``value`` over the threads of the tree, the first warp's part first."""
+        total = _sum_reduced_group_vec4(value, wp.int32(_LANES), _FULL_MASK)
+        if wp.static(warps > 1):
+            if (lane & wp.int32(_LANES - 1)) == wp.int32(0):
+                for component in range(4):
+                    _store(shared, wp.int32(broadcast_base + component) + (lane >> wp.int32(3)), total[component])
+            sync_block()
+            for component in range(4):
+                total[component] = _load(shared, wp.int32(broadcast_base + component)) + _load(
+                    shared, wp.int32(broadcast_base + 4 + component)
+                )
+            sync_block()
+        return total
+
+    @wp.func
+    def root_path_sum(
+        shared: _shared_handle, value: wp.spatial_vector, parent: wp.int32, lane: wp.int32, max_depth: wp.int32
+    ) -> wp.spatial_vector:
+        """Return the sum of ``value`` over a thread's joint and its ancestors, see :func:`_root_path_sum`.
+
+        Across two warps the sums chain from the parents' stored sums level by level.
+        """
+        total = value
+        if wp.static(warps == 1):
+            total = _root_path_sum(value, parent, max_depth)
+        else:
+            has_parent = parent >= wp.int32(0)
+            parent_offset = wp.int32(_MOTION_STRIDE) * wp.max(parent, wp.int32(0))
+            for _level in range(max_depth + wp.int32(1)):
+                total = value + wp.where(
+                    has_parent, _load_motion(shared, wp.int32(second_base) + parent_offset), wp.spatial_vector()
+                )
+                _store_spatial(shared, wp.int32(second_base) + wp.int32(_MOTION_STRIDE) * lane, total)
+                sync_block()
+        return total
+
+    @wp.func
+    def in_first_tree(
+        parent: wp.int32,
+        lane: wp.int32,
+        max_depth: wp.int32,
+        joint_parent_local: wp.array[wp.int32],
+        joint_base: wp.int32,
+    ) -> wp.bool:
+        """Return whether a thread's joint hangs below the block's first root, see :func:`_in_first_tree`."""
+        first = wp.bool(False)
+        if wp.static(warps == 1):
+            first = _in_first_tree(parent, lane, max_depth)
+        else:
+            root = lane
+            ancestor = parent
+            for _level in range(max_depth + wp.int32(1)):
+                if ancestor >= wp.int32(0):
+                    root = ancestor
+                    ancestor = joint_parent_local[joint_base + ancestor]
+            first = root == wp.int32(0)
+        return first
 
     @wp.func
     def local_kinematics(
@@ -638,9 +744,12 @@ def make_dense_substep_kernel(
         if tree.joint >= wp.int32(0) and tree.parent < wp.int32(0):
             world = tree.x_p * joint_transform * wp.transform_inverse(tree.x_c)
         origin = wp.transform_point(world, tree.com)
-        origin = wp.vec3(
-            shuffle_lane_float(origin[0], 0), shuffle_lane_float(origin[1], 0), shuffle_lane_float(origin[2], 0)
-        )
+        if wp.static(warps == 1):
+            origin = wp.vec3(
+                shuffle_lane_float(origin[0], 0), shuffle_lane_float(origin[1], 0), shuffle_lane_float(origin[2], 0)
+            )
+        else:
+            origin = wp.spatial_top(broadcast_spatial(shared, wp.spatial_vector(origin, wp.vec3(0.0)), lane))
         # A root's frame and anchor follow from its own pose.
         rotation = wp.transform_get_rotation(world)
         root_local = wp.transform(-wp.quat_rotate(rotation, tree.com), rotation)
@@ -670,7 +779,7 @@ def make_dense_substep_kernel(
             anchor = wp.where(is_root, root_anchor, chained_anchor)
             local = wp.where(is_root, root_local, chained_anchor * relative * child_anchor_inverse)
             _store_transform(shared, wp.int32(pose_base) + wp.int32(_MOTION_STRIDE) * lane, local)
-            sync_lanes()
+            sync_tree()
         if tree.joint >= wp.int32(0):
             if floating_child:
                 position = wp.transform_get_translation(relative)
@@ -732,8 +841,13 @@ def make_dense_substep_kernel(
                 if driven:
                     value += implicit_force[dof]
                 _store(shared, wp.int32(rhs_base) + local, value)
-        sync_lanes()
-        solve_mass(shared, wp.int32(rhs_base), n, lane)
+        sync_tree()
+        if wp.static(warps == 1):
+            solve_mass(shared, wp.int32(rhs_base), n, lane)
+        else:
+            if lane < wp.int32(_LANES):
+                solve_mass(shared, wp.int32(rhs_base), n, lane)
+            sync_block()
 
     @wp.func
     def dof_byte(position: wp.int32, row: wp.int32) -> wp.int32:
@@ -1535,6 +1649,8 @@ def make_dense_substep_kernel(
         joint_qd_start: wp.array[wp.int32],
         motion_array: wp.array[wp.spatial_vector],
         bodies: BodyContainer,
+        joint_parent_local: wp.array[wp.int32],
+        joint_base: wp.int32,
     ):
         """Publish the public rates and link COM twists from the shared rates and motion subspaces.
 
@@ -1582,26 +1698,33 @@ def make_dense_substep_kernel(
                 for axis in range(3):
                     joint_qd_public[tree.qd_start + axis] = velocity_com[axis]
                     joint_qd_public[tree.qd_start + 3 + axis] = omega_parent[axis]
-        sync_lanes()
+        sync_tree()
         twist = wp.spatial_vector()
         if tree.joint >= wp.int32(0):
             twist = joint_twist(shared, tree, dof_start)
-        twist = _root_path_sum(twist, tree.parent, max_depth)
+        twist = root_path_sum(shared, twist, tree.parent, lane, max_depth)
         omega = wp.spatial_bottom(twist)
         velocity_com = wp.spatial_top(twist) + wp.cross(omega, x_com)
         # A floating tree gets its incoming linear momentum back through a uniform boost,
         # see ReducedPhoenXArticulation.end_substep.
-        if update_configuration and not integrated and _is_floating(shuffle_lane_int(tree.kind, 0)):
+        root_kind = wp.int32(0)
+        if wp.static(warps == 1):
+            root_kind = shuffle_lane_int(tree.kind, 0)
+        elif update_configuration and not integrated:
+            root_kind = wp.int32(
+                broadcast_spatial(shared, wp.spatial_vector(wp.float32(tree.kind), 0.0, 0.0, 0.0, 0.0, 0.0), lane)[0]
+            )
+        if update_configuration and not integrated and _is_floating(root_kind):
             # Only the floating tree, the block's first, carries momentum to restore.
             boosted = wp.bool(True)
             if wp.static(forest):
-                boosted = _in_first_tree(tree.parent, lane, max_depth)
+                boosted = in_first_tree(tree.parent, lane, max_depth, joint_parent_local, joint_base)
             local_momentum = wp.vec4(0.0)
             if tree.joint >= wp.int32(0) and boosted:
                 local_momentum = wp.vec4(
                     tree.mass * velocity_com[0], tree.mass * velocity_com[1], tree.mass * velocity_com[2], tree.mass
                 )
-            total = _sum_reduced_group_vec4(local_momentum, wp.int32(_LANES), _FULL_MASK)
+            total = tree_sum(shared, local_momentum, lane)
             if total[3] > wp.float32(0.0):
                 boost = (target_linear_momentum - wp.vec3(total[0], total[1], total[2])) / total[3]
                 if boosted:
@@ -1620,7 +1743,7 @@ def make_dense_substep_kernel(
     # the round they save.
     blocks_per_sm = max(1, min(_BLOCKS_PER_SM, _SM_SHARED_BYTES // (4 * layout.size)))
 
-    @wp.kernel(enable_backward=False, module=module, grid_stride=False, launch_bounds=(_LANES, blocks_per_sm))
+    @wp.kernel(enable_backward=False, module=module, grid_stride=False, launch_bounds=(threads, blocks_per_sm))
     def dense_substep_kernel(
         bucket_articulation: wp.array[wp.int32],
         dt: wp.float32,
@@ -1721,7 +1844,13 @@ def make_dense_substep_kernel(
         max_depth = template_max_depth[template]
         shared = shared_base(template_image, template_image_start[template])
         idt = wp.float32(1.0) / dt
-        heights = stage(shared, articulation, lane, dense, template_image, template_image_start)
+        heights = wp.int32(0)
+        if wp.static(warps == 1):
+            heights = stage(shared, articulation, lane, dense, template_image, template_image_start)
+        else:
+            if lane < wp.int32(_LANES):
+                heights = stage(shared, articulation, lane, dense, template_image, template_image_start)
+            sync_block()
         tree = _load_tree_joint(
             lane,
             joint_start,
@@ -1831,32 +1960,40 @@ def make_dense_substep_kernel(
                     body_i_s,
                     joint_s,
                 )
-        sync_lanes()
+        sync_tree()
         k = lane
         while k < n:
             _store(shared, wp.int32(qd_base) + k, joint_qd[dof_start + k])
-            k += wp.int32(_LANES)
-        if reuse_factor and not _warp_any(diagonal_changed):
-            restore(shared, articulation, lane, dof_start, n, motion, dense)
+            k += wp.int32(threads)
+        refactor = wp.bool(True)
+        factor_lanes = wp.bool(True)
+        if wp.static(warps == 1):
+            refactor = not (reuse_factor and not _warp_any(diagonal_changed))
         else:
-            # The relax step stores its factor for the next biased step.
-            factor(
-                shared,
-                articulation,
-                lane,
-                joint_start,
-                joint_count,
-                dof_start,
-                n,
-                heights,
-                joint_child,
-                motion,
-                body_inertia_flat,
-                factor_diagonal,
-                dense,
-                wp.bool(relax),
-            )
-        sync_lanes()
+            refactor = not (reuse_factor and not _block_any(diagonal_changed))
+            factor_lanes = lane < wp.int32(_LANES)
+        if factor_lanes:
+            if not refactor:
+                restore(shared, articulation, lane, dof_start, n, motion, dense)
+            else:
+                # The relax step stores its factor for the next biased step.
+                factor(
+                    shared,
+                    articulation,
+                    lane,
+                    joint_start,
+                    joint_count,
+                    dof_start,
+                    n,
+                    heights,
+                    joint_child,
+                    motion,
+                    body_inertia_flat,
+                    factor_diagonal,
+                    dense,
+                    wp.bool(relax),
+                )
+        sync_tree()
         x_com = wp.transform_get_translation(local * body_x_com[tree.child])
 
         held = wp.spatial_vector()
@@ -1889,15 +2026,15 @@ def make_dense_substep_kernel(
                         bias -= idt * held
                         bodies.reduced.deferred_pending[articulation] = wp.int32(1)
                 _store_spatial(shared, wp.int32(first_base) + wp.int32(_MOTION_STRIDE) * lane, bias)
-            sync_lanes()
+            sync_tree()
             solve_forces(shared, tree, lane, dof_start, wp.int32(first_base), joint_f, implicit_force, n)
             k = lane
             while k < n:
                 rate = _load(shared, wp.int32(qd_base) + k) + dt * _load(shared, wp.int32(rhs_base) + k)
                 _store(shared, wp.int32(qd_base) + k, rate)
                 joint_qd[dof_start + k] = rate
-                k += wp.int32(_LANES)
-            sync_lanes()
+                k += wp.int32(threads)
+            sync_tree()
 
         if wp.static(relax and coupled):
             # Changes of the impulses between trees against what the biased kernel applied,
@@ -1916,7 +2053,7 @@ def make_dense_substep_kernel(
                     )
                     bodies.reduced.deferred_wrench[tree.child] = wp.spatial_vector()
                     bodies.reduced.biased_wrench[tree.child] = wp.spatial_vector()
-                sync_lanes()
+                sync_tree()
                 solve_forces(
                     shared,
                     tree,
@@ -1932,12 +2069,16 @@ def make_dense_substep_kernel(
                     rate = _load(shared, wp.int32(qd_base) + k) + _load(shared, wp.int32(rhs_base) + k)
                     _store(shared, wp.int32(qd_base) + k, rate)
                     joint_qd[dof_start + k] = rate
-                    k += wp.int32(_LANES)
-                sync_lanes()
+                    k += wp.int32(threads)
+                sync_tree()
                 if lane == wp.int32(0):
                     bodies.reduced.deferred_pending[articulation] = wp.int32(0)
 
-        if contacts_active:
+        # The first warp sweeps the contacts.
+        solve_contacts = contacts_active
+        if wp.static(warps > 1):
+            solve_contacts = contacts_active and lane < wp.int32(_LANES)
+        if solve_contacts:
             section_start = wp.int32(0)
             if articulation > wp.int32(0):
                 section_start = schedule_section_end[articulation - wp.int32(1)]
@@ -2074,6 +2215,8 @@ def make_dense_substep_kernel(
                             round_offset == wp.int32(0) and rounds + warm_rounds > wp.int32(1),
                             iterations,
                         )
+        if wp.static(warps > 1):
+            sync_block()
 
         if wp.static(relax):
             publish_rates(
@@ -2096,6 +2239,8 @@ def make_dense_substep_kernel(
                 joint_qd_start,
                 joint_s,
                 bodies,
+                joint_parent_local,
+                joint_base,
             )
             return
 
@@ -2118,7 +2263,7 @@ def make_dense_substep_kernel(
             ) + spatial_cross(twist, rates)
             _store_spatial(shared, wp.int32(first_base) + wp.int32(_MOTION_STRIDE) * lane, twist)
             _store_spatial(shared, wp.int32(second_base) + wp.int32(_MOTION_STRIDE) * lane, coriolis)
-            sync_lanes()
+            sync_tree()
         if tree.joint >= wp.int32(0) and not has_parent and _is_floating(tree.kind):
             root_velocity = twist
         momentum = wp.spatial_vector()
@@ -2133,17 +2278,17 @@ def make_dense_substep_kernel(
                 wp.int32(third_base) + wp.int32(_MOTION_STRIDE) * lane,
                 inertia * coriolis + spatial_cross_dual(twist, momentum),
             )
-        sync_lanes()
+        sync_tree()
         solve_forces(
             shared, tree, lane, dof_start, wp.int32(third_base), zero_generalized_force, zero_generalized_force, n
         )
         # The explicit step and its energy drift in the frame of a floating root, see
         # _explicit_step_drift_terms.
-        frame = masked_shuffle_spatial(_floating_root_frame(root_velocity), wp.int32(0), wp.int32(_LANES), _FULL_MASK)
+        frame = broadcast_spatial(shared, _floating_root_frame(root_velocity), lane)
         first_tree = wp.bool(True)
         if wp.static(forest):
             # Trees on fixed roots step in the frame at rest and hold no momentum to restore.
-            first_tree = _in_first_tree(tree.parent, lane, max_depth)
+            first_tree = in_first_tree(tree.parent, lane, max_depth, joint_parent_local, joint_base)
             if not first_tree:
                 frame = wp.spatial_vector()
         drift = wp.float32(0.0)
@@ -2202,7 +2347,7 @@ def make_dense_substep_kernel(
                 wp.int32(third_base) + wp.int32(_MOTION_STRIDE) * lane,
                 wp.spatial_vector(terms[0], terms[1], terms[2], terms[3], terms[4], terms[5]),
             )
-            sync_lanes()
+            sync_tree()
         if tree.joint >= wp.int32(0):
             drift = terms[6]
             energy = terms[7]
@@ -2212,14 +2357,24 @@ def make_dense_substep_kernel(
         linear = wp.spatial_top(momentum)
         if not first_tree:
             linear = wp.vec3(0.0)
-        totals = _sum_reduced_group_vec4(wp.vec4(linear[0], linear[1], linear[2], drift), wp.int32(_LANES), _FULL_MASK)
+        totals = tree_sum(shared, wp.vec4(linear[0], linear[1], linear[2], drift), lane)
         target_linear_momentum = wp.vec3(totals[0], totals[1], totals[2])
-        tree_energy = _sum_reduced_group_float(energy, wp.int32(_LANES), _FULL_MASK)
-        tree_dissipation = _sum_reduced_group_float(dissipation, wp.int32(_LANES), _FULL_MASK)
+        tree_energy = wp.float32(0.0)
+        tree_dissipation = wp.float32(0.0)
+        if wp.static(warps == 1):
+            tree_energy = _sum_reduced_group_float(energy, wp.int32(_LANES), _FULL_MASK)
+            tree_dissipation = _sum_reduced_group_float(dissipation, wp.int32(_LANES), _FULL_MASK)
+        else:
+            energies = tree_sum(shared, wp.vec4(energy, dissipation, 0.0, 0.0), lane)
+            tree_energy = energies[0]
+            tree_dissipation = energies[1]
         integrated = _explicit_step_drifts(totals[3], tree_energy, tree_dissipation, dt)
         if integrated:
             # Fast trees take the momentum-conserving midpoint step on the global workspace,
-            # which also advances their coordinates.
+            # which also advances their coordinates, on the first warp.
+            midpoint_lanes = wp.bool(True)
+            if wp.static(warps > 1):
+                midpoint_lanes = lane < wp.int32(_LANES)
             midpoint_tree = _MidpointTree()
             midpoint_tree.articulation = articulation
             midpoint_tree.lane = lane
@@ -2228,25 +2383,28 @@ def make_dense_substep_kernel(
             midpoint_tree.max_depth = max_depth_all
             midpoint_tree.depth_start = depth_start
             midpoint_tree.order = depth_joint
-            _restore_incoming_rates(midpoint_tree, joint_qd_start, midpoint, joint_qd)
-            _midpoint_momentum_step(
-                midpoint_tree,
-                joint_type,
-                joint_parent,
-                joint_child,
-                joint_qd_start,
-                joint_s,
-                body_i_s,
-                midpoint,
-                dt,
-                wp.int32(_MIDPOINT_MAX_ITERATIONS),
-                joint_qd,
-                body_velocity,
-            )
+            if midpoint_lanes:
+                _restore_incoming_rates(midpoint_tree, joint_qd_start, midpoint, joint_qd)
+                _midpoint_momentum_step(
+                    midpoint_tree,
+                    joint_type,
+                    joint_parent,
+                    joint_child,
+                    joint_qd_start,
+                    joint_s,
+                    body_i_s,
+                    midpoint,
+                    dt,
+                    wp.int32(_MIDPOINT_MAX_ITERATIONS),
+                    joint_qd,
+                    body_velocity,
+                )
+            if wp.static(warps > 1):
+                sync_block()
             k = lane
             while k < n:
                 _store(shared, wp.int32(qd_base) + k, joint_qd[dof_start + k])
-                k += wp.int32(_LANES)
+                k += wp.int32(threads)
         elif lane == wp.int32(0):
             midpoint.flag[articulation] = wp.int32(0)
 
@@ -2351,7 +2509,7 @@ def make_dense_substep_kernel(
                 local * body_x_com[tree.child], tree.mass, body_inertia[tree.child]
             )
         x_com = wp.transform_get_translation(local * body_x_com[tree.child])
-        sync_lanes()
+        sync_tree()
         publish_rates(
             shared,
             tree,
@@ -2372,9 +2530,12 @@ def make_dense_substep_kernel(
             joint_qd_start,
             joint_s_publish,
             bodies,
+            joint_parent_local,
+            joint_base,
         )
 
     dense_substep_kernel.row_cache_shape = (row_cache_slots, row_cache_words)
+    dense_substep_kernel.block_threads = threads
     return dense_substep_kernel
 
 
@@ -2402,8 +2563,8 @@ def dense_substep_blockers(articulation) -> list[str]:
     count = int(model.articulation_count)
     start = model.articulation_start.numpy()[:count]
     end = model.articulation_end.numpy()[:count]
-    if int((end - start).max(initial=0)) > _LANES:
-        reasons.append(f"articulations with more than {_LANES} joints")
+    if int((end - start).max(initial=0)) > 2 * _LANES:
+        reasons.append(f"articulations with more than {2 * _LANES} joints")
     joint_parent = model.joint_parent.numpy()
     joint_child = model.joint_child.numpy()
     joint_type = model.joint_type.numpy()
@@ -2524,8 +2685,8 @@ class DenseSubstep:
             )
             wp.launch(
                 kernel,
-                dim=bucket.articulations.shape[0] * _LANES,
-                block_dim=_LANES,
+                dim=bucket.articulations.shape[0] * kernel.block_threads,
+                block_dim=kernel.block_threads,
                 inputs=[
                     bucket.articulations,
                     wp.float32(dt),

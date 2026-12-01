@@ -766,9 +766,10 @@ class SolverPhoenX(SolverBase):
                 algorithm and factors it on one warp without fill-in; trees with
                 more than 64 DOFs or joints keep the articulated-body path. It
                 requires CUDA and at most 32 joints per
-                tree depth. Trees whose contacts all touch static or kinematic
-                geometry then run each substep fused in two kernels per tree,
-                about twice the throughput of ``"aba"`` on humanoid fleets.
+                tree depth. Trees of at most 64 joints whose contacts all touch
+                static or kinematic geometry then run each substep fused in two
+                kernels per tree, about twice the throughput of ``"aba"`` on
+                humanoid fleets.
                 ``"auto"`` (the default) selects ``"dense"`` when that fused
                 substep can run every tree of the model and ``"aba"`` otherwise.
         """

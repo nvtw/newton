@@ -900,8 +900,8 @@ rests the G1s at 0.791 m and collapses H1 alike.
 
 `maximal_direct` runs these robots 3-4x slower than `reduced`.
 
-Fused dense substep (trees of at most 32 joints), each commit measured on
-the matched scenes and physics-checked:
+Fused dense substep (trees of at most 32 joints, 64 since the two-warp
+blocks below), each commit measured on the matched scenes and physics-checked:
 
 | commit | change | effect |
 |--------|--------|--------|
@@ -910,6 +910,19 @@ the matched scenes and physics-checked:
 | `5c1d07b32` | cache a chunk's formed rows between its visits of a kernel | G1 -6%, H1 -5%, bitwise |
 | `9c69894a2` | skip separated unloaded points between the first and last sweep | G1 -8%, H1 -12%, Anymal -10% |
 | `eb6704468` | 24-point chunks | G1 (24 points) -17%, others neutral |
+
+Trees of 33-64 joints run the fused substep on a 64-thread block: thread
+`t` owns joint `t` in the per-joint phases (frames, drives, bias forces,
+velocity-product recurrences, integration, publication), and warp 0 alone
+stages the tables, factors, solves, and sweeps the contacts while warp 1
+waits at the block barrier. The warps exchange root-path sums by depth
+levels in shared memory and their partial sums through eight shared words.
+Trees of at most 32 joints compile the unchanged one-warp kernel. G1 with
+hands (44 joints, 49 DOFs, dense bucket 56) left the articulated-body path:
+1024 worlds 36.6 -> 21.0 ms/frame (MuJoCo Warp 23.3), 2048 worlds 63.4 ->
+39.2 ms; G1 29-DOF and H1 replay bitwise with unchanged timings, Anymal
+within 1%. Two joint slots per lane of one warp were not tried: they double
+the per-joint registers of a kernel already bound by them.
 
 Findings:
 
@@ -940,7 +953,6 @@ Refuted or deferred:
 | removing Warp's negative-index wrap from `array.h` (diagnostic) | Anymal unchanged, G1 maximal -4% |
 | compiling out the midpoint integrator | unchanged; no tree took it |
 | ABA contact tile with the register point solve (`c75d52a85`) | G1 with hands 38.6 -> 38.05 ms: the tile is bound by per-point row loads and DOF-wide tile reductions |
-| fused substep for 33-64 joints (two joint slots per lane or two warps per tree) | feasible, but about 15 per-joint values live across phases and a 49-DOF tree needs about 16 KB of shared memory: estimated 25-32 ms for G1 with hands against 38 ms, for a large change |
 
 ### Reduced loop joints and DR Legs (2026-11-29)
 
