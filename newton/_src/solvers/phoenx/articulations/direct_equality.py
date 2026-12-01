@@ -1272,9 +1272,7 @@ def _assemble_direct_equality_matrix_kernel(
     row_joint_index = row_joint[row]
     column_joint_index = row_joint[column]
     row_structural = joint_to_structural[row_joint_index]
-    column_structural = joint_to_structural[column_joint_index]
     row_local_index = row_local[row]
-    column_local_index = row_local[column]
     if row == column:
         return
     value = wp.float32(0.0)
