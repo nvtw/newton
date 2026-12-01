@@ -1261,6 +1261,8 @@ def _assemble_direct_equality_matrix_kernel(
     row_wrench0: wp.array2d[wp.spatial_vector],
     row_wrench1: wp.array2d[wp.spatial_vector],
     bodies: BodyContainer,
+    row_response0: wp.array[wp.spatial_vector],
+    row_response1: wp.array[wp.spatial_vector],
     row_scale: wp.array[wp.float32],
     matrix: wp.array[wp.float32],
 ):
@@ -1283,16 +1285,13 @@ def _assemble_direct_equality_matrix_kernel(
         body = row_body0 if endpoint == 0 else row_body1
         if body <= wp.int32(0) or bodies.inverse_mass[body] <= wp.float32(0.0):
             continue
-        column_wrench = _row_wrench_for_body(
-            body,
-            column_joint_index,
-            column_structural,
-            column_local_index,
-            joint_parent,
-            joint_child,
-            row_wrench0,
-            row_wrench1,
-        )
+        # The diagonal pass stored each row's body response; a column that
+        # does not touch this body contributes the response of a zero wrench.
+        response = wp.spatial_vector()
+        if joint_parent[column_joint_index] + wp.int32(1) == body:
+            response = row_response0[column]
+        elif joint_child[column_joint_index] + wp.int32(1) == body:
+            response = row_response1[column]
         row_wrench = _row_wrench_for_body(
             body,
             row_joint_index,
@@ -1302,11 +1301,6 @@ def _assemble_direct_equality_matrix_kernel(
             joint_child,
             row_wrench0,
             row_wrench1,
-        )
-        response = _direct_wrench_response(
-            column_wrench,
-            bodies.inverse_mass[body],
-            mat33_from_sym6(bodies.inverse_inertia_world[body]),
         )
         value += wp.dot(row_wrench, response)
 
@@ -1335,6 +1329,8 @@ def _prepare_direct_equality_diagonal_kernel(
     matrix: wp.array[wp.float32],
     row_scale: wp.array[wp.float32],
     row_limited: wp.array[wp.bool],
+    row_response0: wp.array[wp.spatial_vector],
+    row_response1: wp.array[wp.spatial_vector],
 ):
     row = wp.tid()
     joint = row_joint[row]
@@ -1362,6 +1358,10 @@ def _prepare_direct_equality_diagonal_kernel(
             bodies.inverse_mass[body],
             mat33_from_sym6(bodies.inverse_inertia_world[body]),
         )
+        if endpoint == 0:
+            row_response0[row] = response
+        else:
+            row_response1[row] = response
         value += wp.dot(wrench, response)
 
     inverse_effective_mass = value
@@ -2850,6 +2850,9 @@ class DirectEqualitySystem:
         self.sweep_dirty = wp.ones(1, dtype=wp.int32, device=device)
         self._always_active = wp.ones(1, dtype=wp.int32, device=device)
         self.row_scale = wp.ones(row_count, dtype=wp.float32, device=device)
+        # Body responses of each row's endpoint wrenches, from the diagonal pass for the assembly.
+        self._row_response0 = wp.zeros(row_count, dtype=wp.spatial_vector, device=device)
+        self._row_response1 = wp.zeros(row_count, dtype=wp.spatial_vector, device=device)
         self._fused_projection = None
         self._fused_covers_dynamic_bodies = False
         # Bound activations refactor only the changed mechanisms when the
@@ -3383,6 +3386,8 @@ class DirectEqualitySystem:
                 self.matrix,
                 self.row_scale,
                 self.row_limited,
+                self._row_response0,
+                self._row_response1,
             ],
             device=self.model.device,
         )
@@ -3403,6 +3408,8 @@ class DirectEqualitySystem:
                 self.row_wrench0,
                 self.row_wrench1,
                 self.bodies,
+                self._row_response0,
+                self._row_response1,
                 self.row_scale,
                 self.matrix,
             ],
