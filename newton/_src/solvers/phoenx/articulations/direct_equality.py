@@ -1250,14 +1250,8 @@ def _body_com_twist(bodies: BodyContainer, body: wp.int32) -> wp.spatial_vector:
 
 @wp.kernel(enable_backward=False)
 def _assemble_direct_equality_matrix_kernel(
-    matrix_row: wp.array[wp.int32],
-    matrix_column: wp.array[wp.int32],
-    matrix_storage: wp.array[wp.int32],
-    row_joint: wp.array[wp.int32],
-    row_local: wp.array[wp.int32],
-    joint_to_structural: wp.array[wp.int32],
-    joint_parent: wp.array[wp.int32],
-    joint_child: wp.array[wp.int32],
+    entry_meta: wp.array[wp.vec4i],
+    row_meta: wp.array[wp.vec4i],
     row_wrench0: wp.array2d[wp.spatial_vector],
     row_wrench1: wp.array2d[wp.spatial_vector],
     bodies: BodyContainer,
@@ -1266,43 +1260,37 @@ def _assemble_direct_equality_matrix_kernel(
     row_scale: wp.array[wp.float32],
     matrix: wp.array[wp.float32],
 ):
-    entry = wp.tid()
-    row = matrix_row[entry]
-    column = matrix_column[entry]
-    row_joint_index = row_joint[row]
-    column_joint_index = row_joint[column]
-    row_structural = joint_to_structural[row_joint_index]
-    row_local_index = row_local[row]
-    if row == column:
-        return
-    value = wp.float32(0.0)
+    """Assemble one scaled off-diagonal entry from the stored column responses.
 
-    row_body0 = joint_parent[row_joint_index] + wp.int32(1)
-    row_body1 = joint_child[row_joint_index] + wp.int32(1)
+    ``entry_meta`` holds ``(row, column, storage, sides)``; bits ``2e..2e+1`` of
+    ``sides`` name the column response at the row's endpoint ``e`` (one for
+    the column's parent side, two for its child side, zero when the column
+    does not touch that body), and bit four marks a diagonal entry.
+    ``row_meta`` holds each row's ``(body0, body1, structural, local)``.
+    """
+    meta = entry_meta[wp.tid()]
+    sides = meta[3]
+    if (sides & wp.int32(16)) != wp.int32(0):
+        return
+    row = meta[0]
+    column = meta[1]
+    endpoints = row_meta[row]
+    value = wp.float32(0.0)
     for endpoint in range(2):
-        body = row_body0 if endpoint == 0 else row_body1
-        if body <= wp.int32(0) or bodies.inverse_mass[body] <= wp.float32(0.0):
+        side = (sides >> wp.int32(2 * endpoint)) & wp.int32(3)
+        if side == wp.int32(0):
             continue
-        # The diagonal pass stored each row's body response; a column that
-        # does not touch this body contributes the response of a zero wrench.
-        response = wp.spatial_vector()
-        if joint_parent[column_joint_index] + wp.int32(1) == body:
-            response = row_response0[column]
-        elif joint_child[column_joint_index] + wp.int32(1) == body:
+        if bodies.inverse_mass[endpoints[endpoint]] <= wp.float32(0.0):
+            continue
+        response = row_response0[column]
+        if side == wp.int32(2):
             response = row_response1[column]
-        row_wrench = _row_wrench_for_body(
-            body,
-            row_joint_index,
-            row_structural,
-            row_local_index,
-            joint_parent,
-            joint_child,
-            row_wrench0,
-            row_wrench1,
-        )
+        row_wrench = row_wrench0[endpoints[2], endpoints[3]]
+        if endpoint == 1:
+            row_wrench = row_wrench1[endpoints[2], endpoints[3]]
         value += wp.dot(row_wrench, response)
 
-    matrix[matrix_storage[entry]] = value * row_scale[row] * row_scale[column]
+    matrix[meta[2]] = value * row_scale[row] * row_scale[column]
 
 
 @wp.kernel(enable_backward=False)
@@ -2899,6 +2887,34 @@ class DirectEqualitySystem:
         self.matrix_row = wp.array(symbolic.matrix_row, dtype=wp.int32, device=device)
         self.matrix_column = wp.array(symbolic.matrix_column, dtype=wp.int32, device=device)
         self.matrix_storage = wp.array(symbolic.matrix_storage, dtype=wp.int32, device=device)
+        # Resolve the static endpoint incidence of every matrix entry once, so
+        # the assembly loads two packed records instead of chasing joints.
+        joint_parent_np = np.asarray(model.joint_parent.numpy(), dtype=np.int32)
+        joint_child_np = np.asarray(model.joint_child.numpy(), dtype=np.int32)
+        row_joint_np = np.asarray(self.topology.row_joint, dtype=np.int32)
+        row_body0 = joint_parent_np[row_joint_np] + 1
+        row_body1 = joint_child_np[row_joint_np] + 1
+        self._row_meta = wp.array(
+            np.column_stack((row_body0, row_body1, joint_to_structural[row_joint_np], self.topology.row_local)).astype(
+                np.int32
+            ),
+            dtype=wp.vec4i,
+            device=device,
+        )
+        entry_row = np.asarray(symbolic.matrix_row, dtype=np.int32)
+        entry_column = np.asarray(symbolic.matrix_column, dtype=np.int32)
+        entry_sides = np.where(entry_row == entry_column, 16, 0).astype(np.int32)
+        for endpoint, body in enumerate((row_body0[entry_row], row_body1[entry_row])):
+            side = np.where(body == row_body0[entry_column], 1, np.where(body == row_body1[entry_column], 2, 0))
+            side = np.where(body > 0, side, 0)
+            entry_sides |= (side << (2 * endpoint)).astype(np.int32)
+        self._entry_meta = wp.array(
+            np.column_stack(
+                (entry_row, entry_column, np.asarray(symbolic.matrix_storage, dtype=np.int32), entry_sides)
+            ).astype(np.int32),
+            dtype=wp.vec4i,
+            device=device,
+        )
         self.diagonal_index = wp.array(symbolic.diagonal_storage, dtype=wp.int32, device=device)
         self.matrix = self.solver.matrix
         self.max_dimension = max(self.topology.dimensions)
@@ -3395,14 +3411,8 @@ class DirectEqualitySystem:
             _assemble_direct_equality_matrix_kernel,
             dim=self.matrix_storage.size,
             inputs=[
-                self.matrix_row,
-                self.matrix_column,
-                self.matrix_storage,
-                self.row_joint,
-                self.row_local,
-                self.joint_to_structural,
-                self.model.joint_parent,
-                self.model.joint_child,
+                self._entry_meta,
+                self._row_meta,
                 self.row_wrench0,
                 self.row_wrench1,
                 self.bodies,
