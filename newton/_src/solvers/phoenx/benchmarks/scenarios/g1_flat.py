@@ -137,6 +137,8 @@ def build(
             solve_mode="colored" if solver_name == "steel_colored" else "serial",
             articulated_contact_response="propagation" if solver_name == "steel_colored" else "immediate",
             iterations=solver_iterations,
+            # PhoenX enforces joint limits; Steel must solve the same scene.
+            enable_joint_limits=True,
         )
         outer_steps = substeps
         call_dt = frame_dt / substeps

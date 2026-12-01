@@ -5,7 +5,8 @@
 
 Headless benchmark clone of ``newton.examples.robot.example_robot_dr_legs_phoenx``.
 The scene exercises a mixed articulated workload: driven hinges, passive loop
-closures, and foot contacts.
+closures, and foot contacts. MuJoCo Warp and Steel detect contacts once per
+frame like PhoenX and take ``substeps`` steps of ``frame_dt / substeps``.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import warp as wp
 import newton
 import newton.utils
 from newton._src.solvers.phoenx.benchmarks.runner import SceneHandle, _gpu_used_bytes
+from newton._src.solvers.phoenx.benchmarks.scenarios.reference_solvers import REFERENCE_SOLVERS, make_reference_solver
 from newton.examples.robot.example_robot_dr_legs_phoenx import (
     _ANIMATION_CHANNEL_SIGN,
     _ANIMATION_JOINT_PATHS,
@@ -69,8 +71,8 @@ def build(
     joint_mode: str = "maximal_direct",
 ) -> SceneHandle:
     """Build a DR-Legs-on-ground PhoenX scene."""
-    if solver_name != "phoenx":
-        raise ValueError("dr_legs currently supports solver_name='phoenx' only")
+    if solver_name != "phoenx" and solver_name not in REFERENCE_SOLVERS:
+        raise ValueError(f"unknown solver {solver_name!r}")
 
     from pxr import Sdf, Usd, UsdPhysics
 
@@ -78,6 +80,8 @@ def build(
     frame_dt = 1.0 / float(fps)
 
     dr_legs = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    if solver_name == "mujoco":
+        newton.solvers.SolverMuJoCo.register_custom_attributes(dr_legs)
     dr_legs.default_joint_cfg = newton.ModelBuilder.JointDofConfig(
         limit_ke=1.0e3,
         limit_kd=1.0e1,
@@ -122,15 +126,21 @@ def build(
     builder.add_ground_plane()
 
     model = builder.finalize()
-    solver = newton.solvers.SolverPhoenX(
-        model,
-        substeps=substeps,
-        solver_iterations=solver_iterations,
-        velocity_iterations=velocity_iterations,
-        step_layout=step_layout,
-        prepare_refresh_stride=prepare_refresh_stride,
-        joint_mode=joint_mode,
-    )
+    if solver_name == "phoenx":
+        solver = newton.solvers.SolverPhoenX(
+            model,
+            substeps=substeps,
+            solver_iterations=solver_iterations,
+            velocity_iterations=velocity_iterations,
+            step_layout=step_layout,
+            prepare_refresh_stride=prepare_refresh_stride,
+            joint_mode=joint_mode,
+        )
+        solver_steps, step_dt = 1, frame_dt
+    else:
+        solver = make_reference_solver(model, solver_name, solver_iterations, njmax=300, nconmax=64)
+        solver_steps, step_dt = substeps, frame_dt / substeps
+    state_1 = model.state()
 
     state_0 = model.state()
     control = model.control()
@@ -163,8 +173,10 @@ def build(
                 ],
             )
         model.collide(state_0, contacts)
-        state_0.clear_forces()
-        solver.step(state_0, state_0, control, contacts, frame_dt)
+        for _ in range(solver_steps):
+            state_0.clear_forces()
+            solver.step(state_0, state_1, control, contacts, step_dt)
+            state_0.assign(state_1)
         if animation:
             wp.launch(_advance_sim_time, dim=1, inputs=[sim_time_wp, wp.float32(frame_dt)])
 
