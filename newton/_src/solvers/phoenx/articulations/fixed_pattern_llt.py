@@ -25,6 +25,10 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 GROUPED_RHS_ITEMS_PER_TASK = 4
 GROUPED_RHS_ITEM_WIDTH = 3
+# Register cap of the grouped RHS solve. Uncapped it takes 128 registers, eight
+# 64-thread blocks per SM, and each block walks a serial chain of dependent tile
+# solves; twice the resident blocks hide that latency better.
+_GROUPED_RHS_MAX_REGISTERS = 64
 _MIN_PCR_TILE_COUNT = 8
 
 
@@ -1448,7 +1452,7 @@ def _make_grouped_rhs_batch_solve_kernel(block_size: int):
     tile_elements = block_size * rhs_tile_width
     factor_tile_elements = block_size * block_size
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(enable_backward=False, cuda_max_registers=_GROUPED_RHS_MAX_REGISTERS)
     def solve_grouped_rhs_batch(
         task_mechanism: wp.array[wp.int32],
         task_item: wp.array[wp.int32],
