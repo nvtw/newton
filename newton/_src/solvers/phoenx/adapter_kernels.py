@@ -47,6 +47,7 @@ __all__ = [
     "_apply_joint_drive_control_kernel",
     "_apply_joint_forces_kernel",
     "_body_unbalanced_wrench_kernel",
+    "_clear_selected_flags_kernel",
     "_contact_impulse_to_force_wrapper_kernel",
     "_export_body_qdd_kernel",
     "_export_body_state_kernel",
@@ -519,6 +520,14 @@ def _apply_joint_drive_control_kernel(
     write_float(constraints, off_stiffness_drive, cid, stiffness)
     write_float(constraints, off_damping_drive, cid, damping)
     write_float(constraints, off_max_force_drive, cid, max_force)
+
+
+@wp.kernel(enable_backward=False)
+def _clear_selected_flags_kernel(selected: wp.array[wp.bool], flags: wp.array[wp.bool]):
+    """Clear the flags of the selected entries."""
+    entry = wp.tid()
+    if selected[entry]:
+        flags[entry] = False
 
 
 @wp.func

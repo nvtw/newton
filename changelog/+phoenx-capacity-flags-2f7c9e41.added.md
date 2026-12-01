@@ -1,0 +1,1 @@
+Add per-world contact capacity flags to `SolverPhoenX` (`constraint_overflow`, `check_constraint_capacity()`, and `reset()` to clear selected worlds), readable in device code and inside captured graphs.

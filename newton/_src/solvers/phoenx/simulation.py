@@ -870,6 +870,9 @@ class PhoenXWorld:
         self._contact_ingest_count = 0
         self._reduced_constraints_active_this_step = False
         self._has_reduced_loops = False
+        #: Per-world contact capacity flags, see :attr:`SolverPhoenX.constraint_overflow`.
+        self._contact_overflow = wp.zeros(1, dtype=wp.bool, device=self.device)
+        self._reduction_overflow_sentinel = wp.zeros(1, dtype=wp.int32, device=self.device)
         #: Mimic and joint-equality rows between maximal-coordinate joints; None without such rows.
         self._joint_couplings: MaximalJointCouplingSystem | None = None
         self._partition_active_this_step = True
@@ -4043,6 +4046,12 @@ class PhoenXWorld:
             cc=self._contact_container,
             device=self.device,
             direct_shape_pair_runs=not self._enable_body_pair_grouping,
+            reduction_overflow=(
+                source_contacts._reduction_overflow
+                if getattr(source_contacts, "_reduction_overflow", None) is not None
+                else self._reduction_overflow_sentinel
+            ),
+            world_overflow=self._contact_overflow,
         )
 
         if self._contact_patch_enabled:

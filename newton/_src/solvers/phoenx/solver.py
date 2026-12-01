@@ -32,6 +32,7 @@ from newton._src.solvers.phoenx.adapter_kernels import (
     _apply_joint_drive_control_kernel,
     _apply_joint_forces_kernel,
     _body_unbalanced_wrench_kernel,
+    _clear_selected_flags_kernel,
     _contact_impulse_to_force_wrapper_kernel,
     _export_body_qdd_kernel,
     _export_body_state_fd_kernel,
@@ -399,6 +400,19 @@ class SolverPhoenX(SolverBase):
         grouping. Mesh contacts retain per-contact point friction in patch
         mode. Colored contact rows/headers and other solve layouts are not
         supported for moving surfaces.
+
+    Capacity:
+        PhoenX keeps no per-world row capacities; its only capacity is the
+        :class:`~newton.Contacts` buffer that every world shares. When a
+        collision pass loses contacts, because the buffer overflows
+        (``rigid_contact_max``) or contact reduction runs out of room, the step
+        ingesting those contacts sets every entry of
+        :attr:`constraint_overflow`, since the lost contacts' worlds are not
+        recorded. The flags persist until :meth:`reset` clears them. Read them
+        in a device kernel, also inside a captured graph, or call
+        :meth:`check_constraint_capacity` outside graph capture. To recover,
+        discard the flagged steps' output and rebuild the collision pipeline
+        and the solver with a larger ``rigid_contact_max``.
 
     Observables:
         Request :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F`,
@@ -1469,6 +1483,8 @@ class SolverPhoenX(SolverBase):
                 inputs=[self.bodies],
                 device=self.device,
             )
+
+        self.world._contact_overflow = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=self.device)
 
         if num_joints > 0:
             joint_kwargs = self._joint_constraints.to_initialize_kwargs()
@@ -2562,6 +2578,71 @@ class SolverPhoenX(SolverBase):
         if flags & int(ModelFlags.SHAPE_PROPERTIES):
             if self.model.shape_material_mu is not None and self.model.shape_count > 0:
                 self._install_shape_materials()
+
+    @property
+    def constraint_overflow(self) -> wp.array[wp.bool]:
+        """Per-world capacity status, shape ``(world_count + 1,)``, device array of bool.
+
+        Entries ``[0, world_count)`` are the local worlds and the final entry is the
+        global world ``-1``, as in :meth:`reset` world masks. An entry is set when a
+        step ingested contacts from a collision pass that lost contacts; see the
+        class docstring. It stays set until :meth:`reset` clears it, and it can be
+        read in device code, including captured graphs, without host
+        synchronization.
+        """
+        return self.world._contact_overflow
+
+    def check_constraint_capacity(self) -> None:
+        """Raise if any world lost contacts to a capacity since its last :meth:`reset`.
+
+        Reads :attr:`constraint_overflow` on the host, so call it outside CUDA graph
+        capture, for example at an observation boundary.
+
+        Raises:
+            RuntimeError: If called during graph capture, or if any entry of
+                :attr:`constraint_overflow` is set.
+        """
+        if self.device.is_capturing:
+            raise RuntimeError("check_constraint_capacity() must run outside CUDA graph capture")
+        flagged = np.flatnonzero(self.constraint_overflow.numpy())
+        if flagged.size:
+            world_count = int(self.model.world_count)
+            names = ", ".join("global" if int(entry) == world_count else str(int(entry)) for entry in flagged[:16])
+            raise RuntimeError(
+                f"SolverPhoenX lost contacts to the contact buffer capacity in worlds [{names}]. Discard the "
+                "output of the flagged steps and rebuild the collision pipeline and the solver with a larger "
+                "rigid_contact_max."
+            )
+
+    def reset(
+        self,
+        state: State,
+        world_mask: wp.array[wp.bool] | None = None,
+        flags: int | None = None,
+    ) -> None:
+        """Clear the capacity status of the selected worlds in :attr:`constraint_overflow`.
+
+        The simulation state and the solver's warm-start history are not modified.
+        The launch needs no host synchronization and can be captured in a CUDA graph.
+
+        Args:
+            state: Simulation state; left unchanged.
+            world_mask: Optional boolean mask of shape ``(world_count + 1,)``. The
+                final entry selects the global world. ``None`` clears every entry.
+            flags: Unused.
+        """
+        del state, flags
+        world_mask = self._normalize_reset_world_mask(world_mask)
+        if world_mask is None:
+            self.constraint_overflow.zero_()
+            return
+        wp.launch(
+            _clear_selected_flags_kernel,
+            dim=self.constraint_overflow.shape[0],
+            inputs=[world_mask],
+            outputs=[self.constraint_overflow],
+            device=self.device,
+        )
 
     @property
     def supported_observables(self) -> frozenset[str]:

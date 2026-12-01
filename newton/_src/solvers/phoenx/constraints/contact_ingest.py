@@ -900,11 +900,25 @@ def _contact_warmstart_gather_kernel(
     contacts: ContactViews,
     cid_base: wp.int32,
     direct_cid_map: wp.int32,
+    reduction_overflow: wp.array[wp.int32],
     cid_of_contact: wp.array[wp.int32],
     cc: ContactContainer,
+    world_overflow: wp.array[wp.bool],
 ):
-    """Seed canonical contact rows from compact matched impulse history."""
+    """Seed canonical contact rows from compact matched impulse history.
+
+    Also latches ``world_overflow`` for every world when the collision pass lost
+    contacts: the narrow phase keeps counting past its buffer, and the contact
+    reducer raises ``reduction_overflow``. Neither records the world of a lost
+    contact.
+    """
     k = wp.tid()
+    if k == wp.int32(0):
+        if contacts.rigid_contact_count[0] > contacts.rigid_contact_shape0.shape[0] or reduction_overflow[
+            0
+        ] != wp.int32(0):
+            for world in range(world_overflow.shape[0]):
+                world_overflow[world] = True
     contact_count = _clamp_contact_count(contacts.rigid_contact_count, pair_id.shape[0])
     if k >= contact_count:
         return
@@ -1446,9 +1460,15 @@ def gather_contact_warmstart(
     *,
     carry_impulses: bool = True,
     direct_shape_pair_runs: bool = False,
+    reduction_overflow: wp.array[wp.int32] | None = None,
+    world_overflow: wp.array[wp.bool] | None = None,
 ) -> None:
     """Copy prev-frame state into ``cc`` for matched contacts; initialise
     PhoenX-style for unmatched contacts.
+
+    ``world_overflow`` (one flag per world plus the global entry) is set for
+    every entry when the collision pass lost contacts to its buffer or to
+    contact reduction (``reduction_overflow``, the contacts' reducer flag).
 
     Launched contact-major so canonical SOA state is accessed coalesced and
     stamps the accepted contact-to-column map without a second pass.
@@ -1459,6 +1479,10 @@ def gather_contact_warmstart(
     """
     device_obj = wp.get_device(device)
     max_blocks = max(1, int(getattr(device_obj, "sm_count", 1))) * 4
+    if reduction_overflow is None:
+        reduction_overflow = wp.zeros(1, dtype=wp.int32, device=device)
+    if world_overflow is None:
+        world_overflow = wp.zeros(1, dtype=wp.bool, device=device)
     wp.launch(
         kernel=_contact_warmstart_gather_kernel,
         dim=max(1, scratch.rigid_contact_max),
@@ -1475,8 +1499,9 @@ def gather_contact_warmstart(
             contacts,
             wp.int32(cid_base),
             wp.int32(1 if direct_shape_pair_runs else 0),
+            reduction_overflow,
         ],
-        outputs=[cid_of_contact, cc],
+        outputs=[cid_of_contact, cc, world_overflow],
         device=device,
         max_blocks=max_blocks,
     )
