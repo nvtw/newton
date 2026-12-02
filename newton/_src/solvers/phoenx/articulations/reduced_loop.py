@@ -22,11 +22,8 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
     soft_constraint_coefficients,
 )
 from newton._src.solvers.phoenx.constraints.contact_endpoint import (
-    _apply_articulation_response,
     _articulation_pair_wrench_response,
     _articulation_scratch_response,
-    _articulation_seeded_wrench_response,
-    _clear_articulation_wrenches,
 )
 from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block
 from newton._src.solvers.phoenx.helpers.math_helpers import apply_body_spatial_impulse, create_orthonormal
@@ -900,6 +897,8 @@ def _solve_reduced_loop_trees_direct_kernel(
     inverse_mass: wp.array3d[wp.float32],
     coupling: wp.array3d[wp.float32],
     multiplier: wp.array2d[wp.float32],
+    body_response: wp.array[wp.spatial_vector],
+    joint_response: wp.array[wp.float32],
     active_rows: wp.array2d[wp.int32],
     system: wp.array3d[wp.float32],
     rhs: wp.array2d[wp.float32],
@@ -915,8 +914,9 @@ def _solve_reduced_loop_trees_direct_kernel(
     positive definite system replaces the sweeps. Rows that their loop's own block drops as
     dependent keep a zero impulse, as in the sweeps, and stay out of the system.
 
-    One block of :data:`_DIRECT_BLOCK_DIM` lanes solves each tree in its ``system`` scratch;
-    the summed impulses reach the tree in one traversal.
+    One block of :data:`_DIRECT_BLOCK_DIM` lanes solves each tree in its ``system`` scratch
+    and applies the impulses through the joint and link responses that
+    :func:`_assemble_reduced_loop_tree_columns_kernel` left for every column.
     """
     thread = wp.tid()
     tree = thread // _DIRECT_BLOCK_DIM
@@ -1049,7 +1049,8 @@ def _solve_reduced_loop_trees_direct_kernel(
                 rhs[tree, index] = rhs[tree, index] - system[tree, pivot, index] * solution
         sync_block()
 
-    # Scatter the impulse changes back to padded rows: dropped rows change by zero.
+    # Scatter the impulses to padded rows: the change, or with a warm start the whole
+    # multiplier, which the bodies have not felt yet. Dropped rows change by zero.
     for iteration in range(row_iterations):
         padded = lane + iteration * _DIRECT_BLOCK_DIM
         if padded < row_capacity:
@@ -1065,38 +1066,47 @@ def _solve_reduced_loop_trees_direct_kernel(
             multiplier[loop, row] = multiplier[loop, row] + rhs[tree, index]
             pivots[tree, padded] = rhs[tree, index]
     sync_block()
-    if lane != wp.int32(0) or tree_count == wp.int32(0):
+    if warmstart:
+        for iteration in range(row_iterations):
+            padded = lane + iteration * _DIRECT_BLOCK_DIM
+            slot = padded // _MAX_ROWS
+            row = padded - slot * _MAX_ROWS
+            if padded < row_capacity and slot < tree_count:
+                loop = tree_loops[first + slot]
+                if row < row_count[loop]:
+                    pivots[tree, padded] = multiplier[loop, row]
+        sync_block()
+    if tree_count == wp.int32(0):
         return
 
-    joint = loop_joint[tree_loops[first]]
+    # The assembly left every column's joint and link response in its scratch copy, so
+    # the impulses reach the tree as dense sums, one joint or link per lane.
     data = bodies.reduced
+    joint = loop_joint[tree_loops[first]]
     articulation = wp.max(
         data.body_articulation[joint_parent[joint] + wp.int32(1)],
         data.body_articulation[joint_child[joint] + wp.int32(1)],
     )
-    origin = data.articulation_origin[articulation]
-    _clear_articulation_wrenches(bodies, articulation)
-    for slot in range(tree_count):
-        loop = tree_loops[first + slot]
-        joint = loop_joint[loop]
-        wrench0 = wp.spatial_vector()
-        wrench1 = wp.spatial_vector()
-        for row in range(_MAX_ROWS):
-            if wp.int32(row) < row_count[loop]:
-                # Without a warm start the entry multipliers already acted on the bodies.
-                impulse = multiplier[loop, row]
-                if not warmstart:
-                    impulse = pivots[tree, slot * _MAX_ROWS + wp.int32(row)]
-                wrench0 += impulse * row_wrench0[loop, row]
-                wrench1 += impulse * row_wrench1[loop, row]
-        body0 = joint_parent[joint] + wp.int32(1)
-        body1 = joint_child[joint] + wp.int32(1)
-        if data.body_articulation[body0] == articulation:
-            data.body_work[body0 - wp.int32(1)] -= _tile_wrench_about_origin(wrench0, origin)
-        if data.body_articulation[body1] == articulation:
-            data.body_work[body1 - wp.int32(1)] -= _tile_wrench_about_origin(wrench1, origin)
-    _articulation_seeded_wrench_response(bodies, articulation)
-    _apply_articulation_response(bodies, articulation)
+    start = data.articulation_start[articulation]
+    end = data.articulation_end[articulation]
+    dof_start = data.joint_qd_start[start]
+    for dof in range(dof_start + lane, data.joint_qd_start[end], _DIRECT_BLOCK_DIM):
+        joint_change = wp.float32(0.0)
+        for copy in range(row_capacity):
+            joint_change += pivots[tree, copy] * joint_response[dof * row_capacity + copy]
+        data.joint_qd[dof] += joint_change
+    for tree_joint in range(start + lane, end, _DIRECT_BLOCK_DIM):
+        child = data.joint_child[tree_joint]
+        link_change = wp.spatial_vector()
+        for copy in range(row_capacity):
+            link_change += pivots[tree, copy] * body_response[child * row_capacity + copy]
+        body = child + wp.int32(1)
+        omega = wp.spatial_bottom(link_change)
+        local_com_position = wp.transform_get_translation(data.body_q_com[child])
+        bodies.angular_velocity[body] = bodies.angular_velocity[body] + omega
+        bodies.velocity[body] = (
+            bodies.velocity[body] + wp.spatial_top(link_change) + wp.cross(omega, local_com_position)
+        )
 
 
 class ReducedLoopSystem:
@@ -1374,36 +1384,7 @@ class ReducedLoopSystem:
                 device=self.device,
             )
         if self.contact_space:
-            wp.launch(
-                _solve_reduced_loop_trees_direct_kernel,
-                dim=self.tree_count * _DIRECT_BLOCK_DIM,
-                inputs=[
-                    self.tree_start,
-                    self.tree_loops,
-                    wp.int32(self.max_tree_loops),
-                    wp.int32(_MAX_ROWS * self.max_tree_loops),
-                    self.loop_joint,
-                    model.joint_parent,
-                    model.joint_child,
-                    bodies,
-                    idt,
-                    wp.bool(use_bias),
-                    wp.bool(warmstart),
-                    self.row_count,
-                    self.row_wrench0,
-                    self.row_wrench1,
-                    self.row_bias,
-                    self.inverse_mass,
-                    self.coupling,
-                    self.multiplier,
-                    self.direct_active_rows,
-                    self.direct_system,
-                    self.direct_rhs,
-                    self.direct_pivots,
-                ],
-                block_dim=_DIRECT_BLOCK_DIM,
-                device=self.device,
-            )
+            self._solve_trees_direct(model, bodies, idt, use_bias=use_bias, warmstart=warmstart)
             return
         for iteration in range(iterations):
             for color_offset in range(self.color_count):
@@ -1432,6 +1413,48 @@ class ReducedLoopSystem:
                     ],
                     device=self.device,
                 )
+
+    def _solve_trees_direct(
+        self, model: Model, bodies: BodyContainer, idt: wp.float32, *, use_bias: bool, warmstart: bool
+    ):
+        wp.launch(
+            _solve_reduced_loop_trees_direct_kernel,
+            dim=self.tree_count * _DIRECT_BLOCK_DIM,
+            inputs=[
+                self.tree_start,
+                self.tree_loops,
+                wp.int32(self.max_tree_loops),
+                wp.int32(_MAX_ROWS * self.max_tree_loops),
+                self.loop_joint,
+                model.joint_parent,
+                model.joint_child,
+                bodies,
+                idt,
+                wp.bool(use_bias),
+                wp.bool(warmstart),
+                self.row_count,
+                self.row_wrench0,
+                self.row_wrench1,
+                self.row_bias,
+                self.inverse_mass,
+                self.coupling,
+                self.multiplier,
+                self.column_body_response,
+                self.column_joint_response,
+                self.direct_active_rows,
+                self.direct_system,
+                self.direct_rhs,
+                self.direct_pivots,
+            ],
+            block_dim=_DIRECT_BLOCK_DIM,
+            device=self.device,
+        )
+
+    def resolve(self, model: Model, bodies: BodyContainer, idt: wp.float32, *, use_bias: bool) -> None:
+        """Solve the tree loops again at the pose of the last :meth:`solve`, after other blocks moved the bodies."""
+        if self.count == 0 or not self.contact_space:
+            return
+        self._solve_trees_direct(model, bodies, idt, use_bias=use_bias, warmstart=False)
 
 
 __all__ = ["ReducedLoopSystem"]

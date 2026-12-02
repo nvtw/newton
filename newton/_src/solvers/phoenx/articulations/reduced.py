@@ -5499,6 +5499,7 @@ class ReducedPhoenXArticulation:
             use_bias=not relax,
             prepare=prepare,
         )
+        self.loop_system.resolve(self.model, self.bodies, idt, use_bias=not relax)
 
     def export_step(self, state: State) -> None:
         """Export authoritative generalized coordinates to common Newton state."""

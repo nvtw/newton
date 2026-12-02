@@ -1021,12 +1021,22 @@ DR Legs reduced, 1024 worlds, RTX 3080 Laptop, 4 substeps x 8 iterations:
 | one tiled assembly launch for all loops | - | 5.6 ms x 8 (no gain: tile barriers, not occupancy) |
 | per-column assembly, copy-major scratch | 88 | assembly 3.8 ms, direct 4.2 ms per call |
 | interleaved scratch copies, compacted rows | 47 | assembly 0.87 ms, direct 1.8 ms per call |
+| second direct solve after the contacts | 61 | direct 1.55 ms x 16 |
+| impulses applied as dense sums of the assembled column responses | 50 | direct 0.86 ms x 16 |
 
 `drlegs_check.py phoenx reduced` (8 worlds, walking, 5 s): the sweeps went
 non-finite (pelvis at 1.18 m at 2 s, NaN at 5 s); the direct solve stays
-finite with 1.4-2.3 mm loop gaps, but DR Legs still falls at about 3 s,
-like MuJoCo Warp and Steel. The contacts still follow the loops in one
-block pass per solve.
+finite with 1.4-2.3 mm loop gaps. The contacts follow the loops in one
+block pass per solve, so a second direct solve after them (same pose,
+same factor inputs, no reassembly) closes the loops to 0.1-0.3 mm. DR
+Legs still falls at about 3 s in reduced mode, like MuJoCo Warp and
+Steel, with and without the second solve; `maximal_direct` keeps walking.
+
+The serial tree traversal that applied the summed impulses cost about
+0.7 ms of the 1.55 ms direct solve: one lane walked 31 joints three
+times. The column assembly already holds every joint's and link's
+response to every unit row impulse, so 32 lanes now add the impulses as
+dense sums over the columns instead.
 
 Refuted or hazardous on this toolchain (Warp 1.20.0.dev20261117, CUDA 13.4):
 
