@@ -55,6 +55,7 @@ class TestReducedRelaxationSchedule(unittest.TestCase):
             model=object(),
             bodies=object(),
             loop_system=Mock(),
+            coupling_system=None,
             _refresh_impulse_response=Mock(),
         )
         for policy in ("final_substep", "each_substep"):

@@ -3302,8 +3302,12 @@ class TestG1PhoenXRL(unittest.TestCase):
 
         self.assertEqual(bf16.manual_forward_dtype, "bfloat16")
         self.assertIsNotNone(bf16._manual_encoder_weight_bf16)
-        self.assertFalse(bf16._manual_combined)
-        self.assertEqual(len(bf16._manual_combined_bf16), 1)
+        # Only cuBLAS writes the gate pre-activations in bf16; without it they stay float32.
+        if bf16._use_cublas_bfloat16:
+            self.assertFalse(bf16._manual_combined)
+            self.assertEqual(len(bf16._manual_combined_bf16), 1)
+        else:
+            self.assertFalse(bf16._manual_combined_bf16)
         np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=2.0e-2, atol=2.0e-2)
 
     def test_bf16_tiled_mlp_forward_matches_numpy_in_graph(self) -> None:
