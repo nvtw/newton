@@ -104,6 +104,7 @@ from newton._src.solvers.phoenx.helpers.lane_collectives import (
     lane_ballot,
     masked_shuffle_spatial,
     shuffle_lane_float,
+    subgroup_shuffle_int,
     sync_lane_mask,
     sync_lanes,
 )
@@ -1551,101 +1552,128 @@ def _gather_packed_contact_points(
         return
 
     page_end = page_start + count
+    # The lanes load the point counts of up to lane_count columns at once and scan them; each
+    # lane then forms its points of those columns, so a page's points are formed in one pass
+    # instead of one pass per column.
+    batch = start
     point_offset = wp.int32(0)
-    for index in range(start, end):
-        column = scheduled_column[index]
-        column_count = contact_get_contact_count(columns, column)
-        column_end = point_offset + column_count
-        global_point = wp.max(point_offset, page_start) + lane
-        column_page_end = wp.min(column_end, page_end)
-        while global_point < column_page_end:
-            point = global_point - page_start
-            offset = global_point - point_offset
-            contact = contact_get_contact_first(columns, column) + offset
-            body0 = contact_get_body1(columns, column)
-            body1 = contact_get_body2(columns, column)
-            n = cc_get_normal(cc, contact)
-            t0 = cc_get_tangent1(cc, contact)
-            t1 = wp.cross(n, t0)
-            local0, extra0 = contact_side_witness(contacts, contact, wp.int32(0))
-            local1, extra1 = contact_side_witness(contacts, contact, wp.int32(1))
-            offset0 = (
-                wp.quat_rotate(bodies.orientation[body0], local0 - bodies.body_com[body0])
-                + (contacts.rigid_contact_margin0[contact] + extra0) * n
-            )
-            offset1 = (
-                wp.quat_rotate(bodies.orientation[body1], local1 - bodies.body_com[body1])
-                - (contacts.rigid_contact_margin1[contact] + extra1) * n
-            )
-            position0 = bodies.position[body0]
-            position1 = bodies.position[body1]
-            p0 = position0 + offset0
-            p1 = position1 + offset1
-            separation = p1 - p0
-            weight0 = contact_point_weight(bodies, body0, body1)
-            contact_point = weight0 * p0 + (wp.float32(1.0) - weight0) * p1
-            if prepare:
-                bias_contact_point = contact_point
-                _prepare_contact_bias_geometry(
+    while batch < end and point_offset < page_end:
+        batch_column = wp.int32(-1)
+        batch_count = wp.int32(0)
+        if batch + lane < end:
+            batch_column = scheduled_column[batch + lane]
+            batch_count = contact_get_contact_count(columns, batch_column)
+        # Inclusive scan of the counts over the lanes.
+        batch_end = batch_count
+        shift = wp.int32(1)
+        while shift < lane_count:
+            below = subgroup_shuffle_int(batch_end, wp.max(lane - shift, wp.int32(0)), lane_count)
+            if lane >= shift:
+                batch_end += below
+            shift += shift
+        batch_total = subgroup_shuffle_int(batch_end, lane_count - wp.int32(1), lane_count)
+        first_point = wp.max(point_offset, page_start)
+        last_point = wp.min(point_offset + batch_total, page_end)
+        round_point = first_point
+        while round_point < last_point:
+            global_point = round_point + lane
+            # The batch column of the lane's point: the count of columns that end at or before it.
+            source = wp.int32(0)
+            for other in range(lane_count):
+                if point_offset + subgroup_shuffle_int(batch_end, other, lane_count) <= global_point:
+                    source += wp.int32(1)
+            source = wp.min(source, lane_count - wp.int32(1))
+            column = subgroup_shuffle_int(batch_column, source, lane_count)
+            column_start = point_offset + subgroup_shuffle_int(batch_end - batch_count, source, lane_count)
+            if global_point < last_point:
+                point = global_point - page_start
+                offset = global_point - column_start
+                contact = contact_get_contact_first(columns, column) + offset
+                body0 = contact_get_body1(columns, column)
+                body1 = contact_get_body2(columns, column)
+                n = cc_get_normal(cc, contact)
+                t0 = cc_get_tangent1(cc, contact)
+                t1 = wp.cross(n, t0)
+                local0, extra0 = contact_side_witness(contacts, contact, wp.int32(0))
+                local1, extra1 = contact_side_witness(contacts, contact, wp.int32(1))
+                offset0 = (
+                    wp.quat_rotate(bodies.orientation[body0], local0 - bodies.body_com[body0])
+                    + (contacts.rigid_contact_margin0[contact] + extra0) * n
+                )
+                offset1 = (
+                    wp.quat_rotate(bodies.orientation[body1], local1 - bodies.body_com[body1])
+                    - (contacts.rigid_contact_margin1[contact] + extra1) * n
+                )
+                position0 = bodies.position[body0]
+                position1 = bodies.position[body1]
+                p0 = position0 + offset0
+                p1 = position1 + offset1
+                separation = p1 - p0
+                weight0 = contact_point_weight(bodies, body0, body1)
+                contact_point = weight0 * p0 + (wp.float32(1.0) - weight0) * p1
+                if prepare:
+                    bias_contact_point = contact_point
+                    _prepare_contact_bias_geometry(
+                        bodies,
+                        body0,
+                        body1,
+                        wp.bool(False),
+                        cc,
+                        contacts,
+                        contact,
+                        idt,
+                        bias_rate,
+                        n,
+                        t0,
+                        t1,
+                        separation,
+                        bias_contact_point - position0,
+                        bias_contact_point - position1,
+                    )
+                point_contact[packed_articulation, point] = contact
+                point_column[packed_articulation, point] = column
+                point0[packed_articulation, point] = contact_point
+                point1[packed_articulation, point] = contact_point
+                normal[packed_articulation, point] = n
+                tangent0[packed_articulation, point] = t0
+
+                relative = wp.vec3(0.0)
+                if link_velocity:
+                    relative = _deferred_point_velocity(bodies, body1, contact_point) - _deferred_point_velocity(
+                        bodies, body0, contact_point
+                    )
+                else:
+                    if bodies.reduced.body_articulation[body1] < wp.int32(0) and _external_owner(
+                        bodies, body1
+                    ) == wp.int32(-1):
+                        relative += _point_velocity(bodies, body1, contact_point)
+                    if bodies.reduced.body_articulation[body0] < wp.int32(0) and _external_owner(
+                        bodies, body0
+                    ) == wp.int32(-1):
+                        relative -= _point_velocity(bodies, body0, contact_point)
+                row = wp.int32(3) * point
+                row_velocity[packed_articulation, row] = wp.dot(relative, n)
+                row_velocity[packed_articulation, row + wp.int32(1)] = wp.dot(relative, t0)
+                row_velocity[packed_articulation, row + wp.int32(2)] = wp.dot(relative, t1)
+
+                _store_packed_contact_wrenches(
                     bodies,
+                    packed_articulation,
+                    row,
                     body0,
                     body1,
-                    wp.bool(False),
-                    cc,
-                    contacts,
-                    contact,
-                    idt,
-                    bias_rate,
+                    contact_point,
                     n,
                     t0,
                     t1,
-                    separation,
-                    bias_contact_point - position0,
-                    bias_contact_point - position1,
+                    row_body,
+                    row_wrench,
+                    row_body_pair,
+                    row_wrench_pair,
                 )
-            point_contact[packed_articulation, point] = contact
-            point_column[packed_articulation, point] = column
-            point0[packed_articulation, point] = contact_point
-            point1[packed_articulation, point] = contact_point
-            normal[packed_articulation, point] = n
-            tangent0[packed_articulation, point] = t0
-
-            relative = wp.vec3(0.0)
-            if link_velocity:
-                relative = _deferred_point_velocity(bodies, body1, contact_point) - _deferred_point_velocity(
-                    bodies, body0, contact_point
-                )
-            else:
-                if bodies.reduced.body_articulation[body1] < wp.int32(0) and _external_owner(bodies, body1) == wp.int32(
-                    -1
-                ):
-                    relative += _point_velocity(bodies, body1, contact_point)
-                if bodies.reduced.body_articulation[body0] < wp.int32(0) and _external_owner(bodies, body0) == wp.int32(
-                    -1
-                ):
-                    relative -= _point_velocity(bodies, body0, contact_point)
-            row = wp.int32(3) * point
-            row_velocity[packed_articulation, row] = wp.dot(relative, n)
-            row_velocity[packed_articulation, row + wp.int32(1)] = wp.dot(relative, t0)
-            row_velocity[packed_articulation, row + wp.int32(2)] = wp.dot(relative, t1)
-
-            _store_packed_contact_wrenches(
-                bodies,
-                packed_articulation,
-                row,
-                body0,
-                body1,
-                contact_point,
-                n,
-                t0,
-                t1,
-                row_body,
-                row_wrench,
-                row_body_pair,
-                row_wrench_pair,
-            )
-            global_point += lane_count
-        point_offset = column_end
+            round_point += lane_count
+        point_offset += batch_total
+        batch += lane_count
 
 
 @wp.kernel(enable_backward=False, module="reduced_contact_gather_packed")
