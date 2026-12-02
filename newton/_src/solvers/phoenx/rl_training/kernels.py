@@ -260,12 +260,6 @@ def pack_ppo_update_stats_kernel(
 
 
 @wp.kernel
-def zero_2d_tail_rows_kernel(start_row: wp.int32, x: wp.array2d[wp.float32]):
-    row, col = wp.tid()
-    x[start_row + row, col] = wp.float32(0.0)
-
-
-@wp.kernel
 def zero_3d_kernel(x: wp.array3d[wp.float32]):
     i, j, k = wp.tid()
     x[i, j, k] = wp.float32(0.0)

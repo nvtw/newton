@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import itertools
 import math
 import re
 import tempfile
@@ -2939,6 +2940,49 @@ class TestG1PhoenXRL(unittest.TestCase):
         wp.capture_launch(capture.graph)
         for parameter, first in zip(bf16.parameters(), bf16_first, strict=True):
             np.testing.assert_array_equal(parameter.grad.numpy(), first)
+
+    def test_manual_backward_ignores_dirty_reserved_rows(self) -> None:
+        device = require_cuda_graph_capture("PhoenX manual-backward dirty-buffer tests")
+        rows = 3
+        capacity = 8
+        rng = np.random.default_rng(20261202)
+        obs = wp.array(rng.uniform(-0.5, 0.5, (rows, 18)).astype(np.float32), device=device)
+        grad = wp.array(rng.uniform(-0.2, 0.2, (rows, 5)).astype(np.float32), device=device)
+        empty = wp.empty
+
+        def dirty_empty(*args, **kwargs):
+            # A reused mempool block can hold NaN bits from a previous owner.
+            array = empty(*args, **kwargs)
+            if array.dtype in (wp.float32, wp.bfloat16):
+                array.fill_(float("nan"))
+            return array
+
+        def make_mingru(dtype: str) -> rl.PufferMinGRUNet:
+            return rl.PufferMinGRUNet(
+                input_dim=18,
+                hidden_size=16,
+                output_dim=5,
+                num_layers=2,
+                device=device,
+                seed=7,
+                manual_weight_grad_dtype=dtype,
+            )
+
+        def make_mlp(dtype: str) -> rl.WarpMLP:
+            return rl.WarpMLP((18, 16, 5), activation="elu", device=device, seed=7, manual_weight_grad_dtype=dtype)
+
+        for make_net, dtype in itertools.product((make_mingru, make_mlp), ("float32", "bfloat16")):
+            with self.subTest(network=make_net.__name__, weight_grad_dtype=dtype):
+                grads = []
+                for alloc in (wp.zeros, dirty_empty):
+                    net = make_net(dtype)
+                    with mock.patch.object(wp, "empty", side_effect=alloc):
+                        net.reserve_buffers(capacity)
+                    net.forward_manual(obs)
+                    net.backward_manual(grad)
+                    grads.append([parameter.grad.numpy() for parameter in net.parameters()])
+                for clean, dirty in zip(*grads, strict=True):
+                    np.testing.assert_array_equal(dirty, clean)
 
     def test_cublas_bf16_contractions_match_numpy_in_graph(self) -> None:
         device = require_cuda_graph_capture("PhoenX cuBLAS contraction tests")

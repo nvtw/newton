@@ -52,7 +52,6 @@ from .kernels import (
     unit_normalize_weight_columns_kernel,
     unit_normalize_weight_columns_tile_kernel,
     weight_column_sumsq_kernel,
-    zero_2d_tail_rows_kernel,
     zero_3d_kernel,
 )
 from .kernels_bf16 import (
@@ -419,20 +418,8 @@ class WarpMLP:
                 outputs=[grad_pre],
                 device=self.device,
             )
-            tiled_rows = rows
-            if self.device.is_cuda:
-                # Tiled weight-grad kernels read a rounded-up tile; clear reserved inactive rows.
-                tile_end = min(int(grad_pre.shape[0]), _ceil_div(rows, DENSE_TILE_BATCH) * DENSE_TILE_BATCH)
-                if tile_end > rows:
-                    wp.launch(
-                        zero_2d_tail_rows_kernel,
-                        dim=(tile_end - rows, width),
-                        inputs=[rows],
-                        outputs=[grad_pre],
-                        device=self.device,
-                    )
-                    tiled_rows = tile_end
             x = self._manual_input if layer == 0 else self._manual_outputs[layer - 1]
+            # Tiled kernels take row views so rounded-up batch tiles read zeros, not stale reserved rows.
             if self.device.is_cuda:
                 if self.manual_weight_grad_dtype == "bfloat16":
                     x_bf16 = self._manual_bf16_inputs[layer]
@@ -446,7 +433,7 @@ class WarpMLP:
                     )
                     wp.launch(
                         cast_2d_float_to_bfloat16_kernel,
-                        dim=(rows if self._use_cublas_bfloat16 else tiled_rows, width),
+                        dim=(rows, width),
                         inputs=[grad_pre],
                         outputs=[grad_pre_bf16],
                         device=self.device,
@@ -470,7 +457,7 @@ class WarpMLP:
                                 _ceil_div(int(weight.shape[1]), DENSE_TILE_OUT),
                                 DENSE_WEIGHT_GRAD_KCHUNKS,
                             ),
-                            inputs=[x_bf16, grad_pre_bf16, rows],
+                            inputs=[x_bf16[:rows], grad_pre_bf16[:rows], rows],
                             outputs=[weight_grad_partials],
                             block_dim=DENSE_TILE_BLOCK_DIM,
                             device=self.device,
@@ -491,7 +478,7 @@ class WarpMLP:
                             _ceil_div(int(weight.shape[1]), DENSE_TILE_OUT),
                             DENSE_WEIGHT_GRAD_KCHUNKS,
                         ),
-                        inputs=[x, grad_pre, rows],
+                        inputs=[x[:rows], grad_pre[:rows], rows],
                         outputs=[weight_grad_partials],
                         block_dim=DENSE_TILE_BLOCK_DIM,
                         device=self.device,
@@ -559,8 +546,8 @@ class WarpMLP:
                                     _ceil_div(rows, DENSE_TILE_BATCH),
                                     _ceil_div(int(grad_y.shape[1]), DENSE_TILE_IN),
                                 ),
-                                inputs=[grad_pre_bf16, weight_bf16, int(weight.shape[1])],
-                                outputs=[grad_y],
+                                inputs=[grad_pre_bf16[:rows], weight_bf16, int(weight.shape[1])],
+                                outputs=[grad_y[:rows]],
                                 block_dim=DENSE_TILE_BLOCK_DIM,
                                 device=self.device,
                             )
@@ -571,8 +558,8 @@ class WarpMLP:
                                 _ceil_div(rows, DENSE_TILE_BATCH),
                                 _ceil_div(int(grad_y.shape[1]), DENSE_TILE_IN),
                             ),
-                            inputs=[grad_pre, weight, int(weight.shape[1])],
-                            outputs=[grad_y],
+                            inputs=[grad_pre[:rows], weight, int(weight.shape[1])],
+                            outputs=[grad_y[:rows]],
                             block_dim=DENSE_TILE_BLOCK_DIM,
                             device=self.device,
                         )
@@ -1095,7 +1082,6 @@ class PufferMinGRUNet:
         decoder_input = self._manual_outputs[-1]
         if self._manual_decoder_input_grad is None:
             raise RuntimeError("manual decoder gradient buffer was not initialized")
-        self._zero_tail(output_grad, rows, self.output_dim)
         self._weight_grad(
             decoder_input,
             output_grad,
@@ -1115,7 +1101,6 @@ class PufferMinGRUNet:
             self._manual_decoder_weight_bf16,
         )
         grad_h = self._manual_decoder_input_grad
-        self._zero_tail(grad_h, rows, self.hidden_size)
 
         initial_state = (
             self._manual_initial_state if self._manual_initial_state is not None else self._ensure_state(envs)
@@ -1156,8 +1141,6 @@ class PufferMinGRUNet:
                 outputs=[grad_combined_out, grad_highway],
                 device=self.device,
             )
-            if not direct_bf16_grad:
-                self._zero_tail(grad_combined, rows, 3 * self.hidden_size)
             self._weight_grad(
                 x_in,
                 grad_combined,
@@ -1185,7 +1168,6 @@ class PufferMinGRUNet:
                 device=self.device,
             )
             grad_h = grad_x
-            self._zero_tail(grad_h, rows, self.hidden_size)
 
         self._weight_grad(
             self._manual_input,
@@ -1605,19 +1587,6 @@ class PufferMinGRUNet:
         )
         return scratch.decoder_out[:rows]
 
-    def _zero_tail(self, x: wp.array2d[wp.float32], rows: int, width: int) -> None:
-        if not self.device.is_cuda:
-            return
-        tile_end = min(int(x.shape[0]), _ceil_div(rows, DENSE_TILE_BATCH) * DENSE_TILE_BATCH)
-        if tile_end > rows:
-            wp.launch(
-                zero_2d_tail_rows_kernel,
-                dim=(tile_end - rows, width),
-                inputs=[rows],
-                outputs=[x],
-                device=self.device,
-            )
-
     def _weight_grad(
         self,
         x: wp.array2d[wp.float32],
@@ -1677,7 +1646,8 @@ class PufferMinGRUNet:
                     _ceil_div(int(weight_grad.shape[1]), DENSE_TILE_OUT),
                     DENSE_WEIGHT_GRAD_KCHUNKS,
                 ),
-                inputs=[weight_grad_x, weight_grad_pre, rows],
+                # Row views make the rounded-up batch tile read zeros, not stale reserved rows.
+                inputs=[weight_grad_x[:rows], weight_grad_pre[:rows], rows],
                 outputs=[partials],
                 block_dim=DENSE_TILE_BLOCK_DIM,
                 device=self.device,
@@ -1742,8 +1712,8 @@ class PufferMinGRUNet:
             wp.launch_tiled(
                 input_grad_kernel,
                 dim=(_ceil_div(rows, DENSE_TILE_BATCH), _ceil_div(int(grad_x.shape[1]), DENSE_TILE_IN)),
-                inputs=[input_grad_pre, input_grad_weight, out_dim],
-                outputs=[grad_x],
+                inputs=[input_grad_pre[:rows], input_grad_weight, out_dim],
+                outputs=[grad_x[:rows]],
                 block_dim=DENSE_TILE_BLOCK_DIM,
                 device=self.device,
             )
