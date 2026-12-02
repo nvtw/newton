@@ -107,7 +107,7 @@ def main():
 
     with wp.ScopedDevice("cuda:0"):
         model = _build(args.bed, args.half_width)
-        print("bodies", model.body_count, "shapes", model.shape_count, flush=True)  # noqa: T201
+        print("bodies", model.body_count, "shapes", model.shape_count, flush=True)
         # The plant's solver settings (example_phoenx_bottling_plant).
         solver = newton.solvers.SolverPhoenX(
             model,
@@ -140,7 +140,7 @@ def main():
             for _ in range(args.warmup + args.eager):
                 frame()
             wp.synchronize()
-            print("contacts", contact_count(), flush=True)  # noqa: T201
+            print("contacts", contact_count(), flush=True)
             return
         with wp.ScopedCapture() as capture:
             frame()
@@ -159,7 +159,7 @@ def main():
             times.append((time.perf_counter() - start) * 1000.0 / args.frames)
             if profiled:
                 wp.cuda_profiler_stop()
-        print("ms/frame", " ".join(f"{t:.3f}" for t in times), "contacts", contact_count(), flush=True)  # noqa: T201
+        print("ms/frame", " ".join(f"{t:.3f}" for t in times), "contacts", contact_count(), flush=True)
         if args.dump:
             np.savez(args.dump, q=state.body_q.numpy(), qd=state.body_qd.numpy())
 

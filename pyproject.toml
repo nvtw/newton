@@ -239,6 +239,10 @@ extend-immutable-calls = ["newton.solvers.SolverBase.Observables.field"]
 "!newton/{_src,examples}/**/*" = ["T201"]
 "newton/_src/**/tests/**/*" = ["T201"]
 "newton/_src/solvers/kamino/examples/**/*" = ["T201"]
+# Standalone PhoenX benchmark, study, and tuning scripts print their measurement tables to stdout
+"newton/_src/solvers/phoenx/benchmarks/**/*" = ["T201"]
+"newton/_src/solvers/phoenx/experimental/**/*" = ["T201"]
+"newton/examples/phoenx/tune_phoenx.py" = ["T201"]
 # The example launcher prints its command-line output
 "newton/examples/__init__.py" = ["T201"]
 # TID251 (banned APIs) only applies to tests
