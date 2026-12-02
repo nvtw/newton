@@ -980,6 +980,72 @@ Refuted or deferred:
 | compiling out the midpoint integrator | unchanged; no tree took it |
 | ABA contact tile with the register point solve (`c75d52a85`) | G1 with hands 38.6 -> 38.05 ms: the tile is bound by per-point row loads and DOF-wide tile reductions |
 
+### Per-tree latency of the fused substep (2026-12-02)
+
+Temporary `clock64` probes in both fused kernels (lane 0 of every tree adds
+each phase's cycles to a global counter; graph replay of the benchmark
+scenes, so the cycles include the SM's contention). Cycles per tree and
+launch, base `dcc70d56e`, Anymal 4096 worlds (12 points per tree):
+
+| phase | biased | relax |
+|-------|--------|-------|
+| stage tables, load joint | 5.0k | 4.5k |
+| frames (biased reuses them 3 of 4 substeps) | 3.2k | 0.6k |
+| implicit joint operator, joint init | 10.3k | 6.8k |
+| factor or restore | 8.0k (refactor 25%) | 22.9k |
+| free rates (bias forces, solve) | 11.4k | 0.7k |
+| contact gather | 16.2k | 63.8k |
+| contact chunk: row formation | 31k | 30k |
+| contact chunk: sweeps | 62k | 13k |
+| contact chunk: warm start, coupling, final solve | 12k | 5k |
+| velocity product, kick, drift sums | 21k | |
+| integrate, frames, motion and inertia publish | 24k | |
+| publish rates | 7.9k | 5.2k |
+| total | 220k | 155k |
+
+- The gather walked an articulation's contact columns one after another,
+  one serial pass of dependent global loads per column: four passes for a
+  quadruped. `a0026e864` scans the column counts with shuffles and forms
+  a page's points in one pass: relax gather 64k -> 20k cycles, Anymal
+  18.60 -> 16.03, G1 29-DOF 14.88 -> 12.58, H1 9.32 -> 8.71, G1 with hands
+  21.58 -> 17.49 ms/frame, bitwise.
+- Packed trees have 16 lanes for up to 36 rows: three serial rounds of row
+  formation. `e1c494acd` forms a point's three rows on its lane as one
+  group (shared path and factor loads, overlapping solves) when the rows
+  outnumber the lanes: rows 31k -> 17k cycles, Anymal 15.97 -> 14.89 ms,
+  bitwise elsewhere. On a full warp the groups put three times the work on
+  a third of the lanes (H1 4 points, G1 with hands 8): +2% and +4%, so
+  those kernels keep one row per lane.
+- After both, Anymal biased 207k and relax 108k cycles. Sweep steps (per
+  point and sweep, point 0's lane): entries and three 16-lane reductions
+  535, projection 322, broadcast and update 150 cycles. H1's projection
+  takes 2.6k cycles per step (G1 with hands 450): its feet slide, and the
+  cone projection iterates. Relax factor per refactor: loads 2.9k,
+  composite inertias 2.8k, CRBA 3.9k, height levels 12.0k (G1 with hands
+  31k of 51k, H1 15k of 26k): the level loop is the factor's chain.
+
+Interleaved ms/frame, base `dcc70d56e` against both commits (hashes
+unchanged):
+
+| scene | base | now | MuJoCo Warp |
+|-------|------|-----|-------------|
+| Anymal 4096 worlds | 18.23 | 14.77 | 15.6 |
+| G1 29-DOF 1024 | 14.66 | 12.32 | |
+| G1 29-DOF 2048 | 26.51 | 22.03 | 25.4 |
+| H1 1024 | 9.15 | 8.66 | |
+| G1 with hands 1024 | 21.05 | 17.44 | |
+
+Refuted (interleaved A/B, all bitwise):
+
+| idea | result |
+|------|--------|
+| point groups on full-warp trees too (always, or only when rows > lanes) | H1 +2%, G1 with hands +4-5%, G1 29-DOF +1% |
+| loading the next point's rows and start velocities during the current point's projection | every scene 1-5% slower: the registers cost more than the hidden shared-memory latency |
+| eight descendant rows per factor step (loads of two four-row steps at once, same sums) | unchanged: nvcc already overlaps them |
+| loading a joint's armatures and previous diagonal before any store in the implicit joint operator, joint data from registers | Anymal +1.6%, others unchanged |
+| biased step reading the rows the relax step formed (row cache, single page, no refactor, no free body) | unchanged to +1.5%: the cached path still walks the paths for the start velocities, and the relax step pays the stores |
+| gather issuing the velocity and wrench loads before the bias preparation's stores | unchanged |
+
 ### Reduced loop joints and DR Legs (2026-11-29)
 
 `815565ef3` sweeps the loop joints of one reduced tree in row space: the
