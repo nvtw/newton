@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.phoenx.rl_training.env import collect_ppo_rollout_seed_counter, make_seed_counter
 from newton._src.solvers.phoenx.rl_training.optim import Adam, Muon
 from newton._src.solvers.phoenx.rl_training.pbt import (
     ConfigPBT,
@@ -28,7 +29,8 @@ from newton._src.solvers.phoenx.rl_training.pbt import (
     default_g1_hparam_specs,
     population_based_train,
 )
-from newton._src.solvers.phoenx.rl_training.ppo import ConfigPPO, TrainerPPO
+from newton._src.solvers.phoenx.rl_training.ppo import BufferRollout, ConfigPPO, TrainerPPO
+from newton._src.solvers.phoenx.rl_training.standard_envs import ConfigEnvPendulumV1Warp, EnvPendulumV1Warp
 from newton._src.solvers.phoenx.tests._test_helpers import require_cuda_graph_capture
 
 # ---------------------------------------------------------------------------
@@ -70,7 +72,7 @@ class TestAdamPBTScale(unittest.TestCase):
         wp.capture_launch(cap1.graph)
         after_baseline = param.numpy().copy()
 
-        # Reset param and apply 2× PBT LR
+        # Reset param and apply 2x PBT LR
         param.assign(np.asarray([1.0, 2.0, 3.0], dtype=np.float32))
         opt.step_count = 0
         for m in opt.m:
@@ -188,14 +190,14 @@ class TestTrainerPBTMethods(unittest.TestCase):
         src_before = [p.numpy().copy() for p in src.actor.parameters()]
         dst_before = [p.numpy().copy() for p in dst.actor.parameters()]
         # They should differ now
-        any_different = any(not np.array_equal(s, d) for s, d in zip(src_before, dst_before))
+        any_different = any(not np.array_equal(s, d) for s, d in zip(src_before, dst_before, strict=True))
         self.assertTrue(any_different, "src and dst weights should differ before copy")
 
         # GPU-side copy (no graph needed — copy is launch-and-wait)
         dst.copy_weights_from(src)
         wp.synchronize_device(device)
 
-        for i, (sp, dp) in enumerate(zip(src.actor.parameters(), dst.actor.parameters())):
+        for i, (sp, dp) in enumerate(zip(src.actor.parameters(), dst.actor.parameters(), strict=True)):
             np.testing.assert_array_equal(sp.numpy(), dp.numpy(), err_msg=f"param {i} mismatch after copy")
         np.testing.assert_array_equal(src.actor.log_std.numpy(), dst.actor.log_std.numpy())
 
@@ -349,7 +351,7 @@ class TestPBTCorePythonLogic(unittest.TestCase):
             for i in range(4)
         ]
 
-        workers_out, gen_result, replaced_ids = _exploit_explore(workers, specs, pbt_cfg, rng, generation=0)
+        workers_out, _gen_result, replaced_ids = _exploit_explore(workers, specs, pbt_cfg, rng, generation=0)
 
         # Lowest fitness worker (index 0) should be replaced
         self.assertIn(0, replaced_ids)
@@ -426,7 +428,7 @@ class TestPopulationBasedTrainGeneric(unittest.TestCase):
         specs = [HparamSpec("actor_lr", "log_uniform", 1e-4, 1e-2)]
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            result = population_based_train(
+            population_based_train(
                 train_fn=train_fn,
                 make_config_fn=make_config,
                 get_history_fn=get_history,
@@ -445,7 +447,6 @@ class TestPopulationBasedTrainGeneric(unittest.TestCase):
 
     def test_live_workers_env_reused_across_cycles(self) -> None:
         """The env_id should be the same across cycles for the same worker."""
-        env_ids_by_worker: dict[int, list[int]] = {}
 
         def fake_train_fn(config: _FakeConfig) -> _FakeResult:
             return _FakeResult(
@@ -454,8 +455,6 @@ class TestPopulationBasedTrainGeneric(unittest.TestCase):
                 fitness=0.5,
                 history=[_FakeStats(0.5)],
             )
-
-        persisted_envs: dict[int, int] = {}  # worker_id -> env_id
 
         def fake_continue_fn(result: _FakeResult, config: _FakeConfig) -> _FakeResult:
             return _FakeResult(
@@ -484,7 +483,6 @@ class TestPopulationBasedTrainGeneric(unittest.TestCase):
         original_continue = fake_continue_fn
 
         def tracking_continue(result, config):
-            wid = getattr(config, "_wid", -1)
             seen_env_ids[0].append(result.env_id)
             return original_continue(result, config)
 
@@ -650,13 +648,6 @@ class TestPBTWithTrainerPPOCUDA(unittest.TestCase):
     def test_pbt_live_workers_update_entropy_without_error(self) -> None:
         device = require_cuda_graph_capture("PBT TrainerPPO live-worker tests")
 
-        from newton._src.solvers.phoenx.rl_training.env import collect_ppo_rollout_seed_counter, make_seed_counter
-        from newton._src.solvers.phoenx.rl_training.ppo import BufferRollout
-        from newton._src.solvers.phoenx.rl_training.standard_envs import (
-            ConfigEnvPendulumV1Warp,
-            EnvPendulumV1Warp,
-        )
-
         env_config = ConfigEnvPendulumV1Warp(world_count=8, max_episode_steps=0)
         n_steps = 4
         pop_size = 2
@@ -684,7 +675,7 @@ class TestPBTWithTrainerPPOCUDA(unittest.TestCase):
             )
             for _ in range(pop_size)
         ]
-        for t, b in zip(trainers, buffers):
+        for t, b in zip(trainers, buffers, strict=True):
             t.reserve_update_buffers(b)
 
         # Cycle 1: change entropy on both workers (simulating exploit)
@@ -715,13 +706,13 @@ class TestPBTWithTrainerPPOCUDA(unittest.TestCase):
 
         # Copy inside a graph capture (verifies copy ops are graph-compatible)
         with wp.ScopedCapture(device=device) as cap:
-            for dst, src in zip(trainer_b.actor.parameters(), trainer_a.actor.parameters()):
+            for dst, src in zip(trainer_b.actor.parameters(), trainer_a.actor.parameters(), strict=True):
                 wp.copy(dst, src)
             wp.copy(trainer_b.actor.log_std, trainer_a.actor.log_std)
         wp.capture_launch(cap.graph)
         wp.synchronize_device(device)
 
-        for pa, pb in zip(trainer_a.actor.parameters(), trainer_b.actor.parameters()):
+        for pa, pb in zip(trainer_a.actor.parameters(), trainer_b.actor.parameters(), strict=True):
             np.testing.assert_array_equal(pa.numpy(), pb.numpy())
 
 

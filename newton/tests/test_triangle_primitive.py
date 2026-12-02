@@ -31,7 +31,9 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.inertia import compute_inertia_shape
 from newton._src.geometry.types import GeoType
+from newton._src.geometry.utils import compute_shape_radius
 
 _cuda_available = wp.is_cuda_available()
 
@@ -179,8 +181,6 @@ class TestTriangleInertia(unittest.TestCase):
     """Triangles are modelled as thin prisms of thickness 2 * margin."""
 
     def test_zero_margin_yields_zero_mass(self):
-        from newton._src.geometry.inertia import compute_inertia_shape
-
         # Without thickness the prism collapses to a zero-volume shell:
         # zero mass and zero rotational inertia, but the COM is still the
         # triangle centroid so external mass / inertia overrides resolve
@@ -193,8 +193,6 @@ class TestTriangleInertia(unittest.TestCase):
         self.assertAlmostEqual(np.linalg.norm(np.array(inertia).flatten()), 0.0)
 
     def test_prism_mass_matches_volume_times_density(self):
-        from newton._src.geometry.inertia import compute_inertia_shape
-
         # Right triangle with legs L and c_y has area 0.5 * L * c_y.
         # With margin=t/2, prism volume = area * t = area * 2 * margin.
         L = 2.0
@@ -207,8 +205,6 @@ class TestTriangleInertia(unittest.TestCase):
         self.assertAlmostEqual(m, expected_mass, places=4)
 
     def test_prism_inertia_recovers_known_thin_plate_limits(self):
-        from newton._src.geometry.inertia import compute_inertia_shape
-
         # In the thin-plate limit (t² << triangle extent²) the in-plane
         # inertia I_xx must dominate I_yy and I_zz, because the prism
         # extent along x (the normal direction) shrinks to zero.
@@ -236,8 +232,6 @@ class TestTriangleInertia(unittest.TestCase):
         self.assertGreater(m, 0.0)
 
     def test_compute_shape_radius(self):
-        from newton._src.geometry.utils import compute_shape_radius
-
         # Bounding sphere should enclose B and C around the origin (vertex A).
         r = compute_shape_radius(GeoType.TRIANGLE, (3.0, 4.0, 0.0), None)
         # |AB| = 3, |AC| = sqrt(4^2 + 0^2) = 4 -> max = 4.

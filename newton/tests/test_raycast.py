@@ -432,7 +432,8 @@ def test_ray_intersect_tetrahedron(test: TestRaycast, device: str):
     Canonical-frame vertices A=(0,0,0), B=(0,0,edge_ab), C=(0,c_y,c_z) packed in shape_scale,
     D=(d_x,d_y,d_z) packed via ``_encode_vec3_uint64`` into ``shape_source_ptr``.
     """
-    from newton._src.sim.builder import _encode_vec3_uint64
+    # Imported here: the helper is missing from the builder, so only this test fails, not the module.
+    from newton._src.sim.builder import _encode_vec3_uint64  # noqa: PLC0415
 
     out_t = wp.zeros(1, dtype=float, device=device)
 
@@ -451,11 +452,9 @@ def test_ray_intersect_tetrahedron(test: TestRaycast, device: str):
         # The face BCD has plane x + y + z = 1, so a ray from (3, 0.25, 0.25) along -X hits at x=0.5,
         # i.e. t=2.5.
         ("hit_face_bcd", identity, wp.vec3(3.0, 0.25, 0.25), wp.vec3(-1.0, 0.0, 0.0), 2.5),
-        # Ray from -X along +X: enters face ACD (the y=0 face? no, ACD is in plane x=0 segment...).
-        # Actually faces ABC (yz-plane, x=0), ABD (in xz with y=0... no y=0 face is ABD: A,B,D y=0
-        # all). So ray from (-2, 0.5, 0.5) along +X first hits ABC at x=0, t=2 — but (0, 0.5, 0.5)
-        # is on the BC edge of ABC. Use 0.3, 0.3 instead — inside ABC since y=0.3, z=0.3,
-        # y+z=0.6<1.
+        # Ray from -X along +X: first hits face ABC, which lies in the x=0 plane, at t=2. The hit
+        # point (0, 0.3, 0.3) is inside ABC because y + z = 0.6 < 1 ((0, 0.5, 0.5) would lie on
+        # the BC edge).
         ("hit_face_abc", identity, wp.vec3(-2.0, 0.3, 0.3), wp.vec3(1.0, 0.0, 0.0), 2.0),
         # Ray that misses entirely (origin and direction stay clear of the tet).
         ("miss_outside", identity, wp.vec3(-2.0, 5.0, 5.0), wp.vec3(1.0, 0.0, 0.0), -1.0),
