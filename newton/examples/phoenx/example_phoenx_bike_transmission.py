@@ -9,6 +9,7 @@ The runtime uses the extracted OBJ assets and SI scene descriptors, without USD.
 """
 
 import argparse
+import logging
 import tempfile
 from pathlib import Path
 
@@ -19,6 +20,8 @@ import newton
 import newton.examples
 from newton.examples.phoenx.bike_transmission_scene import SCENE
 from newton.solvers import SolverPhoenX
+
+logger = logging.getLogger(__name__)
 
 ASSETS = Path(newton.examples.get_local_asset_directory("bike_transmission"))
 
@@ -409,13 +412,20 @@ class Example:
         if self.solver_stats and round(self.sim_time / self.frame_dt) % 60 == 0:
             report = self.solver.step_report()
             drivetrain = self.drivetrain_metrics()
-            print(
-                f"PhoenX: {report.num_joints} joints, {report.num_contact_columns} contact columns, "
-                f"{report.num_colors} colors; sizes={report.color_sizes}; "
-                f"group sizes={report.color_group_sizes}; overflow={report.overflow_size}; "
-                f"crank={drivetrain['crank_rpm']:.1f} rpm, rear={drivetrain['rear_rpm']:.1f} rpm, "
-                f"input={drivetrain['crank_drive_power_w']:.2f} W, rear={drivetrain['rear_load_power_w']:.2f} W, "
-                f"efficiency={100.0 * drivetrain['drivetrain_efficiency']:.1f}%"
+            logger.info(
+                "PhoenX: %s joints, %s contact columns, %s colors; sizes=%s; group sizes=%s; overflow=%s; "
+                "crank=%.1f rpm, rear=%.1f rpm, input=%.2f W, rear=%.2f W, efficiency=%.1f%%",
+                report.num_joints,
+                report.num_contact_columns,
+                report.num_colors,
+                report.color_sizes,
+                report.color_group_sizes,
+                report.overflow_size,
+                drivetrain["crank_rpm"],
+                drivetrain["rear_rpm"],
+                drivetrain["crank_drive_power_w"],
+                drivetrain["rear_load_power_w"],
+                100.0 * drivetrain["drivetrain_efficiency"],
             )
 
     def drivetrain_metrics(self):
@@ -502,8 +512,12 @@ class Example:
             if "/Chain/" in SCENE["joints"][i]["label"]:
                 angle = max(0.0, angle - play)
             worst_angle = max(worst_angle, angle)
-        print(f"BikeTransmission maximum joint attachment error: {worst:.6g} m")
-        print(f"BikeTransmission maximum hinge-axis error beyond chain play: {np.rad2deg(worst_angle):.6g} degrees")
+        logger.info(
+            "BikeTransmission maximum joint attachment error: %.6g m\n"
+            "BikeTransmission maximum hinge-axis error beyond chain play: %.6g degrees",
+            worst,
+            np.rad2deg(worst_angle),
+        )
         assert worst_angle < 0.02, f"Misaligned transmission hinge: {worst_angle:.6g} rad"
         assert worst < 0.002, f"Broken transmission joint: {worst:.6g} m"
 

@@ -17,9 +17,13 @@ Run commands:
 
 from __future__ import annotations
 
+import logging
+
 import warp as wp
 
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 try:
     from newton_verification.api import (
@@ -151,7 +155,7 @@ class Example:
             )
         )
         if not self.quiet:
-            print(f"{self.benchmark.metadata.id}: {evaluation.tier.value}")
+            logger.info("%s: %s", self.benchmark.metadata.id, evaluation.tier.value)
 
     @staticmethod
     def create_parser():

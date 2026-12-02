@@ -11,6 +11,8 @@ Run with ``uv run -m newton._src.solvers.phoenx.examples.example_mixed_playgroun
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -30,6 +32,8 @@ from newton._src.solvers.phoenx.rl_training.g1 import (
     _g1_mjcf_with_visual_meshes_without_mesh_colliders,
 )
 from newton.examples.phoenx.example_phoenx_bike_transmission import DEFAULT_STARTUP_RAMP_TIME, build_scene
+
+logger = logging.getLogger(__name__)
 
 G1_COUNT = 50
 G1_COLUMNS = 10
@@ -172,8 +176,9 @@ class Example(KaplaHobermanExample):
         poses = self.state.body_q.numpy()
         root_heights = poses[self.g1_root_bodies, 2] - GROUND_HEIGHT
         fallen = int(np.count_nonzero(root_heights < G1_STANDING_HEIGHT))
-        print(f"[PhoenX Mixed] g1_min_root_height={float(root_heights.min()):.6g} m")
-        print(f"[PhoenX Mixed] g1_fallen={fallen}")
+        logger.info(
+            "[PhoenX Mixed] g1_min_root_height=%.6g m\n[PhoenX Mixed] g1_fallen=%s", float(root_heights.min()), fallen
+        )
         assert fallen == 0, f"{fallen} G1 robots fell below {G1_STANDING_HEIGHT} m"
 
         velocities = self.state.body_qd.numpy()
@@ -189,8 +194,11 @@ class Example(KaplaHobermanExample):
                 pose = wp.transform(wp.vec3(*poses[body, :3]), wp.quat(*poses[body, 3:]))
                 anchors.append(wp.transform_point(pose, wp.vec3(*frame[:3])))
             chain_gap = max(chain_gap, float(wp.length(anchors[0] - anchors[1])))
-        print(f"[PhoenX Mixed] bike_rear_speed_min={float(rear_speed.min()):.6g} rad/s")
-        print(f"[PhoenX Mixed] bike_chain_gap_max={chain_gap:.6g} m")
+        logger.info(
+            "[PhoenX Mixed] bike_rear_speed_min=%.6g rad/s\n[PhoenX Mixed] bike_chain_gap_max=%.6g m",
+            float(rear_speed.min()),
+            chain_gap,
+        )
         assert chain_gap < BIKE_MAX_CHAIN_GAP, f"bike chain pins separated by {chain_gap:.6g} m"
 
 

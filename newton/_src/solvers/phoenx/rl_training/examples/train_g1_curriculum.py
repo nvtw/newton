@@ -20,14 +20,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import newton
 import newton.rl as rl
 from newton._src.solvers.phoenx.rl_training import g1_recipe
+
+logger = logging.getLogger(__name__)
 
 _BASE_TARGET_ENV_OVERRIDES: tuple[tuple[str, Any], ...] = (
     ("reward_mode", "dense_target"),
@@ -431,14 +435,15 @@ def run_curriculum(args: argparse.Namespace) -> list[PhaseG1Result]:
         phase_count=args.phase_count,
     )
     if bool(args.dry_run):
-        print(
+        logger.info(
+            "%s",
             json.dumps(
                 {
                     "recipe": args.recipe,
                     "phases": [{"index": index, **asdict(phase)} for index, phase in selected_phases],
                 },
                 indent=2,
-            )
+            ),
         )
         return []
     if int(args.start_phase) > 0 and args.resume_checkpoint is None:
@@ -498,7 +503,7 @@ def run_curriculum(args: argparse.Namespace) -> list[PhaseG1Result]:
         )
         if not gate_passed and not bool(args.allow_gate_failure):
             raise RuntimeError(f"phase {phase_index} {phase.name!r} failed quality gate: {gate_failures}")
-    print(json.dumps({"summary": str(summary_path), "final_checkpoint": resume_checkpoint}, sort_keys=True))
+    logger.info("%s", json.dumps({"summary": str(summary_path), "final_checkpoint": resume_checkpoint}, sort_keys=True))
     return results
 
 
@@ -569,4 +574,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

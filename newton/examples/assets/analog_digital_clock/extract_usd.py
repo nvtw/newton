@@ -6,6 +6,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import logging
 import pprint
 from pathlib import Path
 
@@ -15,6 +16,8 @@ import warp as wp
 from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
 import newton.usd
+
+logger = logging.getLogger(__name__)
 
 
 def extract(source: Path, destination: Path):
@@ -236,10 +239,12 @@ def extract(source: Path, destination: Path):
         + pprint.pformat(payload, width=120, sort_dicts=False)
         + "\n"
     )
-    print(f"Extracted {len(bodies)} bodies, {len(shapes)} shapes, {len(joints)} joints")
+    logger.info("Extracted %s bodies, %s shapes, %s joints", len(bodies), len(shapes), len(joints))
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--output", type=Path, required=True)

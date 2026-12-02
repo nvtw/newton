@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -26,6 +27,8 @@ import newton.examples
 from .env import collect_ppo_rollout, collect_ppo_rollout_seed_counter, make_seed_counter
 from .flash_sac import ConfigFlashSAC
 from .ppo import BufferRollout, ConfigPPO, TrainerPPO, load_ppo_checkpoint
+
+logger = logging.getLogger(__name__)
 
 ACTION_DIM_ANT = 8
 OBS_DIM_ANT = 34
@@ -978,7 +981,7 @@ def train(args: argparse.Namespace) -> dict[str, object]:
         if args.summary_path is not None:
             Path(args.summary_path).parent.mkdir(parents=True, exist_ok=True)
             Path(args.summary_path).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-        print(json.dumps(result, sort_keys=True))
+        logger.info("%s", json.dumps(result, sort_keys=True))
         return result
     buffer = BufferRollout(
         num_steps=int(args.rollout_steps),
@@ -1025,10 +1028,14 @@ def train(args: argparse.Namespace) -> dict[str, object]:
                     "clip_fraction": float("nan"),
                 }
                 history.append(stats)
-                print(
-                    f"iter={iteration:04d} reward={mean_reward:.3f} done={mean_done:.4f} "
-                    f"success={mean_success:.3f} vx={mean_forward_velocity:.3f} "
-                    f"sps={stats['samples_per_second']:.0f}"
+                logger.info(
+                    "iter=%04d reward=%.3f done=%.4f success=%.3f vx=%.3f sps=%.0f",
+                    iteration,
+                    mean_reward,
+                    mean_done,
+                    mean_success,
+                    mean_forward_velocity,
+                    stats["samples_per_second"],
                 )
             trainer.iteration = iteration + 1
             if (
@@ -1069,11 +1076,19 @@ def train(args: argparse.Namespace) -> dict[str, object]:
             if int(args.log_interval) > 0 and (
                 iteration % int(args.log_interval) == 0 or local_iteration == int(args.iterations) - 1
             ):
-                print(
-                    f"iter={iteration:04d} reward={mean_reward:.3f} done={mean_done:.4f} "
-                    f"success={mean_success:.3f} vx={mean_forward_velocity:.3f} "
-                    f"sps={stats['samples_per_second']:.0f} rollout={rollout_seconds:.3f}s update={update_seconds:.3f}s "
-                    f"pi_loss={update_stats.policy_loss:.4f} v_loss={update_stats.value_loss:.4f}"
+                logger.info(
+                    "iter=%04d reward=%.3f done=%.4f success=%.3f vx=%.3f sps=%.0f rollout=%.3fs update=%.3fs "
+                    "pi_loss=%.4f v_loss=%.4f",
+                    iteration,
+                    mean_reward,
+                    mean_done,
+                    mean_success,
+                    mean_forward_velocity,
+                    stats["samples_per_second"],
+                    rollout_seconds,
+                    update_seconds,
+                    update_stats.policy_loss,
+                    update_stats.value_loss,
                 )
             trainer.iteration = iteration + 1
             if (
@@ -1099,7 +1114,7 @@ def train(args: argparse.Namespace) -> dict[str, object]:
     if args.summary_path is not None:
         Path(args.summary_path).parent.mkdir(parents=True, exist_ok=True)
         Path(args.summary_path).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    print(json.dumps(result, sort_keys=True))
+    logger.info("%s", json.dumps(result, sort_keys=True))
     return result
 
 
@@ -1194,4 +1209,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

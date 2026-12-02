@@ -16,6 +16,7 @@ runtime request fails, and the bridge breaks and is rebuilt at least once.
 """
 
 import itertools
+import logging
 
 import numpy as np
 import warp as wp
@@ -23,6 +24,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.solvers import SolverPhoenX, phoenx
+
+logger = logging.getLogger(__name__)
 
 GAP = 14.0  # gorge width [m]
 PLANKS = 32
@@ -458,7 +461,7 @@ class Example:
     def test_final(self):
         """The bridge broke and was rebuilt, and every runtime request succeeded."""
         _, _, frames, breaks, rebuilds = (int(v) for v in self.state.numpy())
-        print(f"PhoenX bridge: {breaks} hinges broke, {rebuilds} rebuilds in {frames} frames")
+        logger.info("PhoenX bridge: %s hinges broke, %s rebuilds in %s frames", breaks, rebuilds, frames)
         assert int(self.solver.dynamics.error_count.numpy()[0]) == 0
         assert breaks > 0 and rebuilds > 0, "the bridge never broke and rebuilt"
 

@@ -14,6 +14,8 @@ Success criteria: in test mode, body states stay finite, 99% of joints stay with
 no runtime request fails, and the live bodies follow the spawn rate up to the budget.
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -21,6 +23,8 @@ import newton
 import newton.examples
 from newton.examples.phoenx.ragdoll_pile_scene import BODIES, JOINTS
 from newton.solvers import SolverPhoenX, phoenx
+
+logger = logging.getLogger(__name__)
 
 STEPS = 8  # staircase steps
 STEP_RISE, STEP_RUN = 0.35, 0.8  # [m]
@@ -325,7 +329,12 @@ class Example:
     def test_final(self):
         """Live bodies follow the spawn rate up to the budget, and every request succeeded."""
         frames, spawned, removed, live = (int(v) for v in self.counters.numpy())
-        print(f"PhoenX articulation rain: {spawned - removed} articulations with {live} bodies after {frames} frames")
+        logger.info(
+            "PhoenX articulation rain: %s articulations with %s bodies after %s frames",
+            spawned - removed,
+            live,
+            frames,
+        )
         assert int(self.solver.dynamics.error_count.numpy()[0]) == 0
         assert live <= self.budget + max(TEMPLATE_BODIES)
         assert live >= min(self.budget - max(TEMPLATE_BODIES), 0.8 * frames * self.rate * min(TEMPLATE_BODIES))

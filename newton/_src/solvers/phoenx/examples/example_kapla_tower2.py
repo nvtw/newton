@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 import sys
@@ -61,6 +62,8 @@ from newton._src.solvers.phoenx.simulation import PhoenXWorld
 from newton._src.solvers.phoenx.solver_config import (
     PHOENX_CONTACT_MATCHING,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # Patch ``state.body_q`` for the camera collider so Newton's
@@ -323,14 +326,18 @@ class Example:
         # pair allocation.
         self.model = builder.finalize(skip_shape_contact_pairs=True)
         total_tower_bricks = sum(len(ids) for ids in self._brick_newton_ids)
-        print(
-            f"[PhoenX KaplaTower] bodies={self.model.body_count} "
-            f"shapes={self.model.shape_count} "
-            f"tower_grid={nx}x{ny} "
-            f"tower_bricks={total_tower_bricks} "
-            f"filtered_bricks={self._num_filtered_bricks} "
-            f"camera_collider={'yes' if self._camera_body_newton_id is not None else 'no'} "
-            f"brick_full_extents={BRICK_FULL_EXTENTS} scale={GLOBAL_SCALING}"
+        logger.info(
+            "[PhoenX KaplaTower] bodies=%s shapes=%s tower_grid=%sx%s tower_bricks=%s filtered_bricks=%s "
+            "camera_collider=%s brick_full_extents=%s scale=%s",
+            self.model.body_count,
+            self.model.shape_count,
+            nx,
+            ny,
+            total_tower_bricks,
+            self._num_filtered_bricks,
+            "yes" if self._camera_body_newton_id is not None else "no",
+            BRICK_FULL_EXTENTS,
+            GLOBAL_SCALING,
         )
 
         # SAP broad phase + warm-start contact_matching for stable
@@ -718,11 +725,15 @@ class Example:
         max_d, mean_d, p99_d, worst_idx = self._compute_drift()
         elapsed = time.perf_counter() - self._drift_t_start
         fps = self.frame_index / elapsed if elapsed > 0 else 0.0
-        print(
-            f"[PhoenX KaplaTower] drift@{self.frame_index} "
-            f"max={max_d:.6f} mean={mean_d:.6f} p99={p99_d:.6f} "
-            f"(worst={worst_idx}, {elapsed:.1f}s, {fps:.1f} fps)",
-            flush=True,
+        logger.info(
+            "[PhoenX KaplaTower] drift@%s max=%.6f mean=%.6f p99=%.6f (worst=%s, %.1fs, %.1f fps)",
+            self.frame_index,
+            max_d,
+            mean_d,
+            p99_d,
+            worst_idx,
+            elapsed,
+            fps,
         )
 
     def _report_drift_and_exit(self) -> None:
@@ -736,11 +747,14 @@ class Example:
         warm-up damping effect).
         """
         max_d, mean_d, p99_d, worst_idx = self._compute_drift()
-        print(
-            f"[PhoenX KaplaTower] DRIFT_RESULT frames={self.frame_index} "
-            f"bricks={self._drift_initial_positions.shape[0]} "
-            f"max={max_d:.6f} mean={mean_d:.6f} p99={p99_d:.6f} worst_newton_idx={worst_idx}",
-            flush=True,
+        logger.info(
+            "[PhoenX KaplaTower] DRIFT_RESULT frames=%s bricks=%s max=%.6f mean=%.6f p99=%.6f worst_newton_idx=%s",
+            self.frame_index,
+            self._drift_initial_positions.shape[0],
+            max_d,
+            mean_d,
+            p99_d,
+            worst_idx,
         )
         sys.exit(0)
 
@@ -763,7 +777,12 @@ class Example:
             num_bodies=np.int32(self.world.num_bodies),
             frame_index=np.int32(self.frame_index),
         )
-        print(f"[PhoenX KaplaTower] dumped coloring graph to {out_path} (frame={self.frame_index}, n={n_active})")
+        logger.info(
+            "[PhoenX KaplaTower] dumped coloring graph to %s (frame=%s, n=%s)",
+            out_path,
+            self.frame_index,
+            n_active,
+        )
 
     def _print_step_report(self) -> None:
         report = self.world.step_report()
@@ -782,7 +801,7 @@ class Example:
         if report.per_world_num_colors is not None:
             fields.append(f"per_world_num_colors={report.per_world_num_colors}")
             fields.append(f"per_world_color_sizes={report.per_world_color_sizes}")
-        print("[PhoenX KaplaTower] " + " ".join(fields))
+        logger.info("[PhoenX KaplaTower] %s", " ".join(fields))
 
     def _refresh_sleep_colors(self) -> None:
         """Write sleep-aware colors into ``model.shape_color`` on the

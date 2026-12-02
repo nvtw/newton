@@ -11,9 +11,12 @@ GPU-only -- inline PTX has no CPU fallback.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import warp as wp
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from newton._src.solvers.phoenx.simulation import PhoenXWorld
@@ -78,11 +81,20 @@ def print_column_timings(world: PhoenXWorld, frame: int, label: str = "phoenx") 
     def pct(v: float) -> float:
         return 100.0 * v / total
 
-    print(
-        f"[{label} column timers, frame={frame}] total={total:.1f}us | "
-        f"soft_tet={s:.1f}us ({pct(s):.1f}%) "
-        f"contacts={c:.1f}us ({pct(c):.1f}%) "
-        f"joints={j:.1f}us ({pct(j):.1f}%) "
-        f"cloth_tri={t:.1f}us ({pct(t):.1f}%) "
-        f"cloth_bend={b:.1f}us ({pct(b):.1f}%)"
+    logger.info(
+        "[%s column timers, frame=%s] total=%.1fus | soft_tet=%.1fus (%.1f%%) contacts=%.1fus (%.1f%%) "
+        "joints=%.1fus (%.1f%%) cloth_tri=%.1fus (%.1f%%) cloth_bend=%.1fus (%.1f%%)",
+        label,
+        frame,
+        total,
+        s,
+        pct(s),
+        c,
+        pct(c),
+        j,
+        pct(j),
+        t,
+        pct(t),
+        b,
+        pct(b),
     )

@@ -48,6 +48,7 @@ Runs:
 
 import argparse
 import json
+import logging
 import math
 import time
 import warnings
@@ -69,6 +70,8 @@ from newton.examples.phoenx._bottling_infeed import BOTTLES_PER_MINUTE, BottleSu
 from newton.examples.phoenx._bottling_scene import load_plant
 from newton.geometry import BroadPhaseImplicitTree
 from newton.solvers import SolverPhoenX
+
+logger = logging.getLogger(__name__)
 
 _PRODUCTION_SECONDS = 330.0  # s, the bottling benchmark's default run length
 _CASE_CYCLE_S = 14.9  # s, the source L02 packer's demonstrated case cycle
@@ -675,13 +678,18 @@ class Example:
                     "an upright wet-end bottle must reach the IFM"
                 )
         live = int(self.controller.bottle_count.numpy()[0]) if self.controller is not None else len(bottles)
-        print(
-            f"PhoenX bottling plant: {live} bottles, max initial-stock travel {travel.max():.3f} m, "
-            f"minimum base height {bottles[:, 2].min():.3f} m, "
-            f"{self.contacts.rigid_contact_count.numpy()[0]} contacts, max anchor error {drift:.4f} m at {self.sim_time:.2f} s"
+        logger.info(
+            "PhoenX bottling plant: %s bottles, max initial-stock travel %.3f m, minimum base height %.3f m, "
+            "%s contacts, max anchor error %.4f m at %.2f s",
+            live,
+            travel.max(),
+            bottles[:, 2].min(),
+            self.contacts.rigid_contact_count.numpy()[0],
+            drift,
+            self.sim_time,
         )
         if self.controller is not None:
-            print(json.dumps(self.controller.report(), indent=2))
+            logger.info("%s", json.dumps(self.controller.report(), indent=2))
             assert all(plc.fault is None for plc in self.controller.plcs), "an inlet PLC faulted"
             assert all(line.station != "FAULT" for line in self.controller.case_lines), "a case station faulted"
             assert all(sealer.state != "FAULT" for sealer in self.controller.sealers), "a sealer faulted"
@@ -741,7 +749,7 @@ class Example:
             "warmup_frames": self.args.timing_warmup,
         }
         self.test_final()
-        print(json.dumps(result, indent=2))
+        logger.info("%s", json.dumps(result, indent=2))
         if self.args.timing_output:
             Path(self.args.timing_output).write_text(json.dumps(result, indent=2) + "\n")
 

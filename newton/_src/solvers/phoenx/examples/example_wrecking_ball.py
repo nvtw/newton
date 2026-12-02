@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 import math
 from typing import ClassVar
 
@@ -28,6 +29,8 @@ from newton._src.solvers.phoenx.examples._ported_example_base import (
     default_capsule_half_extents,
     default_sphere_half_extents,
 )
+
+logger = logging.getLogger(__name__)
 
 BUILDING_COLOR = (0.68, 0.70, 0.72)
 FURNITURE_COLOR = (0.58, 0.40, 0.26)
@@ -419,12 +422,17 @@ class Example(PortedExample):
         swung = self.ball_start[0] - ball_position[0]
         drift = np.linalg.norm(body_q[self.structure, :3] - self.struct_pos0, axis=1)
         final_max_speed = float(np.linalg.norm(body_qd[:, 3:6], axis=1).max())
-        print(f"[PhoenX wrecking] ball pos = {np.round(ball_position, 2)} (swung {swung:.2f} m toward building)")
-        print(
-            f"[PhoenX wrecking] peak speed = {getattr(self, 'peak_speed', float('nan')):.1f} m/s "
-            f"final max = {final_max_speed:.2f} m/s"
+        logger.info(
+            "[PhoenX wrecking] ball pos = %s (swung %.2f m toward building)\n"
+            "[PhoenX wrecking] peak speed = %.1f m/s final max = %.2f m/s\n"
+            "[PhoenX wrecking] structure displaced >0.5 m: %s/%s bodies",
+            np.round(ball_position, 2),
+            swung,
+            getattr(self, "peak_speed", float("nan")),
+            final_max_speed,
+            int((drift > 0.5).sum()),
+            len(self.structure),
         )
-        print(f"[PhoenX wrecking] structure displaced >0.5 m: {int((drift > 0.5).sum())}/{len(self.structure)} bodies")
 
 
 def run_example() -> None:

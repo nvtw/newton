@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import time
 from dataclasses import asdict, dataclass
@@ -23,7 +24,10 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
+import newton
 import newton.rl as rl
+
+logger = logging.getLogger(__name__)
 
 _BASE_ENV = {
     "reward_mode": "dense_command",
@@ -749,7 +753,7 @@ def train_single(args: argparse.Namespace) -> dict[str, object]:
         eval_stats = evaluate_checkpoint(trainer, args)
         result = {"final_checkpoint": args.resume_checkpoint, "final_train_stats": {}, "eval_stats": asdict(eval_stats)}
         _write_summary(args, result)
-        print(json.dumps(result, sort_keys=True))
+        logger.info("%s", json.dumps(result, sort_keys=True))
         return result
 
     checkpoint_path = _default_checkpoint_pattern(args, curriculum=False)
@@ -784,7 +788,7 @@ def train_single(args: argparse.Namespace) -> dict[str, object]:
         "eval_stats": asdict(eval_stats) if eval_stats is not None else None,
     }
     _write_summary(args, payload)
-    print(json.dumps(payload, sort_keys=True))
+    logger.info("%s", json.dumps(payload, sort_keys=True))
     return payload
 
 
@@ -810,9 +814,13 @@ def train_curriculum(args: argparse.Namespace) -> dict[str, object]:
         phase_checkpoint_pattern = None
         if checkpoint_pattern is not None:
             phase_checkpoint_pattern = _phase_checkpoint_pattern(checkpoint_pattern, phase, local_index)
-        print(
-            f"phase={local_index}:{phase.name} command={phase.command} iterations={phase_iterations} "
-            f"resume={resume_checkpoint or '-'}"
+        logger.info(
+            "phase=%s:%s command=%s iterations=%s resume=%s",
+            local_index,
+            phase.name,
+            phase.command,
+            phase_iterations,
+            resume_checkpoint or "-",
         )
         result = rl.train_anymal_ppo(
             rl.ConfigTrainAnymalPPO(
@@ -860,13 +868,13 @@ def train_curriculum(args: argparse.Namespace) -> dict[str, object]:
         phase_payloads.append(phase_payload)
         payload = {"recipe": args.recipe, "final_checkpoint": final_checkpoint, "phases": phase_payloads}
         _write_summary(args, payload)
-        print(json.dumps(phase_payload, sort_keys=True))
+        logger.info("%s", json.dumps(phase_payload, sort_keys=True))
         if gate_failures and not bool(args.allow_gate_failure):
             raise RuntimeError(f"Anymal phase {phase.name!r} failed gate: {', '.join(gate_failures)}")
         resume_checkpoint = final_checkpoint
     payload = {"recipe": args.recipe, "final_checkpoint": final_checkpoint, "phases": phase_payloads}
     _write_summary(args, payload)
-    print(json.dumps(payload, sort_keys=True))
+    logger.info("%s", json.dumps(payload, sort_keys=True))
     return payload
 
 
@@ -957,4 +965,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

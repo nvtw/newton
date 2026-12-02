@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import warp as wp
@@ -39,6 +40,8 @@ from newton._src.solvers.phoenx.examples._ported_example_base import (
     default_box_half_extents,
     run_ported_example,
 )
+
+logger = logging.getLogger(__name__)
 
 # Kapla brick full extents [m] -- same prototype as the kapla tower /
 # arena demos (``BRICK_FULL_EXTENTS = (0.2, 2.59875, 0.625)`` at
@@ -247,10 +250,12 @@ class Example(PortedExample):
             total += len(ids)
             extents.extend(default_box_half_extents(*half_extents) for _ in ids)
 
-        print(
-            f"[PhoenX AnotherArena] rings={NUM_RINGS} "
-            f"layers_per_ring={LAYERS_PER_RING} "
-            f"bricks_per_layer={BRICKS_PER_LAYER} total_bricks={total}"
+        logger.info(
+            "[PhoenX AnotherArena] rings=%s layers_per_ring=%s bricks_per_layer=%s total_bricks=%s",
+            NUM_RINGS,
+            LAYERS_PER_RING,
+            BRICKS_PER_LAYER,
+            total,
         )
         return extents
 

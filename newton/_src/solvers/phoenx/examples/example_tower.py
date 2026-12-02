@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import numpy as np
@@ -52,6 +53,8 @@ from newton._src.solvers.phoenx.simulation import PhoenXWorld
 from newton._src.solvers.phoenx.solver_config import (
     PHOENX_CONTACT_MATCHING,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---- Step layout toggle ----
 # Flip this to switch between the two PhoenX dispatch strategies:
@@ -219,7 +222,7 @@ class Example:
         # tower (~1280 planks) but explodes once it's tiled into a
         # grid; safe under SAP/NXN.
         self.model = builder.finalize(skip_shape_contact_pairs=True)
-        print(f"[PhoenX Tower] bodies={self.model.body_count} shapes={self.model.shape_count}")
+        logger.info("[PhoenX Tower] bodies=%s shapes=%s", self.model.body_count, self.model.shape_count)
 
         # Collision pipeline -- contact matching must be enabled for
         # the PhoenX solver's warm-start gather to find last frame's
@@ -315,7 +318,7 @@ class Example:
             step_layout=STEP_LAYOUT,
             device=self.device,
         )
-        print(f"[PhoenX Tower] substeps={self.world.substeps}")
+        logger.info("[PhoenX Tower] substeps=%s", self.world.substeps)
 
         # Viewer set-up: single fixed camera outside the tower aiming
         # roughly at mid-height.

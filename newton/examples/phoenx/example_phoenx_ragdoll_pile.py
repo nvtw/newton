@@ -14,6 +14,7 @@ simulation outcomes; the reference reports averages of 242,026 manifolds,
 joints configured as spherical joints, with no linear freedoms.
 """
 
+import logging
 import math
 
 import numpy as np
@@ -33,6 +34,8 @@ from newton.examples.phoenx.ragdoll_pile_scene import (
     scene_bounds,
 )
 from newton.geometry import BroadPhaseImplicitTree
+
+logger = logging.getLogger(__name__)
 
 
 def build_scene(*, grid=DEFAULT_GRID, seed=42):
@@ -96,7 +99,7 @@ class Example:
         self.sim_time = 0.0
         self.frame_index = 0
         self.joint_solver = getattr(args, "joint_solver", "exact")
-        print(f"[PhoenX Ragdoll Pile] building {self.ragdoll_count:,} ragdolls...", flush=True)
+        logger.info("[PhoenX Ragdoll Pile] building %s ragdolls...", format(self.ragdoll_count, ","))
         builder = build_scene(grid=self.grid, seed=args.seed)
         # Maximal-coordinate joints form a constraint graph without free root
         # joints or reduced-coordinate articulations. Avoid enumerating every
@@ -147,12 +150,16 @@ class Example:
         self.render_state = RenderStateBuffer(
             self.model, enabled=bool(getattr(viewer, "supports_simulation_render_overlap", False))
         )
-        print(
-            f"[PhoenX Ragdoll Pile] grid={self.grid} ragdolls={self.ragdoll_count} "
-            f"bodies={self.model.body_count} joints={self.model.joint_count} "
-            f"joint_solver={self.joint_solver} substeps={args.substeps} "
-            f"iterations={args.iterations} velocity_iterations=1 sleeping=off",
-            flush=True,
+        logger.info(
+            "[PhoenX Ragdoll Pile] grid=%s ragdolls=%s bodies=%s joints=%s joint_solver=%s substeps=%s "
+            "iterations=%s velocity_iterations=1 sleeping=off",
+            self.grid,
+            self.ragdoll_count,
+            self.model.body_count,
+            self.model.joint_count,
+            self.joint_solver,
+            args.substeps,
+            args.iterations,
         )
 
     def simulate(self):
@@ -184,7 +191,7 @@ class Example:
         assert np.isfinite(poses).all(), "ragdoll poses are non-finite"
         assert np.isfinite(self.state.body_qd.numpy()).all(), "ragdoll velocities are non-finite"
         np.testing.assert_allclose(poses[0], self.model.body_q.numpy()[0], atol=1.0e-6)
-        print(f"[PhoenX Ragdoll Pile] body_height_range={poses[1:, 2].min():.3f}..{poses[1:, 2].max():.3f}", flush=True)
+        logger.info("[PhoenX Ragdoll Pile] body_height_range=%.3f..%.3f", poses[1:, 2].min(), poses[1:, 2].max())
         assert poses[1:, 2].min() > -0.5, "ragdolls fell through the floor"
         parents = self.model.joint_parent.numpy()
         children = self.model.joint_child.numpy()
@@ -204,7 +211,7 @@ class Example:
         assert count < self.contacts.rigid_contact_max, "contact capacity was exhausted"
         pair_count = int(self.collision_pipeline.broad_phase_pair_count.numpy()[0])
         assert pair_count < self.collision_pipeline.shape_pairs_max, "broad-phase capacity was exhausted"
-        print(f"[PhoenX Ragdoll Pile] max_joint_error={max_error:.6f} m contact_points={count}", flush=True)
+        logger.info("[PhoenX Ragdoll Pile] max_joint_error=%.6f m contact_points=%s", max_error, count)
 
     def test_post_step(self):
         """Reject capacity loss at any point during a collapse."""

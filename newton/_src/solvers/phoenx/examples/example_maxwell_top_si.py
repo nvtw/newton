@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import os
 import sys
@@ -15,6 +16,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton._src.geometry.sdf_texture import TextureSDFData, texture_sample_sdf
+
+logger = logging.getLogger(__name__)
 
 MAXWELL_TOP_USD_ENV = "NEWTON_MAXWELL_TOP_USD"
 MAXWELL_TOP_USD_FILENAME = "MaxwellTopSI2.usda"
@@ -441,20 +444,21 @@ class Example:
         builder.shape_gap[:] = [self.contact_gap] * len(builder.shape_gap)
         builder.shape_margin[:] = [self.contact_margin] * len(builder.shape_margin)
         builder.shape_collision_filter_pairs.clear()
-        print(
-            "Loaded MaxwellTopSI2.usda: "
-            f"{len(result['path_body_map'])} bodies, "
-            f"{len(result['path_joint_map'])} joints, "
-            f"{len(result['path_shape_map'])} shapes"
+        logger.info(
+            "Loaded MaxwellTopSI2.usda: %s bodies, %s joints, %s shapes",
+            len(result["path_body_map"]),
+            len(result["path_joint_map"]),
+            len(result["path_shape_map"]),
         )
-        print(f"SDF texture cache: {sdf_cache_dir}")
+        logger.info("SDF texture cache: %s", sdf_cache_dir)
 
         self.model = builder.finalize(skip_validation_joints=True)
-        print(
-            "Collision setup: "
-            f"{self.model.shape_contact_pair_count} contact pairs, "
-            f"SDF indices {self.model._shape_sdf_index.numpy().tolist()}, "
-            f"gap={self.contact_gap:g} m, margin={self.contact_margin:g} m"
+        logger.info(
+            "Collision setup: %s contact pairs, SDF indices %s, gap=%g m, margin=%g m",
+            self.model.shape_contact_pair_count,
+            self.model._shape_sdf_index.numpy().tolist(),
+            self.contact_gap,
+            self.contact_margin,
         )
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -469,11 +473,11 @@ class Example:
             rigid_contact_max=self.rigid_contact_max,
             contact_matching=self.contact_matching,
         )
-        print(
-            "Contact pipeline: "
-            f"reduce_contacts={self.reduce_contacts}, "
-            f"matching={self.contact_matching}, "
-            f"sdf_linearity_bad_relerr={self.sdf_linearity_bad_relerr:g}"
+        logger.info(
+            "Contact pipeline: reduce_contacts=%s, matching=%s, sdf_linearity_bad_relerr=%g",
+            self.reduce_contacts,
+            self.contact_matching,
+            self.sdf_linearity_bad_relerr,
         )
         self.contacts = self.collision_pipeline.contacts()
         if self.contact_stats:
@@ -498,7 +502,7 @@ class Example:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=SOLVER_ITERATIONS)
         else:
             raise ValueError(f"Unknown solver type: {self.solver_type}")
-        print(f"Using {self.solver_type} solver")
+        logger.info("Using %s solver", self.solver_type)
 
         self.viewer.set_model(self.model)
         self.viewer.set_camera(pos=wp.vec3(3.0, -3.0, 2.0), pitch=-25.0, yaw=135.0)
@@ -526,7 +530,7 @@ class Example:
         model_body_qd_np = model.body_qd.numpy()
         model_body_qd_np[body_idx, 3:6] = body_qd_np[body_idx, 3:6]
         model.body_qd.assign(model_body_qd_np)
-        print(f"Set {body_path} angular velocity to {angular_velocity_deg_s} deg/s")
+        logger.info("Set %s angular velocity to %s deg/s", body_path, angular_velocity_deg_s)
 
     def _set_top_angular_velocity(self, path_body_map: dict[str, int]) -> None:
         self._apply_body_angular_velocity(
@@ -597,9 +601,12 @@ class Example:
 
             if best_body_point is not None:
                 points.append((body_path, body_id, best_body_point))
-                print(
-                    "Tracking trajectory point: "
-                    f"{body_path} body={body_id} local={best_body_point.tolist()} initial_z={best_world_z:.6g}"
+                logger.info(
+                    "Tracking trajectory point: %s body=%s local=%s initial_z=%.6g",
+                    body_path,
+                    body_id,
+                    best_body_point.tolist(),
+                    best_world_z,
                 )
 
         return points
@@ -824,7 +831,7 @@ class Example:
             match_index = self.contacts.rigid_contact_match_index.numpy()[:count]
 
         order = np.argsort(jvn)[: max(1, min(self.contact_dump_top_n, count))]
-        print(f"[contact-dump frame={self._frame}] worst_jvn_rows={len(order)}")
+        logger.info("[contact-dump frame=%s] worst_jvn_rows=%s", self._frame, len(order))
         active_order = np.where(separations <= 0.0)[0]
         active_order = active_order[np.argsort(separations[active_order])]
         active_order = active_order[: max(1, min(self.contact_dump_top_n, len(active_order)))]
@@ -840,17 +847,24 @@ class Example:
             matched = -999
             if match_index is not None:
                 matched = int(match_index[idx])
-            print(
-                f"  {prefix} "
-                f"i={int(idx)} shapes=({int(shape0[idx])},{int(shape1[idx])}) "
-                f"sep={float(separations[idx]):.9g} jvn={float(jvn[idx]):.9g} "
-                f"jvn_bias={float(jvn_plus_bias[idx]):.9g} match={matched} "
-                f"sort_sub={sort_sub_key} edge={edge_idx} mode={mode}"
+            logger.info(
+                "  %s i=%s shapes=(%s,%s) sep=%.9g jvn=%.9g jvn_bias=%.9g match=%s sort_sub=%s edge=%s mode=%s",
+                prefix,
+                int(idx),
+                int(shape0[idx]),
+                int(shape1[idx]),
+                float(separations[idx]),
+                float(jvn[idx]),
+                float(jvn_plus_bias[idx]),
+                matched,
+                sort_sub_key,
+                edge_idx,
+                mode,
             )
 
         for idx in order:
             print_row("jvn", int(idx))
-        print(f"[contact-dump frame={self._frame}] active_rows={len(active_order)}")
+        logger.info("[contact-dump frame=%s] active_rows=%s", self._frame, len(active_order))
         for idx in active_order:
             print_row("act", int(idx))
 
@@ -907,13 +921,17 @@ class Example:
                 "sdf_two_sided_bad_frac": float("nan"),
             }
             self._write_contact_stats_csv(metrics)
-            print(
-                f"[contact-stats frame={self._frame}] contacts=0 "
-                f"top_z={metrics['top_z']:.6g} top_speed={metrics['top_speed']:.6g} "
-                f"top_ang_speed={metrics['top_ang_speed']:.6g} "
-                f"reducer_candidates={reducer_metrics['reducer_candidates']} "
-                f"reducer_ht={reducer_metrics['reducer_ht_active']}/{reducer_metrics['reducer_ht_capacity']} "
-                f"reducer_ht_fail={reducer_metrics['reducer_ht_insert_failures']}"
+            logger.info(
+                "[contact-stats frame=%s] contacts=0 top_z=%.6g top_speed=%.6g top_ang_speed=%.6g "
+                "reducer_candidates=%s reducer_ht=%s/%s reducer_ht_fail=%s",
+                self._frame,
+                metrics["top_z"],
+                metrics["top_speed"],
+                metrics["top_ang_speed"],
+                reducer_metrics["reducer_candidates"],
+                reducer_metrics["reducer_ht_active"],
+                reducer_metrics["reducer_ht_capacity"],
+                reducer_metrics["reducer_ht_insert_failures"],
             )
             return
 
@@ -969,33 +987,47 @@ class Example:
             **edge_metrics,
         }
         self._write_contact_stats_csv(metrics)
-        print(
-            f"[contact-stats frame={self._frame}] contacts={count} "
-            f"zero_gap={zero_gap_count} speculative={speculative_count} min_sep={separations.min():.6g} "
-            f"median_sep={np.median(separations):.6g} max_sep={separations.max():.6g} "
-            f"top_z={metrics['top_z']:.6g} top_ang_speed={metrics['top_ang_speed']:.6g} "
-            f"spec_closing={speculative_closing}/{speculative_count} "
-            f"jvn_min={metrics['jvn_min']:.6g} jvn_bias_min={metrics['jvn_plus_bias_min']:.6g} "
-            f"reducer_candidates={reducer_metrics['reducer_candidates']} "
-            f"reducer_ht={reducer_metrics['reducer_ht_active']}/{reducer_metrics['reducer_ht_capacity']} "
-            f"reducer_ht_fail={reducer_metrics['reducer_ht_insert_failures']} "
-            f"edge_contacts={edge_metrics.get('edge_contacts', 0)} "
-            f"edge_anchor_p50={edge_metrics.get('edge_anchor_p50', float('nan')):.6g} "
-            f"edge_anchor_over_sep_p50={edge_metrics.get('edge_anchor_over_sep_p50', float('nan')):.6g} "
-            f"sdf_endpoint_abs_p50={edge_metrics.get('sdf_endpoint_abs_p50', float('nan')):.6g} "
-            f"sdf_line_error_p50={edge_metrics.get('sdf_line_error_p50', float('nan')):.6g} "
-            f"sdf_min_signed_delta_p05={edge_metrics.get('sdf_min_signed_delta_p05', float('nan')):.6g} "
-            f"sdf_nonmonotone_frac={edge_metrics.get('sdf_nonmonotone_frac', float('nan')):.6g} "
-            f"sdf_gen_relerr_p50={edge_metrics.get('sdf_gen_delta_relerr_p50', float('nan')):.6g} "
-            f"sdf_gen_bad_frac={edge_metrics.get('sdf_gen_bad_frac', float('nan')):.6g} "
-            f"sdf_two_sided_bad_frac={edge_metrics.get('sdf_two_sided_bad_frac', float('nan')):.6g}"
+        logger.info(
+            "[contact-stats frame=%s] contacts=%s zero_gap=%s speculative=%s min_sep=%.6g median_sep=%.6g "
+            "max_sep=%.6g top_z=%.6g top_ang_speed=%.6g spec_closing=%s/%s jvn_min=%.6g jvn_bias_min=%.6g "
+            "reducer_candidates=%s reducer_ht=%s/%s reducer_ht_fail=%s edge_contacts=%s edge_anchor_p50=%.6g "
+            "edge_anchor_over_sep_p50=%.6g sdf_endpoint_abs_p50=%.6g sdf_line_error_p50=%.6g "
+            "sdf_min_signed_delta_p05=%.6g sdf_nonmonotone_frac=%.6g sdf_gen_relerr_p50=%.6g "
+            "sdf_gen_bad_frac=%.6g sdf_two_sided_bad_frac=%.6g",
+            self._frame,
+            count,
+            zero_gap_count,
+            speculative_count,
+            separations.min(),
+            np.median(separations),
+            separations.max(),
+            metrics["top_z"],
+            metrics["top_ang_speed"],
+            speculative_closing,
+            speculative_count,
+            metrics["jvn_min"],
+            metrics["jvn_plus_bias_min"],
+            reducer_metrics["reducer_candidates"],
+            reducer_metrics["reducer_ht_active"],
+            reducer_metrics["reducer_ht_capacity"],
+            reducer_metrics["reducer_ht_insert_failures"],
+            edge_metrics.get("edge_contacts", 0),
+            edge_metrics.get("edge_anchor_p50", float("nan")),
+            edge_metrics.get("edge_anchor_over_sep_p50", float("nan")),
+            edge_metrics.get("sdf_endpoint_abs_p50", float("nan")),
+            edge_metrics.get("sdf_line_error_p50", float("nan")),
+            edge_metrics.get("sdf_min_signed_delta_p05", float("nan")),
+            edge_metrics.get("sdf_nonmonotone_frac", float("nan")),
+            edge_metrics.get("sdf_gen_delta_relerr_p50", float("nan")),
+            edge_metrics.get("sdf_gen_bad_frac", float("nan")),
+            edge_metrics.get("sdf_two_sided_bad_frac", float("nan")),
         )
         self._print_contact_dump(count, shape0, shape1, separations, jvn, jvn_plus_bias)
 
     def capture(self):
         if self.contact_stats:
             self.graph = None
-            print("Contact stats enabled: running without CUDA graph capture")
+            logger.info("Contact stats enabled: running without CUDA graph capture")
         elif self.device.is_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
@@ -1023,7 +1055,7 @@ class Example:
         else:
             self.simulate()
         if not self._printed_contact_count:
-            print(f"Initial rigid contacts: {int(self.contacts.rigid_contact_count.numpy()[0])}")
+            logger.info("Initial rigid contacts: %s", int(self.contacts.rigid_contact_count.numpy()[0]))
             self._printed_contact_count = True
         self.sim_time += self.frame_dt
         self._frame += 1

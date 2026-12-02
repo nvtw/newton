@@ -15,12 +15,16 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import logging
 import time
 from pathlib import Path
 
 import warp as wp
 
+import newton
 import newton.rl as rl
+
+logger = logging.getLogger(__name__)
 
 
 def _make_parser() -> argparse.ArgumentParser:
@@ -135,9 +139,14 @@ def main(argv: list[str] | None = None) -> int:
             reward, done, success = buffer.reward_done_success_means()
             elapsed = max(time.perf_counter() - start, 1.0e-12)
             completed_samples = (local_iteration + 1) * sample_count
-            print(
-                f"task={args.task} iter={iteration:04d} reward={reward:.4f} done={done:.4f} "
-                f"success={success:.3f} sps={completed_samples / elapsed:,.0f}"
+            logger.info(
+                "task=%s iter=%04d reward=%.4f done=%.4f success=%.3f sps=%s",
+                args.task,
+                iteration,
+                reward,
+                done,
+                success,
+                format(completed_samples / elapsed, ",.0f"),
             )
         if (
             args.checkpoint_path is not None
@@ -156,4 +165,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

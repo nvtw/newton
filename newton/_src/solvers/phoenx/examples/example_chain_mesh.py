@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import warp as wp
@@ -28,6 +29,8 @@ from newton._src.solvers.phoenx.examples._ported_example_base import (
     PortedExample,
     run_ported_example,
 )
+
+logger = logging.getLogger(__name__)
 
 #: Centre-line radius of a ring [m]. Outer diameter 10 cm -> R = 0.05 m.
 RING_RADIUS = 0.05
@@ -214,8 +217,13 @@ class Example(PortedExample):
         ring_mass = builder.body_mass[first_dynamic_ring] if first_dynamic_ring is not None else 0.0
         sphere_mass = builder.body_mass[sphere_body]
         g = abs(self.gravity[2])
-        print(f"Ring weight: mass = {ring_mass:.4f} kg, weight = {ring_mass * g:.4f} N")
-        print(f"Sphere weight: mass = {sphere_mass:.4f} kg, weight = {sphere_mass * g:.4f} N")
+        logger.info(
+            "Ring weight: mass = %.4f kg, weight = %.4f N\nSphere weight: mass = %.4f kg, weight = %.4f N",
+            ring_mass,
+            ring_mass * g,
+            sphere_mass,
+            sphere_mass * g,
+        )
 
         return extents
 

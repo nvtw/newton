@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import time
 from pathlib import Path
@@ -26,6 +27,8 @@ import warp as wp
 
 import newton.examples
 import newton.rl as rl
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_hidden_layers(value: str) -> tuple[int, ...]:
@@ -399,7 +402,7 @@ class Example:
             return
         text, metrics = self._joint_action_diagnostics(raw_actions)
         self._last_joint_debug = metrics
-        print(f"joint_debug {label}={index:06d} {text}")
+        logger.info("joint_debug %s=%06d %s", label, index, text)
 
     def _train_iteration(self) -> None:
         if self.buffer is None or self.trainer is None:
@@ -441,18 +444,22 @@ class Example:
                 float(update_stats.value_loss),
                 float(update_stats.approx_kl),
             )
-            print(
-                f"iter={self.trainer.iteration:04d} "
-                f"score={score:.3f} "
-                f"reward_step={reward:.4f} "
-                f"perf={tracking_perf:.3f} "
-                f"done={done:.4f} "
-                f"cmd=({command_x:.2f},{command_y:.2f},{command_yaw:.2f}) "
-                f"sps={samples_per_second:.1f} "
-                f"rollout={t1 - t0:.3f}s "
-                f"update={t2 - t1:.3f}s "
-                f"pi_loss={update_stats.policy_loss:.4f} "
-                f"v_loss={update_stats.value_loss:.4f}"
+            logger.info(
+                "iter=%04d score=%.3f reward_step=%.4f perf=%.3f done=%.4f cmd=(%.2f,%.2f,%.2f) sps=%.1f "
+                "rollout=%.3fs update=%.3fs pi_loss=%.4f v_loss=%.4f",
+                self.trainer.iteration,
+                score,
+                reward,
+                tracking_perf,
+                done,
+                command_x,
+                command_y,
+                command_yaw,
+                samples_per_second,
+                t1 - t0,
+                t2 - t1,
+                update_stats.policy_loss,
+                update_stats.value_loss,
             )
 
         if self.debug_joint_interval > 0 and self.trainer.iteration % self.debug_joint_interval == 0:
@@ -484,7 +491,7 @@ class Example:
         if self.save_final_policy:
             self.final_checkpoint_path = self._save_policy_checkpoint(int(self.trainer.iteration))
             if self.final_checkpoint_path is not None:
-                print(f"saved_policy={self.final_checkpoint_path}")
+                logger.info("saved_policy=%s", self.final_checkpoint_path)
         self._training_complete = True
 
     def _apply_replay_command(self, command: tuple[float, float, float]) -> None:
@@ -560,7 +567,7 @@ class Example:
         self.replay_step_count = 0
         self.viewer.set_visible_worlds(range(1))
         self._train_replay_active = True
-        print("mode=train_replay replay_started=true visible_worlds=1")
+        logger.info("mode=train_replay replay_started=true visible_worlds=1")
 
     def _replay_policy_step(self) -> None:
         if self.trainer is None:
@@ -579,8 +586,12 @@ class Example:
             reward = float(np.mean(self.env.step_rewards.numpy()))
             done = float(np.mean(self.env.step_dones.numpy()))
             tracking_perf = float(np.mean(self.env.step_successes.numpy()))
-            print(
-                f"replay_step={self.replay_step_count:06d} reward={reward:.4f} perf={tracking_perf:.3f} done={done:.4f}"
+            logger.info(
+                "replay_step=%06d reward=%.4f perf=%.3f done=%.4f",
+                self.replay_step_count,
+                reward,
+                tracking_perf,
+                done,
             )
         if self.debug_joint_interval > 0 and self.replay_step_count % self.debug_joint_interval == 0:
             self._maybe_print_joint_debug(
@@ -598,8 +609,12 @@ class Example:
             done = float(np.mean(self.env.step_dones.numpy()))
             tracking_perf = float(np.mean(self.env.step_successes.numpy()))
             self._last_stats = (reward, done, tracking_perf)
-            print(
-                f"sim_step={self.sim_step_count:06d} reward_step={reward:.4f} perf={tracking_perf:.3f} done={done:.4f}"
+            logger.info(
+                "sim_step=%06d reward_step=%.4f perf=%.3f done=%.4f",
+                self.sim_step_count,
+                reward,
+                tracking_perf,
+                done,
             )
         if self.debug_joint_interval > 0 and self.sim_step_count % self.debug_joint_interval == 0:
             self._maybe_print_joint_debug(

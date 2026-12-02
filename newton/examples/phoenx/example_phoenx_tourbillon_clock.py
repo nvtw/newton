@@ -8,6 +8,7 @@ Geometry, normals, joint frames and drives come from TourbillonClock.usd.
 The runtime uses the extracted OBJ assets and SI scene descriptors, without USD.
 """
 
+import logging
 import tempfile
 from pathlib import Path
 
@@ -18,6 +19,8 @@ import newton
 import newton.examples
 from newton.examples.phoenx.tourbillon_clock_scene import SCENE
 from newton.solvers import SolverPhoenX
+
+logger = logging.getLogger(__name__)
 
 ASSETS = Path(newton.examples.get_local_asset_directory("tourbillon_clock"))
 REDUNDANT_BEARING_JOINT = "/World/Clock/SmallConnectorWatchGear/RevoluteJoint_01"
@@ -329,8 +332,14 @@ class Example:
             angle = np.arctan2(float(wp.length(wp.cross(u, v))), float(wp.dot(u, v)))
             if angle > worst_angle:
                 worst_angle, worst_hinge = angle, self.joints[i]["label"]
-        print(f"TourbillonClock maximum joint attachment error: {worst:.6g} m ({worst_joint})")
-        print(f"TourbillonClock maximum hinge-axis error: {np.rad2deg(worst_angle):.6g} degrees ({worst_hinge})")
+        logger.info(
+            "TourbillonClock maximum joint attachment error: %.6g m (%s)\n"
+            "TourbillonClock maximum hinge-axis error: %.6g degrees (%s)",
+            worst,
+            worst_joint,
+            np.rad2deg(worst_angle),
+            worst_hinge,
+        )
         assert worst_angle < 0.005, f"Misaligned clock hinge: {worst_angle:.6g} rad"
         assert worst < 0.001, f"Broken clock joint: {worst:.6g} m"
 

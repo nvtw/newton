@@ -19,12 +19,16 @@ tracking, distance walked -- rather than just training reward.
 from __future__ import annotations
 
 import argparse
+import logging
 import time
 from pathlib import Path
 
 import numpy as np
 
+import newton
 import newton.rl as rl
+
+logger = logging.getLogger(__name__)
 
 # Fixed-task env: matches the production Anymal forward-walking reward shaping
 # (train_anymal_walk_phoenx_ppo._BASE_ENV) but with a fixed 0.6 m/s command so
@@ -105,22 +109,24 @@ def _mean_tail_reward(history: list, window: int) -> float:
 
 def run_baseline(args: argparse.Namespace) -> tuple[float, str]:
     iters = int(args.pop_cycles) * int(args.cycle_iters)
-    print(f"\n=== BASELINE PPO: {iters} iters, default hparams ===", flush=True)
+    logger.info("\n=== BASELINE PPO: %s iters, default hparams ===", iters)
     t0 = time.perf_counter()
     result = rl.train_anymal_ppo(_base_train_config(args, iters))
     dt = time.perf_counter() - t0
     fit = _mean_tail_reward(result.history, args.fitness_window)
     ckpt = str(Path(args.output_dir) / "baseline.npz")
     result.trainer.save_checkpoint(ckpt, iteration=int(result.trainer.iteration))
-    print(f"baseline: final mean_reward (tail{args.fitness_window})={fit:.4f}  [{dt:.1f}s]", flush=True)
+    logger.info("baseline: final mean_reward (tail%s)=%.4f  [%.1fs]", args.fitness_window, fit, dt)
     return fit, ckpt
 
 
 def run_pbt(args: argparse.Namespace) -> tuple[float, float, str]:
-    print(
-        f"\n=== PBT: pop={args.pop} cycles={args.pop_cycles} cycle_iters={args.cycle_iters} "
-        f"({args.pop_cycles * args.cycle_iters} iters/worker) ===",
-        flush=True,
+    logger.info(
+        "\n=== PBT: pop=%s cycles=%s cycle_iters=%s (%s iters/worker) ===",
+        args.pop,
+        args.pop_cycles,
+        args.cycle_iters,
+        args.pop_cycles * args.cycle_iters,
     )
     pbt_config = rl.ConfigPBT(
         population_size=int(args.pop),
@@ -160,19 +166,25 @@ def run_pbt(args: argparse.Namespace) -> tuple[float, float, str]:
 
     best_final = max(_last(w) for w in result.workers)
     best_peak = max(_peak(w) for w in result.workers)
-    print(
-        f"pbt: best_final_cycle={best_final:.4f} best_peak_cycle={best_peak:.4f} "
-        f"running_mean_best={result.best_fitness:.4f} (w{result.best_worker_id})  [{dt:.1f}s]",
-        flush=True,
+    logger.info(
+        "pbt: best_final_cycle=%.4f best_peak_cycle=%.4f running_mean_best=%.4f (w%s)  [%.1fs]",
+        best_final,
+        best_peak,
+        result.best_fitness,
+        result.best_worker_id,
+        dt,
     )
     for w in sorted(result.workers, key=lambda x: x.worker_id):
         hp = w.hparam_history[-1] if w.hparam_history else {}
-        print(
-            f"  w{w.worker_id}: final={_last(w):.4f} peak={_peak(w):.4f} gen={w.generation} "
-            f"actor_lr={hp.get('actor_lr', float('nan')):.2e} "
-            f"entropy={hp.get('entropy_coeff', float('nan')):.2e} "
-            f"grad_norm={hp.get('max_grad_norm', float('nan')):.2f}",
-            flush=True,
+        logger.info(
+            "  w%s: final=%.4f peak=%.4f gen=%s actor_lr=%.2e entropy=%.2e grad_norm=%.2f",
+            w.worker_id,
+            _last(w),
+            _peak(w),
+            w.generation,
+            hp.get("actor_lr", float("nan")),
+            hp.get("entropy_coeff", float("nan")),
+            hp.get("max_grad_norm", float("nan")),
         )
     return float(best_final), float(best_peak), str(result.best_checkpoint)
 
@@ -223,11 +235,15 @@ def evaluate_walk(env: rl.EnvAnymalPhoenX, ckpt_path: str, args: argparse.Namesp
         "mean_abs_vx_error": vx_err_sum / den,
         "mean_path_length": float(np.mean(path_len)),
     }
-    print(
-        f"  {label:8s}: fall={metrics['fall_fraction']:.3f} survival={metrics['survival_fraction']:.3f} "
-        f"vx={metrics['mean_forward_velocity']:.3f} (cmd {cmd_x:.2f}) "
-        f"|vx-cmd|={metrics['mean_abs_vx_error']:.3f} path_len={metrics['mean_path_length']:.3f}m",
-        flush=True,
+    logger.info(
+        "  %-8s: fall=%.3f survival=%.3f vx=%.3f (cmd %.2f) |vx-cmd|=%.3f path_len=%.3fm",
+        label,
+        metrics["fall_fraction"],
+        metrics["survival_fraction"],
+        metrics["mean_forward_velocity"],
+        cmd_x,
+        metrics["mean_abs_vx_error"],
+        metrics["mean_path_length"],
     )
     return metrics
 
@@ -263,10 +279,7 @@ def main(argv: list[str] | None = None) -> int:
 
     baseline_walk = pbt_walk = None
     if not args.skip_eval and (baseline_ckpt or pbt_ckpt):
-        print(
-            f"\n=== NO-RESET WALK EVAL: {args.eval_world_count} worlds x {args.eval_steps} steps ===",
-            flush=True,
-        )
+        logger.info("\n=== NO-RESET WALK EVAL: %s worlds x %s steps ===", args.eval_world_count, args.eval_steps)
         eval_env = rl.EnvAnymalPhoenX(
             rl.ConfigEnvAnymalPhoenX(
                 world_count=int(args.eval_world_count), auto_reset=False, **{**_BASE_ENV, "max_episode_steps": 0}
@@ -278,17 +291,22 @@ def main(argv: list[str] | None = None) -> int:
         if pbt_ckpt:
             pbt_walk = evaluate_walk(eval_env, pbt_ckpt, args, label="pbt-best")
 
-    print("\n=== SUMMARY ===", flush=True)
-    print(f"baseline final reward    : {baseline_fit:.4f}", flush=True)
-    print(f"pbt best final-cycle     : {pbt_final:.4f}", flush=True)
-    print(f"pbt best peak-cycle      : {pbt_peak:.4f}", flush=True)
+    logger.info(
+        "\n=== SUMMARY ===\n"
+        "baseline final reward    : %.4f\n"
+        "pbt best final-cycle     : %.4f\n"
+        "pbt best peak-cycle      : %.4f",
+        baseline_fit,
+        pbt_final,
+        pbt_peak,
+    )
     if np.isfinite(baseline_fit) and np.isfinite(pbt_final):
         delta = pbt_final - baseline_fit
         pct = 100.0 * delta / (abs(baseline_fit) + 1e-9)
         verdict = "PBT WINS" if delta > 0 else "baseline >= PBT"
-        print(f"train-reward delta       : {delta:+.4f} ({pct:+.1f}%)  -> {verdict}", flush=True)
+        logger.info("train-reward delta       : %+.4f (%+.1f%%)  -> %s", delta, pct, verdict)
     if baseline_walk and pbt_walk:
-        print("\ngait quality (no-reset):       baseline     pbt-best     delta", flush=True)
+        logger.info("\ngait quality (no-reset):       baseline     pbt-best     delta")
         for key, better in (
             ("fall_fraction", "lower"),
             ("survival_fraction", "higher"),
@@ -299,9 +317,11 @@ def main(argv: list[str] | None = None) -> int:
             b, pv = baseline_walk[key], pbt_walk[key]
             d = pv - b
             win = (d > 0) if better == "higher" else (d < 0)
-            print(f"  {key:24s} {b:10.3f} {pv:12.3f} {d:+10.3f}  ({'PBT' if win else 'base'} better)", flush=True)
+            logger.info("  %-24s %10.3f %12.3f %+10.3f  (%s better)", key, b, pv, d, "PBT" if win else "base")
     return 0
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

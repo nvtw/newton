@@ -15,11 +15,15 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 DENSITY = 1000.0
 CAPSULE_LENGTH = 0.10
@@ -166,10 +170,12 @@ class Example:
         tip_sag = float(-z[-1])
         max_sag = float(-np.min(z))
         chain_length = NUM_LINKS * CAPSULE_LENGTH
-        print(
-            f"[direct_cable_chain] tip_sag={tip_sag * 1.0e3:.3f} mm "
-            f"max_sag={max_sag * 1.0e3:.3f} mm "
-            f"({tip_sag / chain_length * 100.0:.5f}% of {chain_length:.1f} m chain)"
+        logger.info(
+            "[direct_cable_chain] tip_sag=%.3f mm max_sag=%.3f mm (%.5f%% of %.1f m chain)",
+            tip_sag * 1.0e3,
+            max_sag * 1.0e3,
+            tip_sag / chain_length * 100.0,
+            chain_length,
         )
         maximum_sag = 0.015 * chain_length
         assert abs(tip_sag) < maximum_sag, (

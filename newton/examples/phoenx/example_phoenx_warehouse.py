@@ -70,6 +70,7 @@ Runs:
 """
 
 import argparse
+import logging
 import math
 import time
 from dataclasses import dataclass, field
@@ -81,6 +82,8 @@ import newton
 import newton.examples
 import newton.viewer
 from newton.solvers import SolverPhoenX, phoenx
+
+logger = logging.getLogger(__name__)
 
 CONTACT_GAP = 0.005  # [m]; the default gap of 0.1 m pairs every shelf with all its packages
 REST_GAP = 0.0005  # [m], initial clearance between resting bodies
@@ -1653,7 +1656,7 @@ class Example:
         self.timing_frames = int(getattr(args, "timing_frames", 0))
         self.timing_warmup = int(getattr(args, "timing_warmup", 120))
         robots = int(getattr(args, "robots", 128))
-        print(f"[PhoenX Warehouse] building {walkers or sorters or robots} robots...", flush=True)
+        logger.info("[PhoenX Warehouse] building %s robots...", walkers or sorters or robots)
         robot_meshes = getattr(args, "robot_meshes", None)
         if robot_meshes is None:
             # Meshes are for looking at: they only add shapes to a headless run.
@@ -1725,7 +1728,7 @@ class Example:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
-        print(f"[PhoenX Warehouse] {self.describe()}", flush=True)
+        logger.info("[PhoenX Warehouse] %s", self.describe())
 
     def _init_walkers(self):
         """Load the walking policy and the buffers one evaluation for all walkers needs."""
@@ -2070,11 +2073,16 @@ class Example:
                 f"packages spawned={int(self.sort_spawned.numpy()[0])} sorted={int(sorted_off)} passed={int(passed)} "
                 f"robot_contacts={self.robot_contacts()} | "
             )
-        print(
-            f"[PhoenX Warehouse] {timing}contacts={contact_count}/{self.contacts.rigid_contact_max} "
-            f"asleep={int(asleep.sum())}/{self.model.body_count} "
-            f"free_asleep={free_asleep}/{len(self.free_bodies)} cross_columns={cross}",
-            flush=True,
+        logger.info(
+            "[PhoenX Warehouse] %scontacts=%s/%s asleep=%s/%s free_asleep=%s/%s cross_columns=%s",
+            timing,
+            contact_count,
+            self.contacts.rigid_contact_max,
+            int(asleep.sum()),
+            self.model.body_count,
+            free_asleep,
+            len(self.free_bodies),
+            cross,
         )
 
     def run_timing(self) -> None:
@@ -2130,7 +2138,7 @@ class Example:
         assert np.isfinite(self.state.body_qd.numpy()).all(), "body velocities are non-finite"
         for name, heights in self._robot_heights(poses).items():
             lowest = float(heights.min())
-            print(f"[PhoenX Warehouse] {name} root height {lowest:.3f}..{float(heights.max()):.3f} m", flush=True)
+            logger.info("[PhoenX Warehouse] %s root height %.3f..%.3f m", name, lowest, float(heights.max()))
             assert lowest > ROOT_HEIGHT_MIN[name], f"a {name} fell: root height {lowest:.3f} m"
         # Wheeled robots must also still stand on their wheels.
         for name in ("kiva", "forklift"):
@@ -2147,10 +2155,12 @@ class Example:
             off_loop = np.abs(np.hypot(x - np.clip(x, *self.scene.walk_span), y) - LANE_OFFSET)
             progress = self.walk_progress.numpy()
             expected = WALK_SPEED * max(0.0, self.sim_time - 1.0)
-            print(
-                f"[PhoenX Warehouse] walkers covered {float(progress.min()):.2f}..{float(progress.max()):.2f} m "
-                f"in {self.sim_time:.1f} s, at most {float(off_loop.max()):.2f} m off their loop",
-                flush=True,
+            logger.info(
+                "[PhoenX Warehouse] walkers covered %.2f..%.2f m in %.1f s, at most %.2f m off their loop",
+                float(progress.min()),
+                float(progress.max()),
+                self.sim_time,
+                float(off_loop.max()),
             )
             assert float(off_loop.max()) < 0.4, f"a walker left its loop by {float(off_loop.max()):.2f} m"
             assert float(progress.mean()) >= 0.7 * expected, f"the walkers covered {float(progress.mean()):.2f} m"
@@ -2162,16 +2172,19 @@ class Example:
             sorted_off, passed = (int(v) for v in self.sort_retired.numpy())
             # Runtime rows in use: added this step (1) or active (2).
             live = int(np.isin(self.solver.dynamics.bodies.data.state.numpy()[: self.sort_capacity], (1, 2)).sum())
-            print(
-                f"[PhoenX Warehouse] packages: {spawned} spawned, {sorted_off} sorted, {passed} passed, {live} on belts",
-                flush=True,
+            logger.info(
+                "[PhoenX Warehouse] packages: %s spawned, %s sorted, %s passed, %s on belts",
+                spawned,
+                sorted_off,
+                passed,
+                live,
             )
             assert spawned == sorted_off + passed + live, "a package went missing"
             # The first package reaches the first humanoid after about five seconds.
-            print(f"[PhoenX Warehouse] robots touched each other in {self.robot_touch_steps} steps", flush=True)
+            logger.info("[PhoenX Warehouse] robots touched each other in %s steps", self.robot_touch_steps)
             kivas = np.asarray(self.scene.robot_roots["kiva"], dtype=np.int64)
             travelled = np.linalg.norm(poses[kivas, :2] - self.kiva_start, axis=1)
-            print(f"[PhoenX Warehouse] drive units moved {travelled.min():.2f}..{travelled.max():.2f} m", flush=True)
+            logger.info("[PhoenX Warehouse] drive units moved %.2f..%.2f m", travelled.min(), travelled.max())
             if self.sim_time > 10.0:
                 assert sorted_off > 0, "no humanoid pushed a package off its belt"
                 assert self.robot_touch_steps > 0, "no two robots touched"
@@ -2179,7 +2192,7 @@ class Example:
 
         if len(self.settled_bodies):
             moved = np.linalg.norm(poses[self.settled_bodies, :3] - self.initial_poses[self.settled_bodies, :3], axis=1)
-            print(f"[PhoenX Warehouse] stored goods moved at most {float(moved.max()):.4f} m", flush=True)
+            logger.info("[PhoenX Warehouse] stored goods moved at most %.4f m", float(moved.max()))
             assert float(moved.max()) < 0.05, f"a stored package or carton moved {float(moved.max()):.3f} m"
         if len(self.free_bodies):
             assert float(poses[self.free_bodies, 2].min()) > -0.05, "a free body fell through the floor"
@@ -2202,7 +2215,7 @@ class Example:
             error = float(np.linalg.norm(offset, axis=1).max())
             turned = float(np.abs(child_pose[prismatic, 3:6]).max(initial=0.0))
             tilted = float(np.abs(child_pose[~prismatic, 3:5]).max(initial=0.0))
-            print(f"[PhoenX Warehouse] mechanism anchor error {error:.5f} m", flush=True)
+            logger.info("[PhoenX Warehouse] mechanism anchor error %.5f m", error)
             assert error < 0.005, f"a mechanism left its joint by {error:.4f} m"
             assert turned < 0.01 and tilted < 0.01, "a mechanism rotated off its joint axis"
         self.report()

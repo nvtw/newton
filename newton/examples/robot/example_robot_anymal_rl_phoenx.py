@@ -16,12 +16,15 @@
 from __future__ import annotations
 
 import argparse
+import logging
 
 import numpy as np
 import warp as wp
 
 import newton.examples
 import newton.rl as rl
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -160,9 +163,16 @@ class Example:
                 perf = float(np.mean(self.env.step_successes.numpy()))
                 self._last_stats = (reward, done, perf)
                 cmd = self._last_command or (0.0, 0.0, 0.0, 0.0)
-                print(
-                    f"step={self.step_count:06d} cmd=({cmd[0]:.2f},{cmd[1]:.2f},{cmd[2]:.2f},{cmd[3]:.2f}) "
-                    f"reward={reward:.4f} perf={perf:.3f} done={done:.4f}"
+                logger.info(
+                    "step=%06d cmd=(%.2f,%.2f,%.2f,%.2f) reward=%.4f perf=%.3f done=%.4f",
+                    self.step_count,
+                    cmd[0],
+                    cmd[1],
+                    cmd[2],
+                    cmd[3],
+                    reward,
+                    perf,
+                    done,
                 )
 
     def render(self):

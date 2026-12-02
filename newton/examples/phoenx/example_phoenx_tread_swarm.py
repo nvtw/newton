@@ -30,12 +30,16 @@ Commands:
     python -m newton.examples phoenx_tread_swarm --direct-contacts
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
 from newton.solvers import SolverPhoenX
+
+logger = logging.getLogger(__name__)
 
 # Tread loop geometry [m]: link pitch, hinge circle radius of a 4-link half wrap
 # (45 degrees per link), roller spacing (seven pitches), shoe thickness and width.
@@ -525,12 +529,15 @@ class Example:
         if self.sim_time >= 3.0:
             start = next(p for t, p in self.trajectory if t >= self.sim_time - 2.0 - 1.0e-6)
             speeds = np.linalg.norm(positions[:, :2] - start[:, :2], axis=1) / 2.0
-        print(
-            f"Tread swarm: min up {self.min_up:.3f}, max radius {radius.max():.3f} m, "
-            f"max hinge gap {self.max_hinge_gap * 1e3:.2f} mm, max lateral {self.max_lateral * 1e3:.2f} mm, "
-            f"max loop distance {self.max_loop_distance * 1e3:.2f} mm"
-            + (f", speed min/mean {speeds.min():.3f}/{speeds.mean():.3f} m/s" if speeds is not None else ""),
-            flush=True,
+        logger.info(
+            "Tread swarm: min up %.3f, max radius %.3f m, max hinge gap %.2f mm, max lateral %.2f mm, max loop "
+            "distance %.2f mm%s",
+            self.min_up,
+            radius.max(),
+            self.max_hinge_gap * 1e3,
+            self.max_lateral * 1e3,
+            self.max_loop_distance * 1e3,
+            f", speed min/mean {speeds.min():.3f}/{speeds.mean():.3f} m/s" if speeds is not None else "",
         )
         assert self.min_up > 0.8, f"A robot tipped over (up z {self.min_up:.3f})"
         assert radius.max() < ARENA_RADIUS + 0.1, f"A robot left the arena ({radius.max():.3f} m)"

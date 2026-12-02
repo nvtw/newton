@@ -15,12 +15,16 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
 from newton._src.solvers.phoenx.examples import hoberman_sphere_data
+
+logger = logging.getLogger(__name__)
 
 SPIN_RATE_RAD_S = 0.1
 
@@ -153,9 +157,11 @@ class Example:
             )
         if not self.solver.world._joint_pgs_all_disabled:
             raise RuntimeError("bilateral Hoberman rows unexpectedly remain in PGS")
-        print(
-            f"[PhoenX Hoberman] bodies={self.model.body_count} "
-            f"joints={self.model.joint_count} direct_rows={direct.topology.dimensions[0]}"
+        logger.info(
+            "[PhoenX Hoberman] bodies=%s joints=%s direct_rows=%s",
+            self.model.body_count,
+            self.model.joint_count,
+            direct.topology.dimensions[0],
         )
 
         self.viewer.set_model(self.model)
@@ -195,7 +201,7 @@ class Example:
         assert np.isfinite(body_qd).all(), "Hoberman sphere produced non-finite velocities"
 
         maximum_radius = float(np.linalg.norm(body_q[:, :3], axis=1).max())
-        print(f"[direct_hoberman] maximum_radius={maximum_radius:.4f} m")
+        logger.info("[direct_hoberman] maximum_radius=%.4f m", maximum_radius)
         assert maximum_radius < 8.0, f"Hoberman sphere escaped its stability envelope: {maximum_radius:.3f} m"
 
 

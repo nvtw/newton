@@ -21,11 +21,15 @@ fixed forward-command ablation instead of the matched nanoG1 task.
 from __future__ import annotations
 
 import argparse
+import logging
 import time
 from pathlib import Path
 
+import newton
 import newton.rl as rl
 from newton._src.solvers.phoenx.rl_training import g1_recipe
+
+logger = logging.getLogger(__name__)
 
 # nanoG1 walk-gate threshold: tracking_perf >= 0.3 sustained at 0.8 m/s.
 _WALK_GATE_TRACKING_PERF = 0.30
@@ -256,18 +260,25 @@ def main(argv: list[str] | None = None) -> int:
     total_samples = int(args.iterations) * samples_per_iter
     walk_gate_iter = max(1, _WALK_GATE_SAMPLES // samples_per_iter)
 
-    print(
-        f"G1 nanoG1 training\n"
-        f"  worlds={args.world_count}  rollout={args.rollout_steps}  "
-        f"samples_per_iter={samples_per_iter:,}\n"
-        f"  iterations={args.iterations}  total_samples={total_samples / 1e6:.1f}M\n"
-        f"  walk_gate_at_iter≈{walk_gate_iter}  "
-        f"({_WALK_GATE_SAMPLES / 1e6:.0f}M samples)\n"
-        f"  execution={args.execution_mode}  "
-        f"joint_mode={args.joint_mode}  "
-        f"command_x={args.command_x:.2f}  "
-        f"randomize_commands={args.randomize_commands}\n"
-        f"  output_dir={output_dir}"
+    logger.info(
+        "G1 nanoG1 training\n"
+        "  worlds=%s  rollout=%s  samples_per_iter=%s\n"
+        "  iterations=%s  total_samples=%.1fM\n"
+        "  walk_gate_at_iter≈%s  (%.0fM samples)\n"
+        "  execution=%s  joint_mode=%s  command_x=%.2f  randomize_commands=%s\n"
+        "  output_dir=%s",
+        args.world_count,
+        args.rollout_steps,
+        format(samples_per_iter, ","),
+        args.iterations,
+        total_samples / 1e6,
+        walk_gate_iter,
+        _WALK_GATE_SAMPLES / 1e6,
+        args.execution_mode,
+        args.joint_mode,
+        args.command_x,
+        args.randomize_commands,
+        output_dir,
     )
 
     env_config = _nanog1_env_config(
@@ -323,17 +334,20 @@ def main(argv: list[str] | None = None) -> int:
     t_walk_estimate = _WALK_GATE_SAMPLES / avg_sps if avg_sps > 0 else float("inf")
 
     final_stats = result.history[-1] if result.history else None
-    print("\n=== G1 nanoG1 RESULT ===")
-    print(
-        f"  elapsed={elapsed:.1f}s  "
-        f"iterations={final_iter}  samples={final_samples / 1e6:.1f}M\n"
-        f"  avg_sps={avg_sps:.0f}  est_T_walk={t_walk_estimate:.1f}s"
+    logger.info(
+        "\n=== G1 nanoG1 RESULT ===\n  elapsed=%.1fs  iterations=%s  samples=%.1fM\n  avg_sps=%.0f  est_T_walk=%.1fs",
+        elapsed,
+        final_iter,
+        final_samples / 1e6,
+        avg_sps,
+        t_walk_estimate,
     )
     if final_stats is not None:
-        print(
-            f"  final_tracking_perf={final_stats.mean_tracking_perf:.3f}  "
-            f"final_reward_step={final_stats.mean_reward:.4f}  "
-            f"final_done={final_stats.mean_done:.4f}"
+        logger.info(
+            "  final_tracking_perf=%.3f  final_reward_step=%.4f  final_done=%.4f",
+            final_stats.mean_tracking_perf,
+            final_stats.mean_reward,
+            final_stats.mean_done,
         )
         walk_fraction = final_samples / _WALK_GATE_SAMPLES
         status = (
@@ -341,15 +355,17 @@ def main(argv: list[str] | None = None) -> int:
             if final_stats.mean_tracking_perf >= _WALK_GATE_TRACKING_PERF
             else "tracking threshold not reached"
         )
-        print(f"  training_signal={status}  samples_vs_75M={walk_fraction:.2f}x")
-        print("  Run the deterministic quality gate before claiming the policy walks.")
+        logger.info("  training_signal=%s  samples_vs_75M=%.2fx", status, walk_fraction)
+        logger.info("  Run the deterministic quality gate before claiming the policy walks.")
 
     final_path = str(output_dir / f"g1_nanog1_{final_iter:06d}.npz")
     result.trainer.save_checkpoint(final_path, iteration=final_iter)
-    print(f"  final_checkpoint={final_path}")
-    print("=== END ===")
+    logger.info("  final_checkpoint=%s", final_path)
+    logger.info("=== END ===")
     return 0
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

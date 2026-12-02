@@ -9,6 +9,7 @@ and extracted OBJ assets; the source USD is not read at runtime.
 """
 
 import gzip
+import logging
 import tempfile
 from pathlib import Path
 
@@ -19,6 +20,8 @@ import newton
 import newton.examples
 from newton.examples.phoenx.caterpillar_scene import SCENE
 from newton.solvers import SolverPhoenX
+
+logger = logging.getLogger(__name__)
 
 ASSETS = Path(newton.examples.get_local_asset_directory("caterpillar"))
 
@@ -371,9 +374,14 @@ class Example:
                 ],
             )
         penetration = max(0.0, -float(separation.numpy().min())) if contact_count else 0.0
-        print(f"Caterpillar maximum joint translation error: {worst_linear:.6g} m")
-        print(f"Caterpillar maximum joint angular error: {np.rad2deg(worst_angular):.6g} degrees")
-        print(f"Caterpillar maximum contact penetration: {penetration:.6g} m")
+        logger.info(
+            "Caterpillar maximum joint translation error: %.6g m\n"
+            "Caterpillar maximum joint angular error: %.6g degrees\n"
+            "Caterpillar maximum contact penetration: %.6g m",
+            worst_linear,
+            np.rad2deg(worst_angular),
+            penetration,
+        )
         assert worst_linear < 0.002, f"Broken excavator joint translation: {worst_linear:.6g} m"
         assert worst_angular < 0.002, f"Broken excavator joint rotation: {worst_angular:.6g} rad"
         assert penetration < 0.15, f"Excavator contact passed through a part: {penetration:.6g} m"

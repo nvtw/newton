@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import newton
 import newton.rl as rl
 from newton._src.solvers.phoenx.rl_training import g1_recipe
+
+logger = logging.getLogger(__name__)
 
 _BASE_COMMAND_ENV_OVERRIDES: tuple[tuple[str, Any], ...] = (
     ("reward_mode", "nanog1_dense"),
@@ -371,7 +375,10 @@ def run_curriculum(args: argparse.Namespace) -> list[PhaseG1CommandResult]:
     phases = build_command_curriculum(str(args.recipe), iteration_scale=float(args.iteration_scale))
     selected = select_phases(phases, start_phase=int(args.start_phase), phase_count=args.phase_count)
     if bool(args.dry_run):
-        print(json.dumps({"recipe": args.recipe, "phases": [{"index": i, **asdict(p)} for i, p in selected]}, indent=2))
+        logger.info(
+            "%s",
+            json.dumps({"recipe": args.recipe, "phases": [{"index": i, **asdict(p)} for i, p in selected]}, indent=2),
+        )
         return []
     if int(args.start_phase) > 0 and args.resume_checkpoint is None:
         raise ValueError("--resume-checkpoint is required when --start-phase is greater than zero")
@@ -425,7 +432,7 @@ def run_curriculum(args: argparse.Namespace) -> list[PhaseG1CommandResult]:
         )
         if not gate_passed and not bool(args.allow_gate_failure):
             raise RuntimeError(f"phase {phase_index} {phase.name!r} failed quality gate: {gate_failures}")
-    print(json.dumps({"summary": str(summary_path), "final_checkpoint": resume_checkpoint}, sort_keys=True))
+    logger.info("%s", json.dumps({"summary": str(summary_path), "final_checkpoint": resume_checkpoint}, sort_keys=True))
     return results
 
 
@@ -496,4 +503,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

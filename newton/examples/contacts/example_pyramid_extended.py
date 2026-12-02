@@ -11,6 +11,7 @@
 #
 ###########################################################################
 
+import logging
 from enum import Enum
 
 import numpy as np
@@ -18,6 +19,8 @@ import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 
 class BoxRepresentation(Enum):
@@ -143,7 +146,7 @@ class Example:
 
         self.box_count = box_count
         self.top_body_indices = top_body_indices
-        print(f"Built {num_pyramids} pyramids x {pyramid_size} rows = {box_count} boxes")
+        logger.info("Built %s pyramids x %s rows = %s boxes", num_pyramids, pyramid_size, box_count)
 
         if not self.test_mode:
             # Wrecking ball

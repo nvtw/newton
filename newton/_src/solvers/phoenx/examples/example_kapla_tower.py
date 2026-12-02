@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 
@@ -61,6 +62,8 @@ from newton._src.solvers.phoenx.simulation import PhoenXWorld
 from newton._src.solvers.phoenx.solver_config import (
     PHOENX_CONTACT_MATCHING,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # Patch ``state.body_q`` for the camera collider so Newton's
@@ -251,13 +254,17 @@ class Example:
         # pair allocation.
         self.model = builder.finalize(skip_shape_contact_pairs=True)
         total_tower_bricks = sum(len(ids) for ids in self._brick_newton_ids)
-        print(
-            f"[PhoenX KaplaTower] bodies={self.model.body_count} "
-            f"shapes={self.model.shape_count} "
-            f"tower_grid={nx}x{ny} "
-            f"tower_bricks={total_tower_bricks} "
-            f"camera_collider={'yes' if self._camera_body_newton_id is not None else 'no'} "
-            f"brick_full_extents={BRICK_FULL_EXTENTS} scale={GLOBAL_SCALING}"
+        logger.info(
+            "[PhoenX KaplaTower] bodies=%s shapes=%s tower_grid=%sx%s tower_bricks=%s camera_collider=%s "
+            "brick_full_extents=%s scale=%s",
+            self.model.body_count,
+            self.model.shape_count,
+            nx,
+            ny,
+            total_tower_bricks,
+            "yes" if self._camera_body_newton_id is not None else "no",
+            BRICK_FULL_EXTENTS,
+            GLOBAL_SCALING,
         )
 
         # SAP broad phase + warm-start contact_matching for stable
@@ -645,7 +652,12 @@ class Example:
             num_bodies=np.int32(self.world.num_bodies),
             frame_index=np.int32(self.frame_index),
         )
-        print(f"[PhoenX KaplaTower] dumped coloring graph to {out_path} (frame={self.frame_index}, n={n_active})")
+        logger.info(
+            "[PhoenX KaplaTower] dumped coloring graph to %s (frame=%s, n=%s)",
+            out_path,
+            self.frame_index,
+            n_active,
+        )
 
     def _print_step_report(self) -> None:
         report = self.world.step_report()
@@ -664,7 +676,7 @@ class Example:
         if report.per_world_num_colors is not None:
             fields.append(f"per_world_num_colors={report.per_world_num_colors}")
             fields.append(f"per_world_color_sizes={report.per_world_color_sizes}")
-        print("[PhoenX KaplaTower] " + " ".join(fields))
+        logger.info("[PhoenX KaplaTower] %s", " ".join(fields))
 
     def render(self) -> None:
         render_state = self._render_states[self._render_state_index] if self._render_state_prepared else self.state

@@ -12,6 +12,7 @@ hierarchy by their exact USD paths.
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 from collections import Counter
 from pathlib import Path
@@ -22,6 +23,8 @@ import warp as wp
 import newton
 import newton.examples
 import newton.usd
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_USD_PATH = Path("/home/twidmer/Documents/Meshes/Marbles/Marbles_Assets_with_physics.usd")
 
@@ -84,19 +87,25 @@ def _print_physics_inventory(stage) -> None:
     schema_counts = Counter(schema for _prim, schemas, _props in records for schema in schemas)
     errors = list(stage.GetCompositionErrors())
 
-    print(
-        "[Marbles USD physics] "
-        f"prims={len(records)} schemas={dict(sorted(schema_counts.items()))} "
-        f"composition_errors={len(errors)}"
+    logger.info(
+        "[Marbles USD physics] prims=%s schemas=%s composition_errors=%s",
+        len(records),
+        dict(sorted(schema_counts.items())),
+        len(errors),
     )
     for error in errors:
         message = error.GetMessage() if hasattr(error, "GetMessage") else str(error)
-        print(f"[Marbles USD composition error] {message}")
+        logger.info("[Marbles USD composition error] %s", message)
 
     for prim, schemas, properties in records:
-        print(f"[Marbles USD prim] path={prim.GetPath()} type={prim.GetTypeName() or '<none>'} schemas={schemas}")
+        logger.info(
+            "[Marbles USD prim] path=%s type=%s schemas=%s",
+            prim.GetPath(),
+            prim.GetTypeName() or "<none>",
+            schemas,
+        )
         for prop in properties:
-            print(f"  {prop.GetName()} = {_property_value(prim, prop)!r}")
+            logger.info("  %s = %r", prop.GetName(), _property_value(prim, prop))
 
 
 def _physics_ignore_paths(stage) -> dict[str, str]:
@@ -292,9 +301,11 @@ class Example:
             self.graph = None
 
         camera_path = _select_authored_camera(viewer, args.usd_camera)
-        print(
-            f"[PhoenX Marbles USD] loaded {usd_path} "
-            f"({viewer.usd_scene.transform_count} retained transforms, camera={camera_path})"
+        logger.info(
+            "[PhoenX Marbles USD] loaded %s (%s retained transforms, camera=%s)",
+            usd_path,
+            viewer.usd_scene.transform_count,
+            camera_path,
         )
 
     def _build_physics(self, stage) -> None:
@@ -316,7 +327,7 @@ class Example:
         self._builder = builder
 
         for path, reason in sorted(ignored.items()):
-            print(f"[Marbles USD skipped] path={path} reason={reason}")
+            logger.info("[Marbles USD skipped] path=%s reason=%s", path, reason)
 
         dynamic_paths = []
         kinematic_paths = []
@@ -327,21 +338,24 @@ class Example:
             else:
                 motion = "dynamic"
                 dynamic_paths.append(path)
-            print(f"[Marbles USD body] id={body_index} motion={motion} path={path}")
+            logger.info("[Marbles USD body] id=%s motion=%s path=%s", body_index, motion, path)
 
         for path, shape_index in sorted(result["path_shape_map"].items()):
             body_index = int(builder.shape_body[shape_index])
-            print(f"[Marbles USD collider] id={shape_index} body={body_index} path={path}")
+            logger.info("[Marbles USD collider] id=%s body=%s path=%s", shape_index, body_index, path)
 
         for namespace, paths in sorted(result["schema_attrs"].items()):
             for path, attributes in sorted(paths.items()):
-                print(f"[Marbles USD {namespace}] path={path} attributes={attributes}")
+                logger.info("[Marbles USD %s] path=%s attributes=%s", namespace, path, attributes)
 
-        print(
-            "[Marbles USD import] "
-            f"authored_meters_per_unit={authored_unit:g} bodies={builder.body_count} "
-            f"dynamic={len(dynamic_paths)} kinematic={len(kinematic_paths)} "
-            f"colliders={builder.shape_count} joints={builder.joint_count}"
+        logger.info(
+            "[Marbles USD import] authored_meters_per_unit=%g bodies=%s dynamic=%s kinematic=%s colliders=%s joints=%s",
+            authored_unit,
+            builder.body_count,
+            len(dynamic_paths),
+            len(kinematic_paths),
+            builder.shape_count,
+            builder.joint_count,
         )
 
         self.model = builder.finalize(skip_shape_contact_pairs=True)
@@ -387,7 +401,7 @@ class Example:
         for path in dynamic_paths:
             handle = usd_scene.get_transform(path)
             if handle is None:
-                print(f"[Marbles USD transform] no render transform for dynamic body {path}")
+                logger.info("[Marbles USD transform] no render transform for dynamic body %s", path)
                 continue
             body_index = int(self.physics_result["path_body_map"][path])
             rigid_physics = _pose_matrix(physics_poses[body_index])
@@ -399,9 +413,12 @@ class Example:
             parent_world = np.eye(4, dtype=np.float32) if parent is None else render_worlds[parent.index]
             parent_world_inverse = np.linalg.inv(parent_world)
             self._dynamic_bindings.append((body_index, handle, parent_world_inverse, geometry_offset))
-            print(
-                f"[Marbles USD transform] body={body_index} handle={handle.index} "
-                f"path={path} parent={None if parent is None else parent.path}"
+            logger.info(
+                "[Marbles USD transform] body=%s handle=%s path=%s parent=%s",
+                body_index,
+                handle.index,
+                path,
+                None if parent is None else parent.path,
             )
 
     def _simulate(self) -> None:

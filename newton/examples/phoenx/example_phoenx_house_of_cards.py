@@ -29,6 +29,7 @@ card thickness below the ground or inside another card.
 """
 
 import itertools
+import logging
 import math
 
 import numpy as np
@@ -37,6 +38,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.solvers import SolverPhoenX, phoenx
+
+logger = logging.getLogger(__name__)
 
 CARD_WIDTH, CARD_HEIGHT = 0.0635, 0.0889  # poker card [m]
 CARD_MASS = 0.0018  # [kg]
@@ -280,10 +283,14 @@ class Example:
         moved = self.card_displacement(self.initial_q)
         fallen = int(np.count_nonzero(moved > 0.5 * CARD_HEIGHT))
         ground, between = self.deepest_card_overlaps()
-        print(
-            f"PhoenX house of cards: rest drift {1e3 * self.max_rest_drift:.3f} mm, "
-            f"{fallen} of {self.card_count} cards knocked down, deepest corner below ground "
-            f"{-1e3 * ground:.3f} mm, deepest card-card overlap {-1e3 * between:.3f} mm"
+        logger.info(
+            "PhoenX house of cards: rest drift %.3f mm, %s of %s cards knocked down, deepest corner below "
+            "ground %.3f mm, deepest card-card overlap %.3f mm",
+            1e3 * self.max_rest_drift,
+            fallen,
+            self.card_count,
+            -1e3 * ground,
+            -1e3 * between,
         )
         assert int(self.solver.dynamics.error_count.numpy()[0]) == 0
         if 0 <= self.impact_frame < self.frame:

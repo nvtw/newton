@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import colorsys
+import logging
 
 import numpy as np
 import warp as wp
@@ -48,6 +49,8 @@ from newton._src.solvers.phoenx.examples._ported_example_base import (
     PortedExample,
     run_ported_example,
 )
+
+logger = logging.getLogger(__name__)
 
 # --- Scene constants ---------------------------------------------------
 
@@ -305,11 +308,19 @@ class Example(PortedExample):
             all_pinned += n_pin
             all_triangles += n_tri
 
-        print(
-            f"[PhoenX TriangleCloth] nets={NUM_NETS} grid={nx}x{ny} quads/net "
-            f"triangles={all_triangles} bodies={builder.body_count} "
-            f"joints=loop:{all_loop_joints} pin:{all_pinned} "
-            f"pitch={pitch:.3f}m margin={SHAPE_MARGIN:.3f}m gap={SHAPE_GAP:.3f}m"
+        logger.info(
+            "[PhoenX TriangleCloth] nets=%s grid=%sx%s quads/net triangles=%s bodies=%s joints=loop:%s pin:%s "
+            "pitch=%.3fm margin=%.3fm gap=%.3fm",
+            NUM_NETS,
+            nx,
+            ny,
+            all_triangles,
+            builder.body_count,
+            all_loop_joints,
+            all_pinned,
+            pitch,
+            SHAPE_MARGIN,
+            SHAPE_GAP,
         )
         return extents
 

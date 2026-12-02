@@ -10,6 +10,7 @@ Newton receives shared meshes, primitive colliders, rigid bodies, and joints.
 
 import itertools
 import json
+import logging
 import math
 import time
 import warnings
@@ -37,6 +38,8 @@ from newton.examples.phoenx._bottling_process import (
 )
 from newton.examples.phoenx._bottling_wrap import build_wrapper, correct_wrapper_frame, mesh_components
 from newton.solvers import SolverPhoenX
+
+logger = logging.getLogger(__name__)
 
 
 def _value(prim, name, default):
@@ -1455,10 +1458,14 @@ def load_plant(
             )
     if fleet.is_file():
         add_rack_shelf(builder)
-    print(
-        f"Berlin plant: {len(scene.bodies)} bodies, {len(scene.bottle_bodies)} live bottles, "
-        f"{len(scene.joints)} joints, {builder.shape_count} shapes, {len(meshes)} shared meshes "
-        f"loaded in {time.perf_counter() - started:.1f} s"
+    logger.info(
+        "Berlin plant: %s bodies, %s live bottles, %s joints, %s shapes, %s shared meshes loaded in %.1f s",
+        len(scene.bodies),
+        len(scene.bottle_bodies),
+        len(scene.joints),
+        builder.shape_count,
+        len(meshes),
+        time.perf_counter() - started,
     )
     return scene
 

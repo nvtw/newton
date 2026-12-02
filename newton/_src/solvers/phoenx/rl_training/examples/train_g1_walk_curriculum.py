@@ -53,13 +53,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import newton
 import newton.rl as rl
 from newton._src.solvers.phoenx.rl_training import g1_recipe
+
+logger = logging.getLogger(__name__)
 
 _WALK_GATE_TRACKING_PERF = 0.30
 _WALK_GATE_SAMPLES = 75_000_000
@@ -336,14 +340,22 @@ def run_curriculum(args: argparse.Namespace) -> dict[str, Any]:
     total_samples = total_iters * samples_per_iter
     walk_gate_iter = max(1, _WALK_GATE_SAMPLES // samples_per_iter)
 
-    print(
-        f"G1 walk curriculum\n"
-        f"  phases={[p.name for p in selected]}\n"
-        f"  worlds={args.world_count}  rollout={args.rollout_steps}  "
-        f"samples_per_iter={samples_per_iter:,}\n"
-        f"  total_iterations={total_iters}  total_samples={total_samples / 1e6:.1f}M\n"
-        f"  walk_gate_at_iter≈{walk_gate_iter} ({_WALK_GATE_SAMPLES / 1e6:.0f}M samples cumulative)\n"
-        f"  execution={args.execution_mode}"
+    logger.info(
+        "G1 walk curriculum\n"
+        "  phases=%s\n"
+        "  worlds=%s  rollout=%s  samples_per_iter=%s\n"
+        "  total_iterations=%s  total_samples=%.1fM\n"
+        "  walk_gate_at_iter≈%s (%.0fM samples cumulative)\n"
+        "  execution=%s",
+        [p.name for p in selected],
+        args.world_count,
+        args.rollout_steps,
+        format(samples_per_iter, ","),
+        total_iters,
+        total_samples / 1e6,
+        walk_gate_iter,
+        _WALK_GATE_SAMPLES / 1e6,
+        args.execution_mode,
     )
 
     resume_checkpoint = args.resume_checkpoint
@@ -366,10 +378,14 @@ def run_curriculum(args: argparse.Namespace) -> dict[str, Any]:
         # Phase 2's reward gradients drive updates from the first iteration.
         policy_only = resume_checkpoint is not None and prev_phase is not None
 
-        print(
-            f"\n--- Phase {phase_local_idx}: {phase.name} "
-            f"command_x={phase.command_x:.2f}  iterations={phase.iterations}  "
-            f"resume={resume_checkpoint or '-'}" + ("  (policy-only, optimizer reset)" if policy_only else "") + " ---"
+        logger.info(
+            "\n--- Phase %s: %s command_x=%.2f  iterations=%s  resume=%s%s ---",
+            phase_local_idx,
+            phase.name,
+            phase.command_x,
+            phase.iterations,
+            resume_checkpoint or "-",
+            "  (policy-only, optimizer reset)" if policy_only else "",
         )
 
         train_cfg = _build_train_config(
@@ -423,12 +439,19 @@ def run_curriculum(args: argparse.Namespace) -> dict[str, Any]:
                 else f"perf={final_stats.mean_tracking_perf:.3f} (gate={_WALK_GATE_TRACKING_PERF:.2f})"
             )
 
-        print(
-            f"Phase {phase_local_idx} done: elapsed={elapsed:.1f}s  "
-            f"avg_sps={avg_sps:.0f}  est_T_walk={t_walk_est:.1f}s\n"
-            f"  gate={'PASS' if gate_passed else 'FAIL'}  {', '.join(gate_failures) or 'ok'}\n"
-            f"  walk_status={walk_status}\n"
-            f"  checkpoint={final_checkpoint}"
+        logger.info(
+            "Phase %s done: elapsed=%.1fs  avg_sps=%.0f  est_T_walk=%.1fs\n"
+            "  gate=%s  %s\n"
+            "  walk_status=%s\n"
+            "  checkpoint=%s",
+            phase_local_idx,
+            elapsed,
+            avg_sps,
+            t_walk_est,
+            "PASS" if gate_passed else "FAIL",
+            ", ".join(gate_failures) or "ok",
+            walk_status,
+            final_checkpoint,
         )
 
         resume_checkpoint = final_checkpoint
@@ -443,15 +466,23 @@ def run_curriculum(args: argparse.Namespace) -> dict[str, Any]:
     final_phase_stats = phase_results[-1].get("final_stats", {})
     final_perf = float(final_phase_stats.get("mean_tracking_perf", 0.0))
 
-    print(
-        f"\n=== G1 CURRICULUM RESULT ===\n"
-        f"  total_elapsed={total_elapsed:.1f}s  total_samples={cumulative_samples / 1e6:.1f}M\n"
-        f"  overall_avg_sps={total_avg_sps:.0f}  est_T_walk={t_walk_overall:.1f}s\n"
-        f"  final_perf={final_perf:.3f}  "
-        f"walk_gate={'PASSED' if final_perf >= _WALK_GATE_TRACKING_PERF else 'NOT YET'}\n"
-        f"  final_checkpoint={resume_checkpoint}\n"
-        f"  summary={summary_path}\n"
-        "=== END ==="
+    logger.info(
+        "\n"
+        "=== G1 CURRICULUM RESULT ===\n"
+        "  total_elapsed=%.1fs  total_samples=%.1fM\n"
+        "  overall_avg_sps=%.0f  est_T_walk=%.1fs\n"
+        "  final_perf=%.3f  walk_gate=%s\n"
+        "  final_checkpoint=%s\n"
+        "  summary=%s\n"
+        "=== END ===",
+        total_elapsed,
+        cumulative_samples / 1e6,
+        total_avg_sps,
+        t_walk_overall,
+        final_perf,
+        "PASSED" if final_perf >= _WALK_GATE_TRACKING_PERF else "NOT YET",
+        resume_checkpoint,
+        summary_path,
     )
 
     payload = {
@@ -466,7 +497,7 @@ def run_curriculum(args: argparse.Namespace) -> dict[str, Any]:
         "phases": phase_results,
     }
     summary_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    print(json.dumps({k: v for k, v in payload.items() if k != "phases"}, sort_keys=True))
+    logger.info("%s", json.dumps({k: v for k, v in payload.items() if k != "phases"}, sort_keys=True))
     return payload
 
 
@@ -535,4 +566,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

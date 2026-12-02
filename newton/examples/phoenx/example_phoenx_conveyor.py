@@ -17,12 +17,16 @@ speed, every gate counts packets once they had time to reach it, the sink remove
 the packet count stays below the reserved capacity.
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
 from newton.solvers import SolverPhoenX, phoenx
+
+logger = logging.getLogger(__name__)
 
 BELT_WIDTH = 4.0  # [m]
 BELT_THICKNESS = 0.2  # [m]
@@ -424,7 +428,7 @@ class Example:
         """Gates count packets once they had time to reach them, and the sink removes them."""
         counts = self.gate_count.numpy()
         live = len(self.live_packets())
-        print(f"PhoenX conveyor: {live} packets, gate passes {counts.tolist()} after {self.sim_time:.1f} s")
+        logger.info("PhoenX conveyor: %s packets, gate passes %s after %.1f s", live, counts.tolist(), self.sim_time)
         assert int(self.solver.dynamics.error_count.numpy()[0]) == 0
         assert live > 0
         # Arrival times at each gate at belt speed, with margin for the drops.

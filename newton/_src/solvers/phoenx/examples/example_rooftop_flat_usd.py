@@ -10,6 +10,7 @@ model, collision geometry, or physics state is created.
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import tempfile
 from pathlib import Path
@@ -17,6 +18,8 @@ from pathlib import Path
 import numpy as np
 
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_USD_PATH = Path("/home/twidmer/Documents/Meshes/Scene.usd")
 DEFAULT_CAMERA_PATH = "/Root/Room/CineCameraActor4_2"
@@ -125,9 +128,11 @@ class Example:
             russian_roulette_start_bounce=OPTIX_RUSSIAN_ROULETTE_START_BOUNCE,
         )
         _select_authored_camera(viewer, args.usd_camera)
-        print(
-            f"[RooftopFlat USD] loaded {usd_path} "
-            f"({viewer.usd_scene.transform_count} retained transforms, camera={args.usd_camera})"
+        logger.info(
+            "[RooftopFlat USD] loaded %s (%s retained transforms, camera=%s)",
+            usd_path,
+            viewer.usd_scene.transform_count,
+            args.usd_camera,
         )
 
     def step(self) -> None:

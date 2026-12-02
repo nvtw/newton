@@ -36,6 +36,7 @@ Run::
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 
@@ -55,6 +56,8 @@ from newton._src.solvers.phoenx.examples.example_common import (
 )
 from newton._src.solvers.phoenx.simulation import PhoenXWorld
 from newton._src.solvers.phoenx.timer import print_column_timings
+
+logger = logging.getLogger(__name__)
 
 # Tonge mass splitting (C# PhoenX default). When ``True`` the
 # partitioner caps at :data:`MASS_SPLITTING_MAX_COLORED_PARTITIONS`
@@ -413,9 +416,12 @@ class Example:
             num_bodies=np.int32(num_nodes),
             frame_index=np.int32(self._frame_index),
         )
-        print(
-            f"[PhoenX SoftBodyDrop] dumped coloring graph to {out_path} "
-            f"(frame={self._frame_index}, n={n_active}, nodes={num_nodes})"
+        logger.info(
+            "[PhoenX SoftBodyDrop] dumped coloring graph to %s (frame=%s, n=%s, nodes=%s)",
+            out_path,
+            self._frame_index,
+            n_active,
+            num_nodes,
         )
 
     def test_final(self) -> None:

@@ -27,6 +27,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -56,6 +58,8 @@ from newton._src.solvers.phoenx.simulation import PhoenXWorld
 from newton._src.solvers.phoenx.solver_config import (
     PHOENX_CONTACT_MATCHING,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---- Geometry ------------------------------------------------------------
 # Matches the C# ``float globalScaling = 0.1f`` in ``Demo16.cs``. The
@@ -170,10 +174,12 @@ class Example:
         # push PhoenX's contact-buffer heuristic into a
         # multi-gigabyte allocation request.
         self.model = builder.finalize(skip_shape_contact_pairs=True)
-        print(
-            f"[PhoenX KaplaArena] bodies={self.model.body_count} "
-            f"shapes={self.model.shape_count} "
-            f"brick_full_extents={BRICK_FULL_EXTENTS} scale={GLOBAL_SCALING}"
+        logger.info(
+            "[PhoenX KaplaArena] bodies=%s shapes=%s brick_full_extents=%s scale=%s",
+            self.model.body_count,
+            self.model.shape_count,
+            BRICK_FULL_EXTENTS,
+            GLOBAL_SCALING,
         )
 
         # Collision pipeline. ``broad_phase="sap"`` for the same

@@ -35,11 +35,15 @@ Run::
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------
 # Triangle construction helpers
@@ -322,12 +326,18 @@ class Example:
             )
 
         triangle_count = sum(1 for inc in incident.values() for _ in inc) // 3
-        print(
-            f"[PhoenX RigidClothRigidDrop] grid={nx}x{ny} quads "
-            f"triangles={triangle_count} bodies={builder.body_count} "
-            f"loop_joints={loop_joints} pins={len(self.pinned_bodies)} "
-            f"pitch={pitch:.3f}m margin={self.cloth_margin:.3f}m "
-            f"density={self.cloth_density:.0f}"
+        logger.info(
+            "[PhoenX RigidClothRigidDrop] grid=%sx%s quads triangles=%s bodies=%s loop_joints=%s pins=%s "
+            "pitch=%.3fm margin=%.3fm density=%.0f",
+            nx,
+            ny,
+            triangle_count,
+            builder.body_count,
+            loop_joints,
+            len(self.pinned_bodies),
+            pitch,
+            self.cloth_margin,
+            self.cloth_density,
         )
 
     # ------------------------------------------------------------------

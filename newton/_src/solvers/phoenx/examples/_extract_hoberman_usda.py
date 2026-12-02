@@ -10,12 +10,15 @@ The generated module contains only Python values and has no Newton or USD import
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import numpy as np
 import warp as wp
 
 import newton
+
+logger = logging.getLogger(__name__)
 
 _TILES_PER_STRUT = 2
 _TILE_SIZE_QUANTUM_M = 0.001
@@ -439,8 +442,10 @@ def main() -> None:
         ),
         _write_data_module("tile", "visual box tiles", "TILES", tiles),
     )
-    print(f"Wrote {', '.join(str(path) for path in paths)}")
+    logger.info("Wrote %s", ", ".join(str(path) for path in paths))
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     main()

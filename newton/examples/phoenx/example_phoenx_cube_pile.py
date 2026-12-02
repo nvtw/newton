@@ -15,12 +15,16 @@ freshly spawned cubes never overlap, and the live count tracks the spawn rate up
 10,000-cube cap.
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
 from newton.solvers import SolverPhoenX, phoenx
+
+logger = logging.getLogger(__name__)
 
 HALF = 0.05  # cube half-extent [m]
 SPAWN_HEIGHT = 3.5  # [m]
@@ -224,7 +228,7 @@ class Example:
         frames = round(self.sim_time / self.frame_dt)
         expected = min(self.target, frames * self.budget)
         live = self.live_cubes()
-        print(f"PhoenX cube pile: {live} live cubes after {frames} frames")
+        logger.info("PhoenX cube pile: %s live cubes after %s frames", live, frames)
         assert live >= 0.9 * expected, f"spawning fell behind: {live} of {expected} cubes"
         assert live <= self.target
         assert int(self.solver.dynamics.error_count.numpy()[0]) == 0

@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import numpy as np
@@ -42,6 +43,8 @@ from newton._src.solvers.phoenx.picking import (
 )
 from newton._src.solvers.phoenx.simulation import PhoenXWorld
 from newton._src.solvers.phoenx.solver_config import PHOENX_CONTACT_MATCHING
+
+logger = logging.getLogger(__name__)
 
 # Step/solver settings taken from ``example_kapla_tower.py``.
 USE_BIG_WORLD_MODE: bool = True
@@ -213,11 +216,14 @@ class Example:
                 self._tower_plank_newton_ids.append(tower_ids)
 
         self.model = builder.finalize(skip_shape_contact_pairs=True)
-        print(
-            f"[PhoenX KaplaSquareTower] bodies={self.model.body_count} "
-            f"shapes={self.model.shape_count} "
-            f"grid={grid_side}x{grid_side} "
-            f"layers={TOWER_HEIGHT_LAYERS} planks_per_layer={PLANKS_PER_LAYER}"
+        logger.info(
+            "[PhoenX KaplaSquareTower] bodies=%s shapes=%s grid=%sx%s layers=%s planks_per_layer=%s",
+            self.model.body_count,
+            self.model.shape_count,
+            grid_side,
+            grid_side,
+            TOWER_HEIGHT_LAYERS,
+            PLANKS_PER_LAYER,
         )
 
         # SAP broad phase + warm-start contact matching, matching the full

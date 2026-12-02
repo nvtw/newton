@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -44,6 +46,8 @@ from newton._src.solvers.phoenx.simulation import (
     PhoenXWorld,
     pack_body_xforms_kernel,
 )
+
+logger = logging.getLogger(__name__)
 
 # Contact matching mode. ``"latest"`` uses fresh narrow-phase
 # geometry each frame. ``"sticky"`` threads the nuts as well: over
@@ -221,9 +225,9 @@ class Example:
             raise RuntimeError("example_nut_bolt requires CUDA (SDF narrow phase is CUDA-only).")
 
         # ---- Fetch the nut/bolt meshes --------------------------------
-        print("Downloading nut/bolt assets...")
+        logger.info("Downloading nut/bolt assets...")
         asset_path = newton.examples.download_external_git_folder(ISAACGYM_ENVS_REPO_URL, ISAACGYM_NUT_BOLT_FOLDER)
-        print(f"Assets downloaded to: {asset_path}")
+        logger.info("Assets downloaded to: %s", asset_path)
 
         bolt_file = str(asset_path / f"factory_bolt_{ASSEMBLY_STR}.obj")
         nut_file = str(asset_path / f"factory_nut_{ASSEMBLY_STR}_subdiv_3x.obj")
@@ -374,11 +378,14 @@ class Example:
             self.model.body_inv_inertia.assign(wp.array(body_inv_inertia_np, dtype=wp.mat33))
 
         scene_mode = "multi" if self.multi_scene else "single"
-        print(
-            f"[PhoenX Nut-Bolt] bodies={self.model.body_count} "
-            f"shapes={self.model.shape_count} "
-            f"grid={nx}x{ny} ({len(self._bolt_bodies)} pairs) "
-            f"scene_mode={scene_mode}"
+        logger.info(
+            "[PhoenX Nut-Bolt] bodies=%s shapes=%s grid=%sx%s (%s pairs) scene_mode=%s",
+            self.model.body_count,
+            self.model.shape_count,
+            nx,
+            ny,
+            len(self._bolt_bodies),
+            scene_mode,
         )
 
         # ---- Collision pipeline ---------------------------------------
@@ -428,12 +435,12 @@ class Example:
         )
         self.contacts = self.collision_pipeline.contacts()
         rigid_contact_max = int(self.contacts.rigid_contact_point0.shape[0])
-        print(
-            f"[PhoenX Nut-Bolt] contact_budget: "
-            f"rigid_contact_max={rigid_contact_max} "
-            f"shape_pairs_max={int(self.collision_pipeline.shape_pairs_max)} "
-            f"contact_column_max={int(self.collision_pipeline.shape_pairs_max)} "
-            f"broad_phase=sap"
+        logger.info(
+            "[PhoenX Nut-Bolt] contact_budget: rigid_contact_max=%s shape_pairs_max=%s contact_column_max=%s "
+            "broad_phase=sap",
+            rigid_contact_max,
+            int(self.collision_pipeline.shape_pairs_max),
+            int(self.collision_pipeline.shape_pairs_max),
         )
 
         self.state = self.model.state()

@@ -22,12 +22,16 @@ flight, the live count stays below the reserved capacity, and carts depart once 
 to fill.
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
 from newton.solvers import SolverPhoenX, phoenx
+
+logger = logging.getLogger(__name__)
 
 LINES = 8
 FLIGHTS = 8  # per line: one counter, diverter, chute, and cart each
@@ -741,9 +745,13 @@ class Example:
         live = len(self.live_cases())
         carted, accuracy = self.sort_accuracy()
         departures = int(self.cart_departures.numpy()[0])
-        print(
-            f"PhoenX baggage hall: {live} suitcases, {carted} in carts ({accuracy:.1%} sorted correctly), "
-            f"{departures} cart departures after {self.sim_time:.1f} s"
+        logger.info(
+            "PhoenX baggage hall: %s suitcases, %s in carts (%s sorted correctly), %s cart departures after %.1f s",
+            live,
+            carted,
+            format(accuracy, ".1%"),
+            departures,
+            self.sim_time,
         )
         assert int(self.solver.dynamics.error_count.numpy()[0]) == 0
         if self.sim_time > 40.0:

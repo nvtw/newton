@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
 import shutil
 from collections.abc import Callable
@@ -29,6 +30,8 @@ from .training import (
     train_anymal_ppo,
     train_g1_ppo,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Hyperparameter specification
@@ -459,7 +462,7 @@ def _print_cycle_summary(
         fit = gen_result.worker_fitnesses.get(w.worker_id, float("-inf"))
         lr_val = gen_result.worker_hparams.get(w.worker_id, {}).get(primary, float("nan"))
         parts.append(f"w{w.worker_id} perf={fit:.3f} {primary}={lr_val:.2e}")
-    print(f"[PBT gen={gen_result.generation:03d}] {' '.join(parts)}")
+    logger.info("[PBT gen=%03d] %s", gen_result.generation, " ".join(parts))
     if gen_result.exploited_pairs:
         exploit_strs = []
         for bot_id, top_id in gen_result.exploited_pairs:
@@ -467,9 +470,12 @@ def _print_cycle_summary(
             exploit_strs.append(f"w{bot_id}→w{top_id} (new_{primary}={new_val:.2e})")
         best_id = gen_result.best_worker_id
         best_fit = gen_result.best_fitness
-        print(
-            f"[PBT gen={gen_result.generation:03d}] exploit: {', '.join(exploit_strs)}"
-            f"  best=w{best_id} perf={best_fit:.3f}"
+        logger.info(
+            "[PBT gen=%03d] exploit: %s  best=w%s perf=%.3f",
+            gen_result.generation,
+            ", ".join(exploit_strs),
+            best_id,
+            best_fit,
         )
 
 

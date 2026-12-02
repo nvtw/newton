@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -42,6 +43,8 @@ from .g1_recipe import (
 )
 from .go2 import ConfigEnvGo2PhoenX, EnvGo2PhoenX
 from .ppo import BufferRollout, ConfigPPO, StatsPPOUpdate, TrainerPPO, load_ppo_checkpoint
+
+logger = logging.getLogger(__name__)
 
 _G1_TRAIN_STAT_COUNT = 15
 _ANYMAL_TRAIN_STAT_COUNT = 9
@@ -1196,17 +1199,19 @@ def _g1_graph_rollout_metrics(
 
 def _maybe_log_g1_train_stats(cfg: ConfigTrainG1PPO, stats: StatsTrainG1PPO, local_iteration: int) -> None:
     if cfg.log_interval > 0 and (stats.iteration % cfg.log_interval == 0 or local_iteration == cfg.iterations - 1):
-        print(
-            f"iter={stats.iteration:04d} "
-            f"reward={stats.mean_reward:.4f} "
-            f"perf={stats.mean_tracking_perf:.3f} "
-            f"done={stats.mean_done:.4f} "
-            f"act_rms={stats.clipped_action_rms:.3f} "
-            f"act_clip={stats.action_clip_fraction:.3f} "
-            f"logstd={stats.mean_log_std:.3f} "
-            f"sps={stats.samples_per_second:.1f} "
-            f"pi_loss={stats.policy_loss:.4f} "
-            f"v_loss={stats.value_loss:.4f}"
+        logger.info(
+            "iter=%04d reward=%.4f perf=%.3f done=%.4f act_rms=%.3f act_clip=%.3f logstd=%.3f sps=%.1f "
+            "pi_loss=%.4f v_loss=%.4f",
+            stats.iteration,
+            stats.mean_reward,
+            stats.mean_tracking_perf,
+            stats.mean_done,
+            stats.clipped_action_rms,
+            stats.action_clip_fraction,
+            stats.mean_log_std,
+            stats.samples_per_second,
+            stats.policy_loss,
+            stats.value_loss,
         )
 
 
@@ -1533,16 +1538,18 @@ def _train_anymal_ppo_graph_leapfrog(
         stats = _merge_stats(iteration, rollout_metrics, update_stats)
         history.append(stats)
         if cfg.log_interval > 0 and (iteration % cfg.log_interval == 0 or local_iteration == cfg.iterations - 1):
-            print(
-                f"iter={iteration:04d} "
-                f"reward={stats.mean_reward:.4f} "
-                f"success={stats.mean_success:.3f} "
-                f"target={stats.target_distance:.2f} "
-                f"vx={stats.mean_forward_velocity:.4f} "
-                f"|vx-cmd|={stats.mean_abs_forward_velocity_error:.4f} "
-                f"done={stats.mean_done:.4f} "
-                f"pi_loss={stats.policy_loss:.4f} "
-                f"v_loss={stats.value_loss:.4f}"
+            logger.info(
+                "iter=%04d reward=%.4f success=%.3f target=%.2f vx=%.4f |vx-cmd|=%.4f done=%.4f pi_loss=%.4f "
+                "v_loss=%.4f",
+                iteration,
+                stats.mean_reward,
+                stats.mean_success,
+                stats.target_distance,
+                stats.mean_forward_velocity,
+                stats.mean_abs_forward_velocity_error,
+                stats.mean_done,
+                stats.policy_loss,
+                stats.value_loss,
             )
         trainer.iteration = iteration + 1
         if cfg.checkpoint_path is not None and cfg.checkpoint_interval > 0:
@@ -2166,16 +2173,18 @@ def train_anymal_ppo(config: ConfigTrainAnymalPPO | None = None) -> ResultTrainA
         stats = _merge_stats(iteration, rollout_metrics, update_stats)
         history.append(stats)
         if cfg.log_interval > 0 and (iteration % cfg.log_interval == 0 or local_iteration == cfg.iterations - 1):
-            print(
-                f"iter={iteration:04d} "
-                f"reward={stats.mean_reward:.4f} "
-                f"success={stats.mean_success:.3f} "
-                f"target={stats.target_distance:.2f} "
-                f"vx={stats.mean_forward_velocity:.4f} "
-                f"|vx-cmd|={stats.mean_abs_forward_velocity_error:.4f} "
-                f"done={stats.mean_done:.4f} "
-                f"pi_loss={stats.policy_loss:.4f} "
-                f"v_loss={stats.value_loss:.4f}"
+            logger.info(
+                "iter=%04d reward=%.4f success=%.3f target=%.2f vx=%.4f |vx-cmd|=%.4f done=%.4f pi_loss=%.4f "
+                "v_loss=%.4f",
+                iteration,
+                stats.mean_reward,
+                stats.mean_success,
+                stats.target_distance,
+                stats.mean_forward_velocity,
+                stats.mean_abs_forward_velocity_error,
+                stats.mean_done,
+                stats.policy_loss,
+                stats.value_loss,
             )
         if (
             cfg.use_target_curriculum

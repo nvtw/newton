@@ -12,6 +12,7 @@ hierarchy by their exact USD paths.
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 from collections import Counter
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ import warp as wp
 import newton
 import newton.examples
 import newton.usd
+
+logger = logging.getLogger(__name__)
 
 try:
     from .racerx_track import add_track_barriers, build_track_layout
@@ -260,19 +263,25 @@ def _print_physics_inventory(stage) -> None:
     schema_counts = Counter(schema for _prim, schemas, _props in records for schema in schemas)
     errors = list(stage.GetCompositionErrors())
 
-    print(
-        "[RacerX USD physics] "
-        f"prims={len(records)} schemas={dict(sorted(schema_counts.items()))} "
-        f"composition_errors={len(errors)}"
+    logger.info(
+        "[RacerX USD physics] prims=%s schemas=%s composition_errors=%s",
+        len(records),
+        dict(sorted(schema_counts.items())),
+        len(errors),
     )
     for error in errors:
         message = error.GetMessage() if hasattr(error, "GetMessage") else str(error)
-        print(f"[RacerX USD composition error] {message}")
+        logger.info("[RacerX USD composition error] %s", message)
 
     for prim, schemas, properties in records:
-        print(f"[RacerX USD prim] path={prim.GetPath()} type={prim.GetTypeName() or '<none>'} schemas={schemas}")
+        logger.info(
+            "[RacerX USD prim] path=%s type=%s schemas=%s",
+            prim.GetPath(),
+            prim.GetTypeName() or "<none>",
+            schemas,
+        )
         for prop in properties:
-            print(f"  {prop.GetName()} = {_property_value(prim, prop)!r}")
+            logger.info("  %s = %r", prop.GetName(), _property_value(prim, prop))
 
 
 def _physics_ignore_paths(stage) -> dict[str, str]:
@@ -751,9 +760,11 @@ class Example:
         camera_path = _select_authored_camera(viewer, args.usd_camera)
         if self.chase_camera_enabled:
             camera_path = "<RacerX chase camera>"
-        print(
-            f"[PhoenX RacerX USD] loaded {usd_path} "
-            f"({viewer.usd_scene.transform_count} retained transforms, camera={camera_path})"
+        logger.info(
+            "[PhoenX RacerX USD] loaded %s (%s retained transforms, camera=%s)",
+            usd_path,
+            viewer.usd_scene.transform_count,
+            camera_path,
         )
 
     def _build_physics(self, stage) -> None:
@@ -814,7 +825,7 @@ class Example:
         self._builder = builder
 
         for path, reason in sorted(ignored.items()):
-            print(f"[RacerX USD skipped] path={path} reason={reason}")
+            logger.info("[RacerX USD skipped] path=%s reason=%s", path, reason)
 
         dynamic_paths = []
         kinematic_paths = []
@@ -825,26 +836,30 @@ class Example:
             else:
                 motion = "dynamic"
                 dynamic_paths.append(path)
-            print(f"[RacerX USD body] id={body_index} motion={motion} path={path}")
+            logger.info("[RacerX USD body] id=%s motion=%s path=%s", body_index, motion, path)
 
         for path, shape_index in sorted(result["path_shape_map"].items()):
             body_index = int(builder.shape_body[shape_index])
-            print(f"[RacerX USD collider] id={shape_index} body={body_index} path={path}")
+            logger.info("[RacerX USD collider] id=%s body=%s path=%s", shape_index, body_index, path)
 
         for namespace, paths in sorted(result["schema_attrs"].items()):
             for path, attributes in sorted(paths.items()):
-                print(f"[RacerX USD {namespace}] path={path} attributes={attributes}")
+                logger.info("[RacerX USD %s] path=%s attributes=%s", namespace, path, attributes)
 
-        print(
-            "[RacerX USD import] "
-            f"authored_meters_per_unit={authored_unit:g} bodies={builder.body_count} "
-            f"dynamic={len(dynamic_paths)} kinematic={len(kinematic_paths)} "
-            f"colliders={builder.shape_count} joints={builder.joint_count} "
-            f"filtered_pairs={len(builder.shape_collision_filter_pairs)}"
+        logger.info(
+            "[RacerX USD import] authored_meters_per_unit=%g bodies=%s dynamic=%s kinematic=%s colliders=%s "
+            "joints=%s filtered_pairs=%s",
+            authored_unit,
+            builder.body_count,
+            len(dynamic_paths),
+            len(kinematic_paths),
+            builder.shape_count,
+            builder.joint_count,
+            len(builder.shape_collision_filter_pairs),
         )
         for shape in range(builder.shape_count):
             builder.shape_flags[shape] &= ~int(newton.ShapeFlags.VISIBLE)
-        print("[RacerX controls] I/K throttle, J/L steering, release throttle to brake")
+        logger.info("[RacerX controls] I/K throttle, J/L steering, release throttle to brake")
 
         self.model = builder.finalize(skip_shape_contact_pairs=True)
         self.collision_pipeline = _create_collision_pipeline(self.model)
@@ -933,9 +948,11 @@ class Example:
                 dtype=wp.vec4,
                 device=self.device,
             )
-            print(
-                f"[RacerX track] length={self._track_layout.length:.1f} m "
-                f"barriers={barrier_count} road_segments={road_count}"
+            logger.info(
+                "[RacerX track] length=%.1f m barriers=%s road_segments=%s",
+                self._track_layout.length,
+                barrier_count,
+                road_count,
             )
 
         self.graph = None
@@ -958,7 +975,7 @@ class Example:
         for path in dynamic_paths:
             handle = usd_scene.get_transform(path)
             if handle is None:
-                print(f"[RacerX USD transform] no render transform for dynamic body {path}")
+                logger.info("[RacerX USD transform] no render transform for dynamic body %s", path)
                 continue
             body_index = int(self.physics_result["path_body_map"][path])
             rigid_physics = _pose_matrix(physics_poses[body_index])
@@ -970,9 +987,12 @@ class Example:
             parent_world = np.eye(4, dtype=np.float32) if parent is None else render_worlds[parent.index]
             parent_world_inverse = np.linalg.inv(parent_world)
             self._dynamic_bindings.append((body_index, handle, parent_world_inverse, geometry_offset))
-            print(
-                f"[RacerX USD transform] body={body_index} handle={handle.index} "
-                f"path={path} parent={None if parent is None else parent.path}"
+            logger.info(
+                "[RacerX USD transform] body=%s handle=%s path=%s parent=%s",
+                body_index,
+                handle.index,
+                path,
+                None if parent is None else parent.path,
             )
 
         if self._dynamic_bindings:

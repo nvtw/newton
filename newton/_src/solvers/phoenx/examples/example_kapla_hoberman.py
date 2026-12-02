@@ -8,6 +8,7 @@ Run with ``uv run -m newton._src.solvers.phoenx.examples.example_kapla_hoberman`
 
 from __future__ import annotations
 
+import logging
 import math
 
 import numpy as np
@@ -20,6 +21,8 @@ from newton._src.solvers.phoenx.examples.example_hoberman_sphere import make_hob
 from newton._src.solvers.phoenx.examples.example_kapla_tower import GROUND_HEIGHT, add_kapla_bricks
 from newton._src.solvers.phoenx.solver_config import PHOENX_CONTACT_MATCHING
 from newton.examples.phoenx._rigid_solver import make_colored_solver
+
+logger = logging.getLogger(__name__)
 
 HOBERMAN_COUNT = 10
 WARMUP_FRAMES = 10
@@ -163,11 +166,13 @@ class Example:
         )
         self.solver.world.set_global_linear_damping(1.0)
         self.solver.world.set_global_angular_damping(1.0)
-        print(
-            f"[PhoenX Kapla+Hoberman] tower_bricks={self.tower_body_count} "
-            f"spheres={HOBERMAN_COUNT} sphere_bodies={sphere_body_count * HOBERMAN_COUNT} "
-            f"sphere_joints={sphere_joint_count * HOBERMAN_COUNT} "
-            f"total_bodies={self.model.body_count}"
+        logger.info(
+            "[PhoenX Kapla+Hoberman] tower_bricks=%s spheres=%s sphere_bodies=%s sphere_joints=%s total_bodies=%s",
+            self.tower_body_count,
+            HOBERMAN_COUNT,
+            sphere_body_count * HOBERMAN_COUNT,
+            sphere_joint_count * HOBERMAN_COUNT,
+            self.model.body_count,
         )
 
         self.viewer.set_model(self.model)
@@ -301,11 +306,18 @@ class Example:
         fallen_bricks = quality["tower_bricks_fallen_50cm"]
         maximum_tower_drop = quality["tower_maximum_drop_m"]
         maximum_tower_slide = quality["tower_maximum_slide_m"]
-        print(f"[PhoenX Kapla+Hoberman] maximum_joint_attachment_error={worst_attachment:.6g} m")
-        print(f"[PhoenX Kapla+Hoberman] maximum_hinge_axis_error={math.degrees(worst_hinge_angle):.6g} deg")
-        print(f"[PhoenX Kapla+Hoberman] tower_bricks_fallen_50cm={fallen_bricks}")
-        print(f"[PhoenX Kapla+Hoberman] tower_maximum_drop={maximum_tower_drop:.6g} m")
-        print(f"[PhoenX Kapla+Hoberman] tower_maximum_slide={maximum_tower_slide:.6g} m")
+        logger.info(
+            "[PhoenX Kapla+Hoberman] maximum_joint_attachment_error=%.6g m\n"
+            "[PhoenX Kapla+Hoberman] maximum_hinge_axis_error=%.6g deg\n"
+            "[PhoenX Kapla+Hoberman] tower_bricks_fallen_50cm=%s\n"
+            "[PhoenX Kapla+Hoberman] tower_maximum_drop=%.6g m\n"
+            "[PhoenX Kapla+Hoberman] tower_maximum_slide=%.6g m",
+            worst_attachment,
+            math.degrees(worst_hinge_angle),
+            fallen_bricks,
+            maximum_tower_drop,
+            maximum_tower_slide,
+        )
         assert fallen_bricks == 0, f"Kapla tower lost {fallen_bricks} bricks by more than 50 cm"
         assert worst_attachment < 0.02, f"Hoberman joint attachment drifted {worst_attachment:.6g} m"
         assert worst_hinge_angle < math.radians(10.0), (
@@ -314,7 +326,7 @@ class Example:
         joint_cids = self.solver._joint_constraints.joint_idx_to_cid.numpy()
         joint_cids = joint_cids[joint_cids >= 0]
         colors = self.solver.world._partitioner.interaction_id_to_partition.numpy()[joint_cids]
-        print(f"[PhoenX Kapla+Hoberman] joint_colors={np.bincount(colors, minlength=10)[:10].tolist()}")
+        logger.info("[PhoenX Kapla+Hoberman] joint_colors=%s", np.bincount(colors, minlength=10)[:10].tolist())
         if self.sim_time >= 1.0:
             count = int(self.contacts.rigid_contact_count.numpy()[0])
             shape0 = self.contacts.rigid_contact_shape0.numpy()[:count]
@@ -322,7 +334,7 @@ class Example:
             sphere_contacts = int(
                 np.count_nonzero((shape0 >= self.sphere_first_shape) | (shape1 >= self.sphere_first_shape))
             )
-            print(f"[PhoenX Kapla+Hoberman] final_contacts={count} sphere_contacts={sphere_contacts}")
+            logger.info("[PhoenX Kapla+Hoberman] final_contacts=%s sphere_contacts=%s", count, sphere_contacts)
             assert sphere_contacts > 0, "Hoberman spheres never reached contact by the final frame"
 
 

@@ -18,6 +18,7 @@ joint construction and the camera differ. Subclasses implement
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 import numpy as np
@@ -25,6 +26,8 @@ import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "PortedExample",
@@ -402,7 +405,7 @@ class PortedExample:
                 f"contacts={report.time_us_total_contacts:.1f})"
             )
         label = self.step_report_label or self.__class__.__name__
-        print(f"[PhoenX {label}] " + " ".join(fields))
+        logger.info("[PhoenX %s] %s", label, " ".join(fields))
 
     def prepare_render_state(self) -> None:
         """Snapshot positions before the next asynchronous physics step."""

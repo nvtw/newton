@@ -16,9 +16,13 @@ Example::
 from __future__ import annotations
 
 import argparse
+import logging
 import time
 
+import newton
 import newton.rl as rl
+
+logger = logging.getLogger(__name__)
 
 
 def _make_parser() -> argparse.ArgumentParser:
@@ -80,11 +84,17 @@ def main(argv: list[str] | None = None) -> int:
     result = rl.train_anymal_ppo(train_config)
     elapsed = max(time.perf_counter() - start, 1.0e-12)
     samples = int(args.iterations) * int(args.rollout_steps) * int(args.world_count)
-    print(f"Go2 training complete: {samples / elapsed:,.0f} samples/s over {samples:,} samples")
+    logger.info(
+        "Go2 training complete: %s samples/s over %s samples",
+        format(samples / elapsed, ",.0f"),
+        format(samples, ","),
+    )
     if result.history:
-        print(result.history[-1])
+        logger.info("%s", result.history[-1])
     return 0
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())

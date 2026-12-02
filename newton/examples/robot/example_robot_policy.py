@@ -545,7 +545,7 @@ class Example:
         foot_keywords = ("foot", "ankle_roll", "FOOT")
         foot_bodies = {i for i, lbl in enumerate(body_labels) if any(kw in lbl for kw in foot_keywords)}
         if not foot_bodies:
-            print("[WARN] foot-friction-scale: no foot bodies matched; flag is a no-op")
+            logger.warning("foot-friction-scale: no foot bodies matched; flag is a no-op")
             return
 
         shape_body_np = self.model.shape_body.numpy()
@@ -556,9 +556,11 @@ class Example:
                 mu_np[shape_idx] *= float(scale)
                 n_scaled += 1
         self.model.shape_material_mu.assign(mu_np)
-        print(
-            f"[INFO] foot-friction-scale: {scale:.2f} applied to {n_scaled} foot shapes "
-            f"(across {len(foot_bodies)} foot bodies)"
+        logger.info(
+            "foot-friction-scale: %.2f applied to %s foot shapes (across %s foot bodies)",
+            scale,
+            n_scaled,
+            len(foot_bodies),
         )
 
     def test_final(self):

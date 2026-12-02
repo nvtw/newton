@@ -27,6 +27,7 @@ Runs:
 """
 
 import colorsys
+import logging
 import math
 import tempfile
 from pathlib import Path
@@ -37,6 +38,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.solvers import SolverPhoenX
+
+logger = logging.getLogger(__name__)
 
 ASSETS = Path(newton.examples.get_asset_directory()) / "chain_fan"
 
@@ -389,7 +392,7 @@ class Example:
         """The chains have swung down below the ring and still hold together."""
         positions = self.state_0.body_q.numpy()[:, :3]
         pendants = positions[[bodies[-1] for bodies in self.chain_bodies]]
-        print(f"PhoenX chain fan: pendants at {pendants[:, 2].min():.2f}..{pendants[:, 2].max():.2f} m")
+        logger.info("PhoenX chain fan: pendants at %.2f..%.2f m", pendants[:, 2].min(), pendants[:, 2].max())
         assert pendants[:, 2].max() < RING_HEIGHT - 0.25, "a chain did not swing down"
         assert self.link_stretch() < 1.15
         assert not self.unlinked_pairs(), "a chain came apart"

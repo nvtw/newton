@@ -29,11 +29,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import newton
 import newton.rl as rl
 from newton._src.solvers.phoenx.rl_training.examples import train_anymal_walk_phoenx_ppo as base
+
+logger = logging.getLogger(__name__)
 
 Command = tuple[float, float, float, float]
 Override = tuple[str, object]
@@ -661,16 +665,24 @@ def _format_checkpoint(pattern: str, iteration: int) -> str:
 def _print_phase_header(
     phase_number: int, phase_count: int, phase: CurriculumPhase, resume_checkpoint: str | None
 ) -> None:
-    print("")
-    print(f"=== Phase {phase_number}/{phase_count}: {phase.title} ===")
-    print(f"name={phase.name}")
-    print(f"purpose={phase.purpose}")
-    print(f"command={phase.command} resume={resume_checkpoint or '-'}")
+    logger.info(
+        "\n=== Phase %s/%s: %s ===\nname=%s\npurpose=%s\ncommand=%s resume=%s",
+        phase_number,
+        phase_count,
+        phase.title,
+        phase.name,
+        phase.purpose,
+        phase.command,
+        resume_checkpoint or "-",
+    )
     if phase.randomize_commands:
-        print(
-            "command_ranges="
-            f"x{phase.command_x_range} y{phase.command_y_range} yaw{phase.command_yaw_range} "
-            f"height{phase.command_height_range} zero_probability={phase.command_zero_probability:.2f}"
+        logger.info(
+            "command_ranges=x%s y%s yaw%s height%s zero_probability=%.2f",
+            phase.command_x_range,
+            phase.command_y_range,
+            phase.command_yaw_range,
+            phase.command_height_range,
+            phase.command_zero_probability,
         )
 
 
@@ -762,7 +774,7 @@ def _run_one_phase(
         eval_stats=eval_stats,
         gate_failures=gate_failures,
     )
-    print(json.dumps(payload, sort_keys=True))
+    logger.info("%s", json.dumps(payload, sort_keys=True))
     if gate_failures and not bool(args.allow_gate_failure):
         raise RuntimeError(f"Anymal phase {phase.name!r} failed gate: {', '.join(gate_failures)}")
     return payload, final_checkpoint
@@ -778,7 +790,7 @@ def run_curriculum(args: argparse.Namespace) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
     if bool(args.dry_run):
         payload = {"phases": [asdict(phase) for phase in phases]}
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        logger.info("%s", json.dumps(payload, indent=2, sort_keys=True))
         return payload
 
     phase_payloads: list[dict[str, object]] = []
@@ -805,7 +817,7 @@ def run_curriculum(args: argparse.Namespace) -> dict[str, object]:
         resume_checkpoint = final_checkpoint
     payload = {"recipe": "full_control", "final_checkpoint": final_checkpoint, "phases": phase_payloads}
     _write_summary(output_dir, payload)
-    print(json.dumps(payload, sort_keys=True))
+    logger.info("%s", json.dumps(payload, sort_keys=True))
     return payload
 
 
@@ -889,4 +901,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # This script skips newton.examples.init(), which prints the script's INFO records.
+    newton.utils.setup_console_logging(rich=False)
     raise SystemExit(main())
