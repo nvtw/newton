@@ -50,8 +50,11 @@ from newton._src.solvers.phoenx.helpers.lane_collectives import (
     lane_ballot,
     shuffle_lane_float,
     shuffle_lane_int,
+    subgroup_max_int,
+    subgroup_shuffle_float,
     sync_lane_mask,
     sync_lanes,
+    sync_subgroup,
 )
 
 DENSE_DOF_BUCKETS = (16, 24, 32, 40, 48, 56, 64)
@@ -446,22 +449,6 @@ def _store_word(base: _shared_handle, index: wp.int32, value: wp.uint32): ...
 @wp.func_native(
     """
 #if defined(__CUDA_ARCH__)
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        const int other = __shfl_xor_sync(0xffffffffu, value, offset);
-        value = other > value ? other : value;
-    }
-#endif
-    return value;
-"""
-)
-def _warp_max_int(value: wp.int32) -> wp.int32:
-    """Return the largest ``value`` among the lanes of the warp."""
-    ...
-
-
-@wp.func_native(
-    """
-#if defined(__CUDA_ARCH__)
     return __ffs(mask) - 1;
 #else
     for (int bit = 0; bit < 32; ++bit)
@@ -593,11 +580,18 @@ class DenseTreeOps:
 
 @functools.cache
 def make_dense_tree_ops(
-    max_dofs: int, joint_capacity: int, entry_capacity: int, subtree_capacity: int, scratch_words: int = 0
+    max_dofs: int,
+    joint_capacity: int,
+    entry_capacity: int,
+    subtree_capacity: int,
+    scratch_words: int = 0,
+    width: int = _LANES,
 ) -> DenseTreeOps:
     """Build the device functions of one dense bucket.
 
-    Kernels that call them compile with :func:`dense_unroll` loop unrolling.
+    Kernels that call them compile with :func:`dense_unroll` loop unrolling. The
+    functions run one tree on an aligned group of ``width`` lanes, 16 or 32, whose
+    lane index they take; a lane holds at most two DOFs.
     """
     layout = DenseSharedLayout(max_dofs, joint_capacity, entry_capacity, subtree_capacity, scratch_words)
     inertia_base = layout.scratch
@@ -605,7 +599,7 @@ def make_dense_tree_ops(
     diagonal_base = layout.diagonal
     dof_entry = layout.dof_entry
     ancestors = layout.ancestors
-    two_rows = max_dofs > _LANES
+    two_rows = max_dofs > width
     desc_start = layout.desc_start
     desc_row = layout.desc_row
     level_pair_start = layout.level_pair_start
@@ -617,26 +611,26 @@ def make_dense_tree_ops(
     subtree_joint = layout.subtree_joint
     table_base = layout.tables
     table_words = layout.staged_end - layout.tables
-    table_rounds = (table_words + _LANES - 1) // _LANES
+    table_rounds = (table_words + width - 1) // width
     # The factorization's own tables are copied over the composite inertias once those are
     # spent, so their halfword offsets shift from the image to the scratch region.
     cold_source = layout.staged_end
     cold_target = layout.scratch
     cold_words = layout.tables_end - layout.staged_end
-    cold_rounds = (cold_words + _LANES - 1) // _LANES
+    cold_rounds = (cold_words + width - 1) // width
     cold_shift = 2 * (layout.scratch - layout.staged_end)
     desc_start += cold_shift
     desc_row += cold_shift
     level_pair_start += cold_shift
     level_pair += cold_shift
-    joint_rounds = (joint_capacity + _LANES - 1) // _LANES
-    dof_rounds = (max_dofs + _LANES) // _LANES
-    motion_rounds = (6 * max_dofs + _LANES - 1) // _LANES
+    joint_rounds = (joint_capacity + width - 1) // width
+    dof_rounds = (max_dofs + width) // width
+    motion_rounds = (6 * max_dofs + width - 1) // width
     child_vector = wp.types.vector(length=joint_rounds, dtype=wp.int32)
     inertia_vector = wp.types.vector(length=21 * joint_rounds, dtype=wp.float32)
     motion_vector = wp.types.vector(length=motion_rounds, dtype=wp.float32)
     dof_values = wp.types.vector(length=dof_rounds, dtype=wp.float32)
-    entry_rounds = (entry_capacity + _LANES - 1) // _LANES
+    entry_rounds = (entry_capacity + width - 1) // width
     factor_vector = wp.types.vector(length=entry_rounds, dtype=wp.float32)
     stage_words = wp.types.vector(length=_STAGE_ROUNDS, dtype=wp.uint32)
 
@@ -647,11 +641,11 @@ def make_dense_tree_ops(
         """Stage the per-pose motion subspaces as float4-padded shared rows."""
         motion_values = motion_vector()
         for r in range(motion_rounds):
-            index = lane + wp.int32(r * _LANES)
+            index = lane + wp.int32(r * width)
             if index < wp.int32(6) * n:
                 motion_values[r] = motion[wp.int32(6) * dof_start + index]
         for r in range(motion_rounds):
-            index = lane + wp.int32(r * _LANES)
+            index = lane + wp.int32(r * width)
             if index < wp.int32(6) * n:
                 dof = index // wp.int32(6)
                 _store(
@@ -676,11 +670,11 @@ def make_dense_tree_ops(
         for chunk in range(0, table_rounds, _STAGE_ROUNDS):
             words = stage_words()
             for r in range(_STAGE_ROUNDS):
-                word = lane + wp.int32((chunk + r) * _LANES)
+                word = lane + wp.int32((chunk + r) * width)
                 if word < count:
                     words[r] = image[source + word]
             for r in range(_STAGE_ROUNDS):
-                word = lane + wp.int32((chunk + r) * _LANES)
+                word = lane + wp.int32((chunk + r) * width)
                 if word < count:
                     _store_word(shared, target + word, words[r])
 
@@ -700,7 +694,7 @@ def make_dense_tree_ops(
         heights = (
             dense.template_height_start[template + wp.int32(1)] - wp.int32(1) - dense.template_height_start[template]
         )
-        sync_lanes()
+        sync_subgroup(width)
         return heights
 
     @wp.func
@@ -767,21 +761,21 @@ def make_dense_tree_ops(
         """
         child = child_vector()
         for r in range(joint_rounds):
-            joint = lane + wp.int32(r * _LANES)
+            joint = lane + wp.int32(r * width)
             if joint < joint_count:
                 child[r] = joint_child[joint_start + joint]
         inertia = inertia_vector()
         for r in range(joint_rounds):
-            if lane + wp.int32(r * _LANES) < joint_count:
+            if lane + wp.int32(r * width) < joint_count:
                 for component in range(21):
                     inertia[r * 21 + component] = body_inertia[wp.int32(21) * child[r] + wp.int32(component)]
         diagonal = dof_values()
         for r in range(dof_rounds):
-            dof = lane + wp.int32(r * _LANES)
+            dof = lane + wp.int32(r * width)
             if dof < n:
                 diagonal[r] = factor_diagonal[dof_start + dof]
         for r in range(joint_rounds):
-            joint = lane + wp.int32(r * _LANES)
+            joint = lane + wp.int32(r * width)
             if joint < joint_count:
                 for component in range(21):
                     _store(
@@ -791,14 +785,14 @@ def make_dense_tree_ops(
                     )
         stage_motion(shared, lane, dof_start, n, motion)
         for r in range(dof_rounds):
-            dof = lane + wp.int32(r * _LANES)
+            dof = lane + wp.int32(r * width)
             if dof < n:
                 _store(shared, wp.int32(diagonal_base) + dof, diagonal[r])
-        sync_lanes()
+        sync_subgroup(width)
 
         # Composite spatial inertias: each lane sums its joints' subtrees in registers.
         for r in range(joint_rounds):
-            joint = lane + wp.int32(r * _LANES)
+            joint = lane + wp.int32(r * width)
             if joint < joint_count:
                 composite = _vec24()
                 for index in range(
@@ -812,9 +806,9 @@ def make_dense_tree_ops(
                     )
                 for component in range(21):
                     inertia[r * 21 + component] = composite[component]
-        sync_lanes()
+        sync_subgroup(width)
         for r in range(joint_rounds):
-            joint = lane + wp.int32(r * _LANES)
+            joint = lane + wp.int32(r * width)
             if joint < joint_count:
                 for component in range(21):
                     _store(
@@ -822,7 +816,7 @@ def make_dense_tree_ops(
                         wp.int32(inertia_base) + wp.int32(_INERTIA_STRIDE) * joint + wp.int32(component),
                         inertia[r * 21 + component],
                     )
-        sync_lanes()
+        sync_subgroup(width)
 
         # CRBA in path layout: M[i, k] = S_k . (I_c(joint(i)) S_i) for the ancestors k of i.
         row = lane
@@ -851,21 +845,21 @@ def make_dense_tree_ops(
             value += _load(shared, wp.int32(diagonal_base) + row)
             _store(shared, wp.int32(diagonal_base) + row, value)
             _store(shared, diagonal_entry, value)
-            row += wp.int32(_LANES)
-        sync_lanes()
+            row += wp.int32(width)
+        sync_subgroup(width)
 
         # The composite inertias are spent: stage the factorization's tables over them.
         for chunk in range(0, cold_rounds, _STAGE_ROUNDS):
             words = stage_words()
             for r in range(_STAGE_ROUNDS):
-                word = lane + wp.int32((chunk + r) * _LANES)
+                word = lane + wp.int32((chunk + r) * width)
                 if word < wp.int32(cold_words):
                     words[r] = _image_word(shared, wp.int32(cold_source) + word)
             for r in range(_STAGE_ROUNDS):
-                word = lane + wp.int32((chunk + r) * _LANES)
+                word = lane + wp.int32((chunk + r) * width)
                 if word < wp.int32(cold_words):
                     _store_word(shared, wp.int32(cold_target) + word, words[r])
-        sync_lanes()
+        sync_subgroup(width)
 
         # M = L^T L by height levels: lane (k, t) forms entry t of row k from the scaled
         # rows of k's descendants, H_kt - sum_i L_ik L_it, and scales it by L_kk, which it
@@ -889,8 +883,8 @@ def make_dense_tree_ops(
                 else:
                     value = value / pivot
                 _store(shared, entry + t, value)
-                pair += wp.int32(_LANES)
-            sync_lanes()
+                pair += wp.int32(width)
+            sync_subgroup(width)
 
         if store:
             base = dense.factor_start[articulation]
@@ -898,7 +892,7 @@ def make_dense_tree_ops(
             entry = lane
             while entry < entry_count:
                 dense.factor[base + entry] = _load(shared, entry)
-                entry += wp.int32(_LANES)
+                entry += wp.int32(width)
 
     @wp.func
     def restore(
@@ -915,14 +909,14 @@ def make_dense_tree_ops(
         entry_count = _load_u16(shared, wp.int32(dof_entry) + n)
         values = factor_vector()
         for r in range(entry_rounds):
-            entry = lane + wp.int32(r * _LANES)
+            entry = lane + wp.int32(r * width)
             if entry < entry_count:
                 values[r] = dense.factor[base + entry]
         for r in range(entry_rounds):
-            entry = lane + wp.int32(r * _LANES)
+            entry = lane + wp.int32(r * width)
             if entry < entry_count:
                 _store(shared, entry, values[r])
-        sync_lanes()
+        sync_subgroup(width)
 
     @wp.func
     def load_row(shared: _shared_handle, vector_base: wp.int32, n: wp.int32, row: wp.int32) -> wp.vec4:
@@ -948,7 +942,7 @@ def make_dense_tree_ops(
     def solve_upper(shared: _shared_handle, vector_base: wp.int32, n: wp.int32, lane: wp.int32):
         """Overwrite a shared vector ``b`` by ``z = L^-T b`` one column per step, leaves first.
 
-        Lane ``l`` holds ``b_l`` and ``b_{l+32}`` in registers. Step ``k`` broadcasts
+        Lane ``l`` holds ``b_l`` and ``b_{l+width}`` in registers. Step ``k`` broadcasts
         ``z_k = b_k / L_kk`` and every ancestor ``j`` of ``k`` subtracts ``L_kj z_k``;
         parent-first DOF numbering finishes each ``b_k`` before its step. Selects
         instead of branches keep the warp converged around each step's shuffle.
@@ -960,7 +954,7 @@ def make_dense_tree_ops(
         value1 = wp.float32(0.0)
         depth1 = wp.int32(0)
         if wp.static(two_rows):
-            row1 = load_row(shared, vector_base, n, lane + wp.int32(_LANES))
+            row1 = load_row(shared, vector_base, n, lane + wp.int32(width))
             value1 = row1[0]
             depth1 = wp.int32(row1[3])
         for step in range(n):
@@ -970,19 +964,23 @@ def make_dense_tree_ops(
             factor0 = _load(shared, entry_k + depth0)
             candidate = value0 * row0[1]
             if wp.static(two_rows):
-                candidate = wp.where(k >= wp.int32(_LANES), value1 * row1[1], candidate)
-            z = shuffle_lane_float(candidate, k & wp.int32(_LANES - 1))
+                candidate = wp.where(k >= wp.int32(width), value1 * row1[1], candidate)
+            z = subgroup_shuffle_float(candidate, k & wp.int32(width - 1), width)
             factor0 = wp.where(((mask >> lane) & wp.int32(1)) != wp.int32(0), factor0, wp.float32(0.0))
             value0 = wp.where(lane == k, z, value0 - factor0 * z)
             if wp.static(two_rows):
-                mask = _load_int(shared, wp.int32(ancestors) + wp.int32(2) * k + wp.int32(1))
+                # DOF l + width: bit l of the second mask word, or bit l + 16 of the first.
+                if wp.static(width == _LANES):
+                    mask = _load_int(shared, wp.int32(ancestors) + wp.int32(2) * k + wp.int32(1))
                 factor1 = _load(shared, entry_k + depth1)
-                factor1 = wp.where(((mask >> lane) & wp.int32(1)) != wp.int32(0), factor1, wp.float32(0.0))
-                value1 = wp.where(lane + wp.int32(_LANES) == k, z, value1 - factor1 * z)
+                factor1 = wp.where(
+                    ((mask >> (lane + wp.int32(width % _LANES))) & wp.int32(1)) != wp.int32(0), factor1, wp.float32(0.0)
+                )
+                value1 = wp.where(lane + wp.int32(width) == k, z, value1 - factor1 * z)
         store_row(shared, vector_base, n, lane, value0)
         if wp.static(two_rows):
-            store_row(shared, vector_base, n, lane + wp.int32(_LANES), value1)
-        sync_lanes()
+            store_row(shared, vector_base, n, lane + wp.int32(width), value1)
+        sync_subgroup(width)
 
     @wp.func
     def solve_lower(shared: _shared_handle, vector_base: wp.int32, n: wp.int32, lane: wp.int32):
@@ -1005,18 +1003,18 @@ def make_dense_tree_ops(
         depth1 = wp.int32(-1)
         slot1 = wp.int32(spare)
         if wp.static(two_rows):
-            row1 = load_row(shared, vector_base, n, lane + wp.int32(_LANES))
+            row1 = load_row(shared, vector_base, n, lane + wp.int32(width))
             value1 = row1[0]
             entry1 = wp.int32(row1[2])
-            depth1 = wp.where(lane + wp.int32(_LANES) < n, wp.int32(row1[3]), wp.int32(-1))
-            slot1 = wp.where(lane + wp.int32(_LANES) < n, vector_base + lane + wp.int32(_LANES), wp.int32(spare))
-        for level in range(_warp_max_int(wp.max(depth0, depth1)) + wp.int32(1)):
+            depth1 = wp.where(lane + wp.int32(width) < n, wp.int32(row1[3]), wp.int32(-1))
+            slot1 = wp.where(lane + wp.int32(width) < n, vector_base + lane + wp.int32(width), wp.int32(spare))
+        for level in range(subgroup_max_int(wp.max(depth0, depth1), width) + wp.int32(1)):
             value0 = wp.where(depth0 == level, value0 * row0[1], value0)
             _store(shared, slot0, value0)
             if wp.static(two_rows):
                 value1 = wp.where(depth1 == level, value1 * row1[1], value1)
                 _store(shared, slot1, value1)
-            sync_lanes()
+            sync_subgroup(width)
             # Rows at or above this level reread an entry of their own and leave their value.
             index0 = entry0 + wp.min(level, wp.max(depth0, wp.int32(0)))
             reduced0 = value0 - _load(shared, index0) * _load(
@@ -1046,12 +1044,12 @@ def make_dense_tree_ops(
     return ops
 
 
-def dense_unroll(layout: DenseSharedLayout, joint_capacity: int) -> int:
-    """Return the loop unrolling the staged loads of :class:`DenseTreeOps` need."""
-    table_rounds = (layout.staged_end - layout.tables + _LANES - 1) // _LANES
-    entry_rounds = (layout.motion + _LANES - 1) // _LANES
-    cold_rounds = (layout.tables_end - layout.staged_end + _LANES - 1) // _LANES
-    return max(_STAGE_ROUNDS, table_rounds, cold_rounds, entry_rounds, 21 * ((joint_capacity + _LANES - 1) // _LANES))
+def dense_unroll(layout: DenseSharedLayout, joint_capacity: int, width: int = _LANES) -> int:
+    """Return the loop unrolling the staged loads of :class:`DenseTreeOps` on ``width`` lanes need."""
+    table_rounds = (layout.staged_end - layout.tables + width - 1) // width
+    entry_rounds = (layout.motion + width - 1) // width
+    cold_rounds = (layout.tables_end - layout.staged_end + width - 1) // width
+    return max(_STAGE_ROUNDS, table_rounds, cold_rounds, entry_rounds, 21 * ((joint_capacity + width - 1) // width))
 
 
 @functools.cache
@@ -1715,11 +1713,16 @@ class DenseTreeOperator:
         def capacity(values) -> int:
             return _LANES * ((max(values) + _LANES - 1) // _LANES)
 
+        def joint_capacity(articulations) -> int:
+            # Trees of at most half a warp's joints run two to a warp in the fused substep.
+            joints = max(int(articulation_end[a] - articulation_start[a]) for a in articulations)
+            return _LANES // 2 if joints <= _LANES // 2 else capacity([joints])
+
         # Each bucket's shared workspace holds its largest joint count, factor, root path, and subtree lists.
         self.buckets = [
             DenseBucket(
                 max_dofs=bucket,
-                joint_capacity=capacity(int(articulation_end[a] - articulation_start[a]) for a in articulations),
+                joint_capacity=joint_capacity(articulations),
                 entry_capacity=capacity(
                     int(templates[articulation_template[a]]["dof_entry"][-1]) for a in articulations
                 ),

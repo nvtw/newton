@@ -9,7 +9,11 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.phoenx.articulations.dense_substep import CHUNK_POINTS, PATCH_CHUNK_POINTS
+from newton._src.solvers.phoenx.articulations.dense_substep import (
+    CHUNK_POINTS,
+    PATCH_CHUNK_POINTS,
+    make_dense_substep_kernel,
+)
 from newton._src.solvers.phoenx.articulations.dense_tree import dense_link_path_group
 from newton._src.solvers.phoenx.tests.test_reduced_articulation import (
     _make_branched_tree,
@@ -1129,6 +1133,56 @@ class TestReducedDenseBackend(unittest.TestCase):
         # The trunks stand on their legs.
         trunk_height = fused_body.reshape(model.articulation_count, -1, 7)[:, 0, 2]
         self.assertTrue(np.all(trunk_height > 0.07 + 0.22 * 9), trunk_height)
+        np.testing.assert_allclose(fused_q, aba_q, rtol=0.0, atol=2.0e-3)
+
+    def test_fused_substep_runs_two_small_trees_per_warp_like_the_articulated_body_path_under_graph_capture(self):
+        """Four three-link legs make 13 joints and 18 DOFs, which the fused substep runs two trees to a warp.
+
+        Five worlds leave the last warp's second half without a tree.
+        """
+        device = _require_cuda(self)
+        model = _make_legged_fleet(device, worlds=5, legs=4, segments=3)
+
+        def simulate(backend: str) -> tuple[np.ndarray, np.ndarray]:
+            solver = newton.solvers.SolverPhoenX(
+                model, joint_mode="reduced", reduced_backend=backend, substeps=2, solver_iterations=4
+            )
+            self.assertEqual(solver._reduced_articulation.fused_substep is not None, backend == "auto")
+            if backend == "auto":
+                bucket = solver._reduced_articulation.system.dense.buckets[0]
+                kernel = make_dense_substep_kernel(
+                    bucket.max_dofs,
+                    bucket.joint_capacity,
+                    bucket.entry_capacity,
+                    bucket.path_capacity,
+                    bucket.subtree_capacity,
+                    False,
+                    False,
+                )
+                self.assertEqual(kernel.block_trees, 2)
+            state0, state1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+            control = model.control()
+            control.joint_target_q.assign(model.joint_q)
+            contacts = model.contacts()
+            with wp.ScopedCapture(device=device) as capture:
+                for _ in range(2):
+                    model.collide(state0, contacts)
+                    solver.step(state0, state1, control, contacts, 1.0 / 60.0)
+                    state0, state1 = state1, state0
+            for _ in range(60):
+                wp.capture_launch(capture.graph)
+            return state0.joint_q.numpy(), state0.body_q.numpy()
+
+        fused_q, fused_body = simulate("auto")
+        repeat_q, repeat_body = simulate("auto")
+        aba_q, _ = simulate("aba")
+        np.testing.assert_array_equal(fused_q, repeat_q)
+        np.testing.assert_array_equal(fused_body, repeat_body)
+        self.assertTrue(np.all(np.isfinite(fused_q)))
+        # The trunks stand on their legs.
+        trunk_height = fused_body.reshape(model.articulation_count, -1, 7)[:, 0, 2]
+        self.assertTrue(np.all(trunk_height > 0.07 + 0.22 * 3), trunk_height)
         np.testing.assert_allclose(fused_q, aba_q, rtol=0.0, atol=2.0e-3)
 
     def test_dense_backend_conserves_momentum_of_free_tree_under_graph_capture(self):

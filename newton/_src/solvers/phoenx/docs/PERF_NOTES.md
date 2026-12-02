@@ -924,6 +924,30 @@ hands (44 joints, 49 DOFs, dense bucket 56) left the articulated-body path:
 within 1%. Two joint slots per lane of one warp were not tried: they double
 the per-joint registers of a kernel already bound by them.
 
+Trees of at most 16 joints and 32 DOFs with point friction run two to a
+warp, one per half warp (the bucket's joint capacity rounds to 16). Every
+warp collective of the substep and the dense factor works on the tree's
+aligned 16-lane group (`helpers/lane_collectives.py` `subgroup_*`), a lane
+holds DOFs `l` and `l + 16`, each tree takes its own shared workspace, and
+chunks hold 12 points (`PACKED_CHUNK_POINTS`). The halves need not stay
+converged: their collectives name only their own lanes. Nsight at 4096
+Anymal worlds (biased kernel): 4096 one-warp blocks at 12 per SM (168
+registers, the limit), 11.7 warps/SM, issue 0.40 per scheduler, 15 active
+threads per warp, stalls wait 23% / long scoreboard 22% / short scoreboard
+13%, 119M warp instructions; packed, 2048 blocks at 11 per SM (7.6 KB of
+shared memory per block, the limit), 2 x 10.6 trees/SM, 69M warp
+instructions, 18 active threads per warp; biased 4.45 -> 2.80 ms, relax
+2.44 -> 1.63 ms. Interleaved ms/frame, base `f42569d92`:
+
+| scene | base | two trees per warp | MuJoCo Warp |
+|-------|------|--------------------|-------------|
+| Anymal 1024 worlds | 7.58 | 5.34 | 6.9 |
+| Anymal 2048 worlds | 14.31 | 9.60 | 9.5 |
+| Anymal 4096 worlds | 27.03 | 18.21 | 15.6 |
+| G1 29-DOF 1024 | 14.69 | 14.65, bitwise | |
+| H1 1024 | 9.10 | 9.16, bitwise | |
+| G1 with hands 1024 | 21.05 | 21.08, bitwise | |
+
 Findings:
 
 - Nsight on the biased kernel: 8.8 warps/SM (168 registers, about 10 KB of
@@ -947,6 +971,8 @@ Refuted or deferred:
 | idea | result |
 |------|--------|
 | several one-warp trees per block (2-4) with 12-24 warps/SM bounds | 9.25 -> 9.5-10.3 ms (Anymal) |
+| two trees per warp with 16-point chunks (10 blocks/SM) | Anymal 4096: 27.6 -> 21.6 ms against 18.3 with 12-point chunks |
+| 12 instead of 11 packed blocks/SM (factor entries rounded to 4 words, one ancestor mask word up to 32 DOFs) | Anymal 4096: 18.3 -> 19.0 ms; 10 blocks/SM (padded scratch) 18.3, unchanged. More trees per SM no longer pay once two share a warp |
 | contact-space (Delassus) sweep in the chunk: A = Z Z^T, lane-owned row velocities | sweep -35% per point, but forming A costs a sweep and its 7.5 KB cut occupancy: G1 30.5 -> 42.8, Anymal 8.8 -> 12.0 ms |
 | 32-point chunks | worse on every scene |
 | skipping whole chunk visits whose points all rest | never triggers: a G1's touching points spread over both chunks |
