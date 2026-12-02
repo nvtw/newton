@@ -384,7 +384,7 @@ class TestFootPrimitiveSettleParity(unittest.TestCase):
 def _g1_29dof_yaml() -> dict:
     """Load the YAML config the ``robot_policy`` example reads for
     the G1 29-DoF rig."""
-    import yaml  # noqa: PLC0415
+    import yaml
 
     import newton.utils  # noqa: PLC0415
 

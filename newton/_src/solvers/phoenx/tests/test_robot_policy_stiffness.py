@@ -24,7 +24,7 @@ _ROBOT_POLICY_MU = 0.75
 
 def _g1_29dof_config() -> dict:
     """Load the G1 29-DoF policy config used by ``example_robot_policy``."""
-    import yaml  # noqa: PLC0415
+    import yaml
 
     import newton.utils  # noqa: PLC0415
 
