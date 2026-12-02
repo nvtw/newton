@@ -584,6 +584,10 @@ def make_dense_substep_kernel(
     # after its path. A point takes a lane.
     chunk_capacity = PATCH_CHUNK_POINTS if patch else (CHUNK_POINTS if trees == 1 else PACKED_CHUNK_POINTS)
     page_rows = 3 * chunk_capacity
+    # A point's normal and tangent rows share their body: in trees that run two to a warp, whose
+    # chunks often have more rows than lanes, each point's lane then forms its three rows as one
+    # group. Elsewhere, and for patch rows, a lane forms a row.
+    row_group = 3 if trees > 1 else 1
     ext_position = path_capacity * (2 if pairs else 1)
     z_positions = ext_position + (6 if external else 0)
     # Each free body of a chunk takes six components, which lane l keeps at l + width g.
@@ -936,23 +940,39 @@ def make_dense_substep_kernel(
         return group_sum(total)
 
     @wp.func
-    def row_path(
+    def group_wrench(
+        wrench0: wp.spatial_vector, wrench1: wp.spatial_vector, wrench2: wp.spatial_vector, part: wp.int32
+    ) -> wp.spatial_vector:
+        """Return the wrench of row ``part`` of a row group, see :func:`group_path`."""
+        if part == wp.int32(0):
+            return wrench0
+        if part == wp.int32(1):
+            return wrench1
+        return wrench2
+
+    @wp.func
+    def group_path(
         shared: _shared_handle,
-        row: wp.int32,
+        first_row: wp.int32,
         joint_start: wp.int32,
         bodies: BodyContainer,
         body: wp.int32,
-        wrench: wp.spatial_vector,
+        wrench0: wp.spatial_vector,
+        wrench1: wp.spatial_vector,
+        wrench2: wp.spatial_vector,
         offset: wp.int32,
-    ) -> wp.vec2:
-        """Form row ``row``'s ``z = L^-T J^T`` for a wrench on ``body`` at the path positions from ``offset``.
+        parts: wp.int32,
+    ):
+        """Form ``z = L^-T J^T`` of a row group's rows at the path positions from ``offset``.
 
-        Returns ``(J qd, z . z)``. ``J`` runs along the root path of the body; ``z``
-        solves leaves first and pads the positions beyond the path with zeros on a DOF
-        no lane holds.
+        The group's ``parts`` rows, from ``first_row``, act with ``wrench0``, ``wrench1``,
+        ... on ``body``, so they share its root path and the factor entries along it; they
+        are formed together. Returns their ``J qd`` and ``z . z``. ``J`` runs
+        along the root path of the body; ``z`` solves leaves first and pads the positions
+        beyond the path with zeros on a DOF no lane holds.
         """
-        velocity = wp.float32(0.0)
-        inverse_mass = wp.float32(0.0)
+        velocity = wp.vec3(0.0)
+        inverse_mass = wp.vec3(0.0)
         leaf = _load_u8(shared, wp.int32(joint_last_dof) + bodies.reduced.body_joint[body] - joint_start) - 1
         path_length = wp.int32(0)
         if leaf >= wp.int32(0):
@@ -960,50 +980,73 @@ def make_dense_substep_kernel(
             path_length = _load_u16(shared, wp.int32(dof_entry) + leaf + wp.int32(1)) - path_entry
             for position in range(path_length):
                 k = _load_u8(shared, wp.int32(path) + path_entry + position)
-                value = wp.dot(_load_motion(shared, wp.int32(motion_base) + wp.int32(_MOTION_STRIDE) * k), wrench)
-                velocity += value * _load(shared, wp.int32(qd_base) + k)
-                _store(shared, wp.int32(z_base) + wp.int32(page_rows) * (offset + position) + row, value)
-                _store_u8(shared, dof_byte(offset + position, row), k)
+                subspace = _load_motion(shared, wp.int32(motion_base) + wp.int32(_MOTION_STRIDE) * k)
+                rate = _load(shared, wp.int32(qd_base) + k)
+                index = wp.int32(z_base) + wp.int32(page_rows) * (offset + position) + first_row
+                for part in range(wp.static(row_group)):
+                    if wp.int32(part) < parts:
+                        value = wp.dot(subspace, group_wrench(wrench0, wrench1, wrench2, part))
+                        velocity[part] += value * rate
+                        _store(shared, index + wp.int32(part), value)
+                _store_u8(shared, dof_byte(offset + position, first_row), k)
             for reverse in range(path_length):
                 position = path_length - wp.int32(1) - reverse
-                value = _load(shared, wp.int32(z_base) + wp.int32(page_rows) * (offset + position) + row)
+                index = wp.int32(z_base) + wp.int32(page_rows) * (offset + position) + first_row
+                values = wp.vec3(0.0)
+                for part in range(wp.static(row_group)):
+                    if wp.int32(part) < parts:
+                        values[part] = _load(shared, index + wp.int32(part))
                 for later in range(position + wp.int32(1), path_length):
                     i = _load_u8(shared, wp.int32(path) + path_entry + later)
-                    value -= _load(shared, _load_u16(shared, wp.int32(dof_entry) + i) + position) * _load(
-                        shared, wp.int32(z_base) + wp.int32(page_rows) * (offset + later) + row
-                    )
+                    entry = _load(shared, _load_u16(shared, wp.int32(dof_entry) + i) + position)
+                    later_index = wp.int32(z_base) + wp.int32(page_rows) * (offset + later) + first_row
+                    for part in range(wp.static(row_group)):
+                        if wp.int32(part) < parts:
+                            values[part] -= entry * _load(shared, later_index + wp.int32(part))
                 k = _load_u8(shared, wp.int32(path) + path_entry + position)
-                value /= _load(shared, _load_u16(shared, wp.int32(dof_entry) + k + wp.int32(1)) - wp.int32(1))
-                _store(shared, wp.int32(z_base) + wp.int32(page_rows) * (offset + position) + row, value)
-                inverse_mass += value * value
+                pivot = _load(shared, _load_u16(shared, wp.int32(dof_entry) + k + wp.int32(1)) - wp.int32(1))
+                for part in range(wp.static(row_group)):
+                    if wp.int32(part) < parts:
+                        value = values[part] / pivot
+                        _store(shared, index + wp.int32(part), value)
+                        inverse_mass[part] += value * value
         for position in range(path_length, wp.int32(path_capacity)):
-            _store(shared, wp.int32(z_base) + wp.int32(page_rows) * (offset + position) + row, wp.float32(0.0))
+            index = wp.int32(z_base) + wp.int32(page_rows) * (offset + position) + first_row
+            for part in range(wp.static(row_group)):
+                if wp.int32(part) < parts:
+                    _store(shared, index + wp.int32(part), wp.float32(0.0))
             # The padding of the two paths must not match each other.
             _store_u8(
                 shared,
-                dof_byte(offset + position, row),
+                dof_byte(offset + position, first_row),
                 wp.where(offset > wp.int32(0), wp.int32(max_dofs + 1), wp.int32(max_dofs)),
             )
-        return wp.vec2(velocity, inverse_mass)
+        return velocity, inverse_mass
 
     @wp.func
-    def row_path_velocity(
+    def group_path_velocity(
         shared: _shared_handle,
         joint_start: wp.int32,
         bodies: BodyContainer,
         body: wp.int32,
-        wrench: wp.spatial_vector,
-    ) -> wp.float32:
-        """Return ``J qd`` of :func:`row_path` for a row whose ``z`` is already formed."""
-        velocity = wp.float32(0.0)
+        wrench0: wp.spatial_vector,
+        wrench1: wp.spatial_vector,
+        wrench2: wp.spatial_vector,
+        parts: wp.int32,
+    ) -> wp.vec3:
+        """Return ``J qd`` of :func:`group_path` for rows whose ``z`` is already formed."""
+        velocity = wp.vec3(0.0)
         leaf = _load_u8(shared, wp.int32(joint_last_dof) + bodies.reduced.body_joint[body] - joint_start) - 1
         if leaf >= wp.int32(0):
             path_entry = _load_u16(shared, wp.int32(dof_entry) + leaf)
             path_length = _load_u16(shared, wp.int32(dof_entry) + leaf + wp.int32(1)) - path_entry
             for position in range(path_length):
                 k = _load_u8(shared, wp.int32(path) + path_entry + position)
-                value = wp.dot(_load_motion(shared, wp.int32(motion_base) + wp.int32(_MOTION_STRIDE) * k), wrench)
-                velocity += value * _load(shared, wp.int32(qd_base) + k)
+                subspace = _load_motion(shared, wp.int32(motion_base) + wp.int32(_MOTION_STRIDE) * k)
+                rate = _load(shared, wp.int32(qd_base) + k)
+                for part in range(wp.static(row_group)):
+                    if wp.int32(part) < parts:
+                        velocity[part] += wp.dot(subspace, group_wrench(wrench0, wrench1, wrench2, part)) * rate
         return velocity
 
     @wp.func
@@ -1180,8 +1223,10 @@ def make_dense_substep_kernel(
 
         # Row r: J_r along the root path of its body, its velocity J_r qd plus the gathered
         # external part, then z_r = L^-T J_r^T leaves first, padded with zeros on the spare DOF.
-        # Lane l forms the rows l, l + 32, ... in a loop the warp runs in step: unrolled, every
-        # slot inlined the row paths again and the registers grew with the chunk.
+        # Lane l forms the row groups l, l + width, ... in a loop the warp runs in step:
+        # unrolled, every slot inlined the row paths again and the registers grew with the
+        # chunk. When the rows outnumber the lanes, a point's three rows are one group, formed on
+        # its lane: they share the path loads and their solves overlap, and one slot does.
         velocity = wp.float32(0.0)
         inverse_mass = wp.float32(0.0)
         # A later visit of a chunk in the same kernel finds its rows in the cache: the pose,
@@ -1193,142 +1238,205 @@ def make_dense_substep_kernel(
                 _store(shared, wp.int32(z_base) + word, row_cache[cache_row, word])
                 word += wp.int32(width)
             sync_group()
-        row_slot = wp.int32(0)
-        while row_slot * wp.int32(width) < row_count:
-            row = lane + wp.int32(width) * row_slot
-            # The free body of the row's point and its slot.
-            row_external = point_external
-            row_half = point_half
-            row_external_slot = external_slot
+        parts = wp.int32(1)
+        if wp.static(row_group > 1):
+            if row_count > wp.int32(width):
+                parts = wp.int32(row_group)
+        group_count = row_count // parts
+        group_slot = wp.int32(0)
+        while group_slot * wp.int32(width) < group_count:
+            group = lane + wp.int32(width) * group_slot
+            first_row = parts * group
+            # The free body of the group's point and its slot.
+            group_external = point_external
+            group_half = point_half
+            group_external_slot = external_slot
             if wp.static(external and not patch):
-                source = wp.min(row // wp.int32(3), wp.int32(width - 1))
-                row_external = subgroup_shuffle_int(point_external, source, wp.int32(width))
-                row_half = subgroup_shuffle_int(point_half, source, wp.int32(width))
-                row_external_slot = subgroup_shuffle_int(external_slot, source, wp.int32(width))
-            gathered_row = packed_row(chunk, point_total, row)
-            if row < row_count and cached:
+                source = wp.min(first_row // wp.int32(3), wp.int32(width - 1))
+                group_external = subgroup_shuffle_int(point_external, source, wp.int32(width))
+                group_half = subgroup_shuffle_int(point_half, source, wp.int32(width))
+                group_external_slot = subgroup_shuffle_int(external_slot, source, wp.int32(width))
+            gathered_row = packed_row(chunk, point_total, first_row)
+            if group < group_count:
                 body = row_body[packed_articulation, gathered_row]
-                wrench = row_wrench[packed_articulation, gathered_row]
-                row_velocity_value = row_velocity[packed_articulation, gathered_row]
-                row_velocity_value += row_path_velocity(shared, joint_start, bodies, body, wrench)
-                if wp.static(pairs):
-                    body_pair = row_body_pair[packed_articulation, gathered_row]
-                    if body_pair >= wp.int32(0):
-                        row_velocity_value += row_path_velocity(
-                            shared, joint_start, bodies, body_pair, row_wrench_pair[packed_articulation, gathered_row]
-                        )
-                if wp.static(external):
-                    if wp.static(not patch):
-                        row_point = point0[packed_articulation, gathered_row // wp.int32(3)]
-                    if row_external >= wp.int32(0):
-                        direction = -wp.spatial_top(wrench)
-                        moment = wp.cross(row_point - bodies.position[row_external], direction)
-                        linear_velocity = bodies.velocity[row_external]
-                        angular_velocity = bodies.angular_velocity[row_external]
-                        if row_half >= wp.int32(0):
-                            linear_velocity += bodies.reduced.external_delta_linear[row_half]
-                            angular_velocity += bodies.reduced.external_delta_angular[row_half]
-                        row_velocity_value += wp.dot(direction, linear_velocity) + wp.dot(moment, angular_velocity)
-                _store(shared, wp.int32(start_velocity_base) + row, row_velocity_value)
-                if row_slot == wp.int32(0):
-                    velocity = row_velocity_value
-                    inverse_mass = _load(shared, wp.int32(row_mass_base) + row)
-            elif row < row_count:
-                body = row_body[packed_articulation, gathered_row]
-                wrench = row_wrench[packed_articulation, gathered_row]
-                row_velocity_value = row_velocity[packed_articulation, gathered_row]
-                first_path = row_path(shared, row, joint_start, bodies, body, wrench, wp.int32(0))
-                row_velocity_value += first_path[0]
-                row_inverse_mass = first_path[1]
+                wrench0 = row_wrench[packed_articulation, gathered_row]
+                wrench1 = wp.spatial_vector()
+                wrench2 = wp.spatial_vector()
+                group_velocity = wp.vec3(0.0)
+                for part in range(wp.static(row_group)):
+                    if wp.int32(part) < parts:
+                        group_velocity[part] = row_velocity[packed_articulation, gathered_row + wp.int32(part)]
+                if parts > wp.int32(1):
+                    wrench1 = row_wrench[packed_articulation, gathered_row + wp.int32(1)]
+                    wrench2 = row_wrench[packed_articulation, gathered_row + wp.int32(2)]
+                group_inverse_mass = wp.vec3(0.0)
                 body_pair = wp.int32(-1)
-                wrench_pair = wp.spatial_vector()
+                pair0 = wp.spatial_vector()
+                pair1 = wp.spatial_vector()
+                pair2 = wp.spatial_vector()
                 if wp.static(pairs):
-                    # A row between two links is the sum of one row per link; their z add on the
-                    # DOFs both root paths share, which sit at equal positions.
                     body_pair = row_body_pair[packed_articulation, gathered_row]
-                    wrench_pair = row_wrench_pair[packed_articulation, gathered_row]
-                    if body_pair >= wp.int32(0):
-                        second_path = row_path(
-                            shared, row, joint_start, bodies, body_pair, wrench_pair, wp.int32(path_capacity)
-                        )
-                        row_velocity_value += second_path[0]
-                        # z . z with the two parts added on shared DOFs before squaring: links that
-                        # cannot move against each other then cancel to rounding squared, not to the
-                        # rounding of the two parts' squares.
-                        row_inverse_mass = wp.float32(0.0)
-                        for position in range(path_capacity):
-                            slot = wp.int32(page_rows * position) + row
-                            first_value = _load(shared, wp.int32(z_base) + slot)
-                            second_value = _load(shared, wp.int32(z_base) + slot + wp.int32(page_rows * path_capacity))
-                            if _load_u8(shared, dof_byte(position, row)) == _load_u8(
-                                shared, dof_byte(position + path_capacity, row)
-                            ):
-                                row_inverse_mass += (first_value + second_value) * (first_value + second_value)
-                            else:
-                                row_inverse_mass += first_value * first_value + second_value * second_value
-                    else:
-                        for position in range(path_capacity, 2 * path_capacity):
-                            _store(shared, wp.int32(z_base) + wp.int32(page_rows * position) + row, wp.float32(0.0))
-                            _store_u8(shared, dof_byte(position, row), wp.int32(max_dofs + 1))
+                    pair0 = row_wrench_pair[packed_articulation, gathered_row]
+                    if parts > wp.int32(1):
+                        pair1 = row_wrench_pair[packed_articulation, gathered_row + wp.int32(1)]
+                        pair2 = row_wrench_pair[packed_articulation, gathered_row + wp.int32(2)]
+                if cached:
+                    group_velocity += group_path_velocity(
+                        shared, joint_start, bodies, body, wrench0, wrench1, wrench2, parts
+                    )
+                    if wp.static(pairs):
+                        if body_pair >= wp.int32(0):
+                            group_velocity += group_path_velocity(
+                                shared, joint_start, bodies, body_pair, pair0, pair1, pair2, parts
+                            )
+                else:
+                    first_velocity, group_inverse_mass = group_path(
+                        shared, first_row, joint_start, bodies, body, wrench0, wrench1, wrench2, wp.int32(0), parts
+                    )
+                    group_velocity += first_velocity
+                    if wp.static(pairs):
+                        # A row between two links is the sum of one row per link; their z add on the
+                        # DOFs both root paths share, which sit at equal positions.
+                        if body_pair >= wp.int32(0):
+                            second_velocity, _second_mass = group_path(
+                                shared,
+                                first_row,
+                                joint_start,
+                                bodies,
+                                body_pair,
+                                pair0,
+                                pair1,
+                                pair2,
+                                wp.int32(path_capacity),
+                                parts,
+                            )
+                            group_velocity += second_velocity
+                            # z . z with the two parts added on shared DOFs before squaring: links that
+                            # cannot move against each other then cancel to rounding squared, not to the
+                            # rounding of the two parts' squares.
+                            group_inverse_mass = wp.vec3(0.0)
+                            for position in range(path_capacity):
+                                shared_dof = _load_u8(shared, dof_byte(position, first_row)) == _load_u8(
+                                    shared, dof_byte(position + path_capacity, first_row)
+                                )
+                                for part in range(wp.static(row_group)):
+                                    if wp.int32(part) < parts:
+                                        slot = wp.int32(page_rows * position) + first_row + wp.int32(part)
+                                        first_value = _load(shared, wp.int32(z_base) + slot)
+                                        second_value = _load(
+                                            shared, wp.int32(z_base) + slot + wp.int32(page_rows * path_capacity)
+                                        )
+                                        if shared_dof:
+                                            group_inverse_mass[part] += (first_value + second_value) * (
+                                                first_value + second_value
+                                            )
+                                        else:
+                                            group_inverse_mass[part] += (
+                                                first_value * first_value + second_value * second_value
+                                            )
+                        else:
+                            for position in range(path_capacity, 2 * path_capacity):
+                                for part in range(wp.static(row_group)):
+                                    if wp.int32(part) < parts:
+                                        _store(
+                                            shared,
+                                            wp.int32(z_base)
+                                            + wp.int32(page_rows * position)
+                                            + first_row
+                                            + wp.int32(part),
+                                            wp.float32(0.0),
+                                        )
+                                _store_u8(shared, dof_byte(position, first_row), wp.int32(max_dofs + 1))
                 if wp.static(external):
                     # The other endpoint, if a free rigid body of this tree: the row's impulse acts
                     # on it reversed, and its mass is diagonal after whitening by the factor of its
                     # inverse inertia. Its components take the DOFs after the spare one.
                     if wp.static(not patch):
                         row_point = point0[packed_articulation, gathered_row // wp.int32(3)]
-                    external_linear = wp.vec3(0.0)
-                    external_angular = wp.vec3(0.0)
-                    if row_external >= wp.int32(0):
-                        direction = -wp.spatial_top(wrench)
-                        moment = wp.cross(row_point - bodies.position[row_external], direction)
-                        linear_velocity = bodies.velocity[row_external]
-                        angular_velocity = bodies.angular_velocity[row_external]
-                        whitening = wp.float32(1.0)
-                        if row_half >= wp.int32(0):
-                            linear_velocity += bodies.reduced.external_delta_linear[row_half]
-                            angular_velocity += bodies.reduced.external_delta_angular[row_half]
-                            whitening = wp.float32(1.4142135623730951)
-                        row_velocity_value += wp.dot(direction, linear_velocity) + wp.dot(moment, angular_velocity)
-                        external_linear = whitening * wp.sqrt(bodies.inverse_mass[row_external]) * direction
-                        external_angular = whitening * (
-                            wp.transpose(_cholesky3(mat33_from_sym6(bodies.inverse_inertia_world[row_external])))
-                            * moment
-                        )
-                        row_inverse_mass += wp.dot(external_linear, external_linear) + wp.dot(
-                            external_angular, external_angular
-                        )
                     first_dof = wp.int32(max_dofs)
                     stride = wp.int32(0)
-                    if row_external_slot >= wp.int32(0):
-                        first_dof = wp.int32(max_dofs + 1) + wp.int32(6) * row_external_slot
+                    if group_external_slot >= wp.int32(0):
+                        first_dof = wp.int32(max_dofs + 1) + wp.int32(6) * group_external_slot
                         stride = wp.int32(1)
-                    for axis in range(3):
-                        position = wp.int32(ext_position + axis)
-                        _store(shared, wp.int32(z_base) + wp.int32(page_rows) * position + row, external_linear[axis])
-                        _store_u8(shared, dof_byte(position, row), first_dof + stride * wp.int32(axis))
-                        position += wp.int32(3)
-                        _store(shared, wp.int32(z_base) + wp.int32(page_rows) * position + row, external_angular[axis])
-                        _store_u8(shared, dof_byte(position, row), first_dof + stride * wp.int32(axis + 3))
-                _store(shared, wp.int32(start_velocity_base) + row, row_velocity_value)
-                _store(shared, wp.int32(row_mass_base) + row, row_inverse_mass)
-                if row_slot == wp.int32(0):
-                    velocity = row_velocity_value
-                    inverse_mass = row_inverse_mass
+                    for part in range(wp.static(row_group)):
+                        if wp.int32(part) < parts:
+                            wrench = group_wrench(wrench0, wrench1, wrench2, part)
+                            external_linear = wp.vec3(0.0)
+                            external_angular = wp.vec3(0.0)
+                            if group_external >= wp.int32(0):
+                                direction = -wp.spatial_top(wrench)
+                                moment = wp.cross(row_point - bodies.position[group_external], direction)
+                                linear_velocity = bodies.velocity[group_external]
+                                angular_velocity = bodies.angular_velocity[group_external]
+                                whitening = wp.float32(1.0)
+                                if group_half >= wp.int32(0):
+                                    linear_velocity += bodies.reduced.external_delta_linear[group_half]
+                                    angular_velocity += bodies.reduced.external_delta_angular[group_half]
+                                    whitening = wp.float32(1.4142135623730951)
+                                group_velocity[part] += wp.dot(direction, linear_velocity) + wp.dot(
+                                    moment, angular_velocity
+                                )
+                                if not cached:
+                                    external_linear = (
+                                        whitening * wp.sqrt(bodies.inverse_mass[group_external]) * direction
+                                    )
+                                    external_angular = whitening * (
+                                        wp.transpose(
+                                            _cholesky3(mat33_from_sym6(bodies.inverse_inertia_world[group_external]))
+                                        )
+                                        * moment
+                                    )
+                                    group_inverse_mass[part] += wp.dot(external_linear, external_linear) + wp.dot(
+                                        external_angular, external_angular
+                                    )
+                            if not cached:
+                                row = first_row + wp.int32(part)
+                                for axis in range(3):
+                                    position = wp.int32(ext_position + axis)
+                                    _store(
+                                        shared,
+                                        wp.int32(z_base) + wp.int32(page_rows) * position + row,
+                                        external_linear[axis],
+                                    )
+                                    _store_u8(shared, dof_byte(position, row), first_dof + stride * wp.int32(axis))
+                                    position += wp.int32(3)
+                                    _store(
+                                        shared,
+                                        wp.int32(z_base) + wp.int32(page_rows) * position + row,
+                                        external_angular[axis],
+                                    )
+                                    _store_u8(shared, dof_byte(position, row), first_dof + stride * wp.int32(axis + 3))
+                for part in range(wp.static(row_group)):
+                    if wp.int32(part) < parts:
+                        _store(shared, wp.int32(start_velocity_base) + first_row + wp.int32(part), group_velocity[part])
+                        if not cached:
+                            _store(
+                                shared, wp.int32(row_mass_base) + first_row + wp.int32(part), group_inverse_mass[part]
+                            )
+                if group_slot == wp.int32(0):
+                    velocity = group_velocity[0]
+                    if cached:
+                        inverse_mass = _load(shared, wp.int32(row_mass_base) + first_row)
+                    else:
+                        inverse_mass = group_inverse_mass[0]
                 if wp.static(not patch):
-                    _store_point_row_effective_mass(
-                        bodies,
-                        cc,
-                        point_contact,
-                        packed_articulation,
-                        gathered_row,
-                        body,
-                        wrench,
-                        body_pair,
-                        wrench_pair,
-                        row_inverse_mass,
-                        prepare,
-                    )
-            row_slot += wp.int32(1)
+                    if not cached:
+                        for part in range(3):
+                            if wp.int32(part) < parts:
+                                _store_point_row_effective_mass(
+                                    bodies,
+                                    cc,
+                                    point_contact,
+                                    packed_articulation,
+                                    gathered_row + wp.int32(part),
+                                    body,
+                                    group_wrench(wrench0, wrench1, wrench2, part),
+                                    body_pair,
+                                    group_wrench(pair0, pair1, pair2, part),
+                                    group_inverse_mass[part],
+                                    prepare,
+                                )
+            group_slot += wp.int32(1)
         sync_group()
         if store_rows:
             word = lane
