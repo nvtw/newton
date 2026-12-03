@@ -326,6 +326,19 @@ class TestDynamicBodies(unittest.TestCase):
         np.testing.assert_allclose(z, _HALF, atol=2.0e-3)
         self.assertEqual(int(scene.dyn.error_count.numpy()[0]), 0)
 
+    def test_spare_reserved_slots_survive_commit(self):
+        # Rebuilding the free lists of the body and shape pools once read an empty per-row
+        # slot array for every still-free slot, an illegal memory access in any scene that
+        # reserves more rows than it fills.
+        scene = _Scene(bodies=4, shapes=4)
+        body = wp.zeros(1, dtype=int)
+        x = wp.array([0.0], dtype=float)
+        wp.launch(_spawn_column_kernel, dim=1, inputs=[scene.dyn.data, x, 0.3, body])
+        scene.run(2)
+        wp.synchronize()
+        self.assertLess(scene.body_q(body.numpy())[0, 2], 0.3)
+        self.assertEqual(int(scene.dyn.error_count.numpy()[0]), 0)
+
     def test_contact_capacity_budgets_reserved_shapes(self):
         # Newton's neighbor budget only sees the finalized shapes. A scene that spawns all its
         # bodies at runtime once got the minimum capacity and dropped contacts of a cube pile.
