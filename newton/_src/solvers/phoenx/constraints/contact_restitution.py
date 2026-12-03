@@ -115,22 +115,24 @@ def prepare_restitution_targets(
 
 
 #: Fixed-point scale of the summed pose corrections [1/m, 1/rad]: 2^-40 resolution, 8e6 range.
-_CORRECTION_SCALE = wp.constant(wp.float64(2.0**40))
+#: Power-of-two scaling is exact in float32, so no float64 math is needed (slow on consumer GPUs).
+_CORRECTION_SCALE = wp.constant(wp.float32(2.0**40))
+_CORRECTION_RESOLUTION = wp.constant(wp.float32(2.0**-40))
 
 
 @wp.func
 def _add_fixed_point(corrections: wp.array2d[wp.int64], body: int, first: int, value: wp.vec3f):
     """Accumulate ``value`` in fixed point, so the sum is independent of the arrival order."""
     for axis in range(3):
-        wp.atomic_add(corrections, body, first + axis, wp.int64(wp.round(wp.float64(value[axis]) * _CORRECTION_SCALE)))
+        wp.atomic_add(corrections, body, first + axis, wp.int64(wp.round(value[axis] * _CORRECTION_SCALE)))
 
 
 @wp.func
 def _fixed_point_vec3(corrections: wp.array2d[wp.int64], body: int, first: int) -> wp.vec3f:
     return wp.vec3f(
-        wp.float32(wp.float64(corrections[body, first]) / _CORRECTION_SCALE),
-        wp.float32(wp.float64(corrections[body, first + 1]) / _CORRECTION_SCALE),
-        wp.float32(wp.float64(corrections[body, first + 2]) / _CORRECTION_SCALE),
+        wp.float32(corrections[body, first]) * _CORRECTION_RESOLUTION,
+        wp.float32(corrections[body, first + 1]) * _CORRECTION_RESOLUTION,
+        wp.float32(corrections[body, first + 2]) * _CORRECTION_RESOLUTION,
     )
 
 
