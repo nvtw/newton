@@ -115,7 +115,7 @@ class SoftBeamExample:
         dim_x: int = 12,
         dim_y: int = 3,
         dim_z: int = 3,
-        youngs_modulus: float = 1.0e9,
+        youngs_modulus: float = 3.0e5,
         poisson_ratio: float = 0.45,
         density: float = 500.0,
         axial_strain: float = DEFAULT_AXIAL_STRAIN,
@@ -344,7 +344,7 @@ def create_soft_beam_parser(*, mode: str):
     parser.add_argument("--dim-x", type=int, default=24)
     parser.add_argument("--dim-y", type=int, default=6)
     parser.add_argument("--dim-z", type=int, default=6)
-    parser.add_argument("--youngs-modulus", type=float, default=1.0e9)
+    parser.add_argument("--youngs-modulus", type=float, default=3.0e5)
     parser.add_argument("--poisson-ratio", type=float, default=0.45)
     parser.add_argument("--density", type=float, default=500.0)
     parser.add_argument("--substeps", type=int, default=8)
@@ -368,7 +368,7 @@ def soft_beam_kwargs_from_args(args) -> dict:
         "dim_x": int(_get_arg(args, "dim_x", 24)),
         "dim_y": int(_get_arg(args, "dim_y", 6)),
         "dim_z": int(_get_arg(args, "dim_z", 6)),
-        "youngs_modulus": float(_get_arg(args, "youngs_modulus", 1.0e8)),
+        "youngs_modulus": float(_get_arg(args, "youngs_modulus", 3.0e4)),
         "poisson_ratio": float(_get_arg(args, "poisson_ratio", 0.45)),
         "density": float(_get_arg(args, "density", 500.0)),
         "axial_strain": float(_get_arg(args, "axial_strain", DEFAULT_AXIAL_STRAIN)),

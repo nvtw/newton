@@ -103,7 +103,7 @@ class Example:
         grid_x: int = 4,
         grid_y: int = 4,
         grid_spacing: float | None = None,
-        youngs_modulus: float = 1.0e10,
+        youngs_modulus: float = 2.0e6,
         poisson_ratio: float = 0.3,
         density: float = 500.0,
         soft_body_thickness: float = 0.005,
@@ -135,13 +135,6 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
 
-        # XPBD compliance scales as ``alpha_tilde = alpha / dt^2``. With
-        # more substeps (smaller dt), the per-substep ``bias_mu``
-        # ``= 1 / (k_mu * dt^2)`` grows quadratically and the constraint
-        # behaves softer per substep. Match the Jitter2 reference
-        # (``Playground.NumberSubsteps = 1``, ``SolverIterations = 8``)
-        # at frame dt 1/60 so the user's intuition for Young's modulus
-        # transfers from the C# experimental sim.
         self.sim_substeps = 10
         self.solver_iterations = 4
         self.velocity_iterations = 0
@@ -470,7 +463,7 @@ if __name__ == "__main__":
         default=None,
         help="Distance between pile centres in x and y. Defaults to 1.5 * cube_size.",
     )
-    parser.add_argument("--youngs-modulus", type=float, default=1.0e10)
+    parser.add_argument("--youngs-modulus", type=float, default=2.0e6)
     parser.add_argument("--poisson-ratio", type=float, default=0.3)
     parser.add_argument("--density", type=float, default=500.0)
     parser.add_argument("--soft-body-thickness", type=float, default=0.005)

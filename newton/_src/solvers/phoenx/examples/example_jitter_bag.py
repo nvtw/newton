@@ -144,7 +144,7 @@ class Example:
         cube_size: float = 0.5,
         cube_drop_z: float = 7.0,
         cube_mass: float = 1.0,
-        youngs_modulus: float = 2.0e7,
+        youngs_modulus: float = 3.0e6,
         poisson_ratio: float = 0.3,
         cloth_thickness: float = 0.01,
         cloth_gap: float = 0.02,

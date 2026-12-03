@@ -1,0 +1,163 @@
+# PhoenX Deformables
+
+State of cloth and soft-body support in PhoenX, what has been measured,
+and what is left. Numbers come from scratch probes on a power-braked laptop
+RTX 3080, so only ratios between runs mean anything.
+
+## Architecture: one solver, not a side solver
+
+Deformables already share the rigid machinery. There is no separate
+deformable solve loop.
+
+| Piece | Shared with rigid bodies? | Notes |
+| --- | --- | --- |
+| Constraint storage | Yes | Cloth triangles, bending hinges, tets and hexes are rows in the same `ConstraintContainer` cid space (`[joints, cloth tris, bending, tets, hexes, contacts]`). |
+| Graph coloring / partitioning | Yes | The partitioner reads the unified body/particle indices of every row; particles live at `[num_bodies, num_bodies + num_particles)`. |
+| Mass splitting | Yes | Deformable rows read and write particle copy states through the slot-aware helpers in `mass_splitting/access.py`. |
+| Colour sweeps | Yes | `cloth_support=True` variants of the singleworld/multiworld prepare/iterate kernels dispatch the deformable row types by cid range. |
+| Substep structure | Yes | `cloth_predict_kernel` runs inside `_integrate_forces_and_gravity`; `cloth_recover_kernel` closes the substep. Relax sweeps also run the deformable rows. |
+| Contacts | Yes | Particle and triangle endpoints go through the shared contact columns (`contact_iterate_cloth_aware`). See "Collision notes". |
+| Graph capture | Yes | No host syncs on the deformable path. |
+| Sleeping | **No** | Sleeping kernels and islands ignore particles. |
+| Row formulation | **Different** | Deformable rows are position-level XPBD (`access_mode` flips each particle to `POSITION_LEVEL`); rigid rows are velocity-level TGS-soft. |
+
+`cloth_step.py` only holds the per-particle predict/recover kernels and the
+triangle row stamper; it is not a separate solver.
+
+The XPBD/TGS-soft split is not a unification gap in the sense that matters:
+an XPBD row with compliance `alpha` and a TGS-soft row with stiffness
+`k = 1 / alpha` are both implicit-Euler springs, and the rows already share
+the coloring, mass splitting, sweeps and contacts. Rigid rows carry their
+accumulated impulse into the next substep; deformable rows restart from
+zero each substep, and carrying them over was tried and rejected (see
+"Warm starting").
+
+## Accuracy audit
+
+Probe: a strip or bar hangs from its top edge under gravity with Poisson
+ratio 0, so the response is uniaxial and the static elongation has a closed
+form (lumped-mass, per row gap). The free end oscillates around equilibrium;
+the time average over the second half of a 3 s run gives the static value.
+`test_deformable_accuracy.py` turns this into regression tests.
+
+### Findings
+
+1. **Cloth triangle and ARAP tet compliance were missing the element
+   measure.** Rows are `C = A (det F - 1)` and `C = A ||F - R||` (`V` for
+   tets) but the compliance was `1 / k`. The XPBD energy `C^2 / (2 alpha)`
+   was then `k A^2 ...` instead of `k A ...`, so the material was softer by
+   a factor of the element area or volume, and the response depended on the
+   mesh resolution. Fixed: `alpha = A / lambda`, `alpha = A / (2 mu)`
+   (volume for tets). The factor 2 on `mu` matches linear elasticity
+   (`psi = mu ||eps||^2 + lambda / 2 tr(eps)^2`) and Newton's VBD cloth.
+2. **Block Neo-Hookean tets lacked the Lame remap.** Stable Neo-Hookean with
+   parameters `(mu, lambda_nh)` linearizes to Lame `(mu, lambda_nh - mu)`.
+   PhoenX used `lambda_nh = lambda`, so the volumetric stiffness was low by
+   `mu` and became unstable for `lambda < mu` (`nu < 0.25`). Fixed with
+   `lambda_nh = lambda + mu` (Smith et al. 2018), as SolverVBD does.
+3. **Bending weights are resolution-independent, VBD's are not.** PhoenX
+   uses `E = k / 2 theta^2` per hinge. Bending a regular cloth grid into a
+   cylinder and comparing `sum theta^2` with `integral kappa^2 dA`: unit
+   weights converge (0.875, 0.938, 0.969 at 8, 16, 32 cells), whereas VBD's
+   `k * L_e` weights vanish with refinement (0.109, 0.059, 0.030), so the
+   same `edge_ke` means different things in the two solvers. Discrete-shell
+   (`3 |e|^2 / (A1 + A2)`) and Bergou quadratic weights also converge but are
+   no less anisotropic on Newton's grid triangulation (about 2.5-3x between
+   bending across and diagonal to the grid), so the bending model was left
+   unchanged.
+4. **Stiff materials are iteration-limited.** With 8 x 8 a stiff strip
+   (`mu = 5000 N/m`, about 0.1% strain) stretches 6.9x the analytic value.
+   Substeps fix this far better than iterations at equal sweep count (see
+   below), which matches the "small steps" result for XPBD.
+
+### Results (8 substeps, 8 iterations, 60 Hz)
+
+Elongation divided by the lumped-mass analytic value (1.0 is exact).
+
+| Case | PhoenX before | PhoenX now | SolverVBD |
+| --- | --- | --- | --- |
+| Cloth strip, `mu = 50 N/m`, cell 0.05 | about 1600x too soft (2 / A) | 1.010 | 1.008 |
+| Cloth strip, cell 0.025 | -- | 1.010 | -- |
+| ARAP tet bar, `E = 1 MPa` | 3258 | 1.030 | 1.033 (8 it), 1.004 (64 it) |
+| Block Neo-Hookean tet bar, `E = 1 MPa` | unstable for `nu < 0.25` | 1.010 | -- |
+| ARAP tet bar, `E = 10 MPa` | -- | 1.180 | -- |
+| Stiff cloth, `mu = 5000 N/m` | 1607 | 6.85 | diverges (-64) |
+
+`SolverXPBD` has no triangle FEM rows, so its cloth strip falls freely.
+
+Stiff cloth at equal sweep count (substeps x iterations = 64):
+
+| Substeps x iterations | 8 x 8 | 16 x 4 | 32 x 2 | 64 x 1 |
+| --- | --- | --- | --- | --- |
+| Elongation / analytic | 6.85 | 3.39 | 1.80 | 1.20 |
+
+### Warm starting (rejected)
+
+Keeping the multipliers across substeps and applying the matching
+correction `M^-1 grad C^T lambda` in prepare was implemented for triangles,
+hinges and both tet types. Soft cases were unchanged (cloth 1.016, bar
+1.06) but stiff ones diverged to NaN: the `mu = 5000 N/m` strip and the
+`E = 10 MPa` bar. With few iterations the carried multiplier acts as a
+lagged, explicit elastic force, which is unstable once the element
+frequency exceeds about two over the substep. TGS-soft rigid rows avoid
+this by bounding their hertz; physical material stiffness cannot be
+bounded that way. Substeps are the stable way to buy stiffness.
+
+## Performance audit
+
+64 x 64 cloth (8192 triangles, 12416 hinges) and a 32 x 8 x 8 tet block
+(10240 tets), 8 substeps x 8 iterations, CUDA graph replay:
+
+| Scene | PhoenX ms/frame | SolverVBD ms/frame |
+| --- | --- | --- |
+| Cloth 64 x 64 | 287 | 30.6 |
+| Tet block | 533 | 53.6 |
+
+Kernel split for the cloth: 72% iterate sweeps, 9% relax sweep, 5%
+prepare, 3% fused tail, 5% per-frame coloring (`speculative_*`), 2%
+particle predict. The cost is per colour, not per row: the cloth graph
+has 27 colours of about 900 rows, the tet block 44 colours of about 400
+rows, against 48 SMs x 256 threads of one-launch capacity. Each sweep
+therefore pays 27-44 grid barriers on mostly idle lanes. Hinges dominate
+the cloth colour count: an interior vertex touches 6 triangles and 12
+hinges, so at least 18 colours are needed, while triangles alone need
+about 7. VBD colours vertices instead and solves one 3x3 block per
+vertex.
+
+## Collision notes (for the collision study)
+
+Observations only; no collision path was changed here.
+
+- Deformable contacts come from Newton's `CollisionPipeline`
+  (`enable_rigid_soft_full_surface_contact=True`, contact matching
+  required) plus the VBD-style self-contact detector; PhoenX normalizes
+  them into its contact columns (`setup_official_deformable_contacts`).
+- Contact rows are velocity-level TGS-soft rows. A particle touched by both
+  a contact row and an XPBD row flips `access_mode` between velocity and
+  position level inside the same sweep; each flip is a finite difference
+  over the substep. The flips are exact in exact arithmetic but add float
+  round-off per flip. Contact rows warm-start their impulses across
+  substeps; the elastic rows do not.
+- Triangle endpoints use barycentric weights (`contact_endpoint.py`), so a
+  rigid contact on a triangle interior distributes the impulse to three
+  particles in one row. That row shares the colour graph with the
+  triangle's elastic row.
+
+## Open items
+
+- **Sleeping for deformables.** Islands and sleeping kernels ignore
+  particles; a resting cloth keeps paying full solve cost.
+- **Damping semantics.** The XPBD damping is `gamma = beta * h` with
+  `beta = 0.1` fixed by `populate_*_from_model`, which is negligible; the
+  model's `tri_kd`, `edge_kd` and tet `k_damp` are ignored. Newton's
+  solvers disagree on the meaning of these coefficients (VBD: absolute
+  rate damping; XPBD bending: Rayleigh `kd / ke`), so mapping them needs a
+  convention decision.
+- **Soft hexahedra** (internal array path) still use `gamma = 1 + mu /
+  lambda` without the Lame remap, and their trace-strain row is an energy
+  used as a constraint (`C = U`), so its compliance is not a material
+  compliance. Not covered by `SolverPhoenX`.
+- **`ModelBuilder.add_soft_grid` mass.** Every particle gets a full cell
+  mass (`density * cell volume`), so boundary-heavy grids are heavier than
+  `density * volume` (31% for a 4 x 4 x 20 bar). Tests use the lumped
+  masses actually stored.

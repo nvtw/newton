@@ -113,7 +113,7 @@ class SoftTetNeoHookeanData:
     Two compliance / multiplier rows -- one for the hydrostatic constraint
     ``C^H = det(F) - gamma`` and one for the deviatoric constraint
     ``C^D = sqrt(tr(F^T F))``. ``gamma`` is the rest-pose offset
-    ``1 + mu / lambda`` that makes the combined energy gradient vanish
+    ``1 + mu / lambda_nh`` that makes the combined energy gradient vanish
     on ``F = I``.
     """
 
@@ -126,9 +126,9 @@ class SoftTetNeoHookeanData:
     inv_rest: wp.mat33f
     rest_volume: wp.float32
 
-    #: ``1 + mu / lambda`` -- stable Neo-Hookean offset.
+    #: ``1 + mu / lambda_nh`` -- stable Neo-Hookean offset (``lambda_nh = lambda + mu``).
     gamma: wp.float32
-    #: ``1 / (lambda * V_rest)`` -- hydrostatic compliance.
+    #: ``1 / (lambda_nh * V_rest)`` -- hydrostatic compliance.
     alpha_h: wp.float32
     #: ``1 / (mu * V_rest)`` -- deviatoric compliance.
     alpha_d: wp.float32
@@ -534,9 +534,13 @@ def soft_tet_neohookean_init_rows_kernel(
     Mirrors :func:`soft_tet_init_rows_kernel` for the ARAP variant but
     computes the stable Neo-Hookean offsets/compliances instead::
 
-        gamma   = 1 + mu / lambda
-        alpha^H = 1 / (lambda * V_rest)
+        lambda_nh = lambda + mu
+        gamma   = 1 + mu / lambda_nh
+        alpha^H = 1 / (lambda_nh * V_rest)
         alpha^D = 1 / (mu * V_rest)
+
+    ``lambda_nh`` makes the small-strain response match linear
+    elasticity with the Lame parameters ``(lambda, mu)``.
     """
     t = wp.tid()
     cid = cid_offset + t
@@ -579,8 +583,12 @@ def soft_tet_neohookean_init_rows_kernel(
     if v_eff < _PHOENX_NEOHOOKEAN_STIFFNESS_FLOOR:
         v_eff = _PHOENX_NEOHOOKEAN_STIFFNESS_FLOOR
 
-    gamma_offset = wp.float32(1.0) + k_mu / k_lambda
-    alpha_h = wp.float32(1.0) / (k_lambda * v_eff)
+    # Stable Neo-Hookean linearizes to Lame ``(lambda_nh - mu, mu)``;
+    # remap so it reproduces the requested Lame parameters (Smith et
+    # al. 2018, Sec. 3.4; same convention as SolverVBD).
+    lambda_nh = k_lambda + k_mu
+    gamma_offset = wp.float32(1.0) + k_mu / lambda_nh
+    alpha_h = wp.float32(1.0) / (lambda_nh * v_eff)
     alpha_d = wp.float32(1.0) / (k_mu * v_eff)
 
     soft_tet_neohookean_set_gamma(constraints, cid, gamma_offset)
