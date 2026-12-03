@@ -1272,13 +1272,20 @@ class SolverPhoenX(SolverBase):
                     )
                 model._collision_pipeline.contacts()  # forces buffer sizing
         self._deformable_self_contact_enabled = False
+        deformable_contact_capacity = 0
         if self._has_deformable_collision:
             existing_cp = getattr(model, "_collision_pipeline", None)
             created_pipeline = existing_cp is None or not getattr(existing_cp, "contact_matching", False)
             if created_pipeline:
+                # Detect deformables within the rigid shapes' authored band: contact rows act
+                # only when closing, and a cloth falling 1 m/s crosses the default 1 cm per frame.
+                soft_contact_gap = 0.01
+                if int(model.shape_count) > 0:
+                    soft_contact_gap = max(soft_contact_gap, float(model.shape_gap.numpy().max()))
                 existing_cp = newton.CollisionPipeline(
                     model,
                     contact_matching=PHOENX_CONTACT_MATCHING,
+                    soft_contact_gap=soft_contact_gap,
                     enable_rigid_soft_full_surface_contact=True,
                 )
                 if int(model.tri_count) > 0:
@@ -1299,6 +1306,8 @@ class SolverPhoenX(SolverBase):
             # PhoenX normalizes the public rigid, rigid-soft, and soft-soft
             # buffers into one internal PGS row space.
             rigid_contact_max = rigid_contact_capacity + soft_contact_capacity + self_contact_capacity
+            # Every deformable contact is its own shape pair and needs its own column.
+            deformable_contact_capacity = soft_contact_capacity + self_contact_capacity
         else:
             pipeline = getattr(model, "_collision_pipeline", None)
             rigid_contact_max = int(
@@ -1385,7 +1394,8 @@ class SolverPhoenX(SolverBase):
             max_contact_columns=(
                 rigid_contact_max
                 if contact_chunk_size > 0
-                else _estimate_contact_column_max_phoenx(model, rigid_contact_max)
+                else _estimate_contact_column_max_phoenx(model, rigid_contact_max - deformable_contact_capacity)
+                + deformable_contact_capacity
             ),
             num_joints=num_joints,
             num_particles=num_particles,

@@ -1,0 +1,1 @@
+Detect cloth and soft-body contacts in `SolverPhoenX`'s own collision pipeline within the rigid shapes' authored `shape_gap`, so falling deformables no longer sink into rigid shapes for a frame. Pass a `CollisionPipeline` with an explicit `soft_contact_gap` to keep the previous 1 cm band.
