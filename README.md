@@ -1342,6 +1342,17 @@ contact accuracy are still being investigated.
       <br><code>python -m newton.examples phoenx_suzanne_flood</code>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img width="320" src="docs/images/examples/example_phoenx_jenga.jpg" alt="PhoenX Jenga tower with a block pushed out">
+      <br><b>Jenga block extraction</b>
+      <br><code>python -m newton.examples phoenx_jenga</code>
+    </td>
+    <td align="center" width="33%">
+    </td>
+    <td align="center" width="33%">
+    </td>
+  </tr>
 </table>
 
 The verification example uses scenes and acceptance criteria from the optional
