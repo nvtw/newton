@@ -1367,12 +1367,10 @@ class PhoenXWorld:
             # Mass splitting divides each split body's mass among its copies,
             # which would also dilute its support on static bodies. Those rows
             # need no copy: the rigid copy average solves them per body on its
-            # full mass. Color-ordered contact rows keep the colored solve.
+            # full mass. Color-ordered rows leave those columns in canonical order.
             self._set_separate_static_contacts(
                 self.mass_splitting_enabled
                 and step_layout == "single_world"
-                and not self._colored_contact_rows
-                and not self._colored_contact_headers
                 and not self.mass_splitting_unrolled
                 and self._mass_splitting_velocity_only_average
                 and self.device.is_cuda
@@ -3736,7 +3734,7 @@ class PhoenXWorld:
                 self._joint_couplings.solve(self.bodies, idt, self.sor_boost, self.solver_iterations, relax=False)
             self._dispatcher.solve(idt)
             if self._restitution_targets is not None and self._contact_views is not None:
-                self._scatter_colored_contact_rows()
+                self._scatter_colored_contact_rows(restore_headers=False)
                 wp.launch(
                     accumulate_impact_pose_corrections,
                     dim=self.rigid_contact_max,
@@ -4771,7 +4769,7 @@ class PhoenXWorld:
     def _accumulate_contact_impulses(self, contacts: Contacts, *, temporal_only: bool = False) -> None:
         """Add the substep's rigid contact impulses to their step totals."""
         # Color-ordered rows hold the substep's impulses until they are scattered back.
-        self._scatter_colored_contact_rows()
+        self._scatter_colored_contact_rows(restore_headers=False)
         if temporal_only:
             wp.launch(
                 _accumulate_temporal_contact_impulse_kernel,
@@ -5368,6 +5366,7 @@ class PhoenXWorld:
                 inputs=[
                     self._contact_cols_packed if self._colored_contact_headers else self._contact_cols,
                     self._contact_container_solve if self._colored_contact_rows else self._contact_container,
+                    self._contact_container,
                     self.bodies,
                     self._num_active_constraints
                     if self._colored_contact_headers
@@ -6434,7 +6433,12 @@ class PhoenXWorld:
             rigid_only=self._singleworld_rigid_direct(),
         )
 
-    def _scatter_colored_contact_rows(self) -> None:
+    def _scatter_colored_contact_rows(self, *, restore_headers: bool = True) -> None:
+        """Publish color-ordered row impulses to canonical rows.
+
+        Between substeps, ``restore_headers=False`` keeps the packed headers
+        indexing the gathered rows that the remaining substeps solve.
+        """
         if not self._colored_contact_rows:
             return
         contact_scatter_colored_rows(
@@ -6447,6 +6451,7 @@ class PhoenXWorld:
             self._contact_row_total,
             self.rigid_contact_max,
             device=self.device,
+            restore_headers=restore_headers,
         )
 
     def _skip_all_joint_pgs(self) -> bool:

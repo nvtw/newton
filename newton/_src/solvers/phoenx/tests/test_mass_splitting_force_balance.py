@@ -24,6 +24,13 @@ class TestMassSplittingForceBalance(unittest.TestCase):
         ground must push on the plate with the weight of the plate and all
         boxes, and nothing may sink.
         """
+        self._check_plate_and_box_grid(colored_contact_headers=False)
+
+    def test_ground_carries_plate_and_box_grid_packed_rows(self):
+        """Color-ordered contact headers and rows keep the full-mass ground support."""
+        self._check_plate_and_box_grid(colored_contact_headers=True)
+
+    def _check_plate_and_box_grid(self, *, colored_contact_headers: bool):
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
         cfg = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.5)
@@ -50,7 +57,10 @@ class TestMassSplittingForceBalance(unittest.TestCase):
             step_layout="single_world",
             mass_splitting=True,
             max_colored_partitions=4,
+            colored_contact_headers=colored_contact_headers,
+            colored_contact_rows=colored_contact_headers,
         )
+        self.assertTrue(solver.world._separate_static_contacts)
         observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
         dt = 1.0 / 60.0
         with wp.ScopedCapture() as capture:

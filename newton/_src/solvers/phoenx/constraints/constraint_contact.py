@@ -439,8 +439,11 @@ def _contact_colored_row_counts_kernel(
 ):
     slot = wp.tid()
     count = wp.int32(0)
-    if slot < num_active_constraints[0] and element_ids_by_color[slot] >= contact_offset:
-        count = contact_get_contact_count(packed_headers, slot)
+    if slot < num_active_constraints[0]:
+        cid = element_ids_by_color[slot] - contact_offset
+        # Static-owned columns stay in canonical rows for their body's sweep.
+        if cid >= wp.int32(0) and packed_headers.static_owner[cid] < wp.int32(0):
+            count = contact_get_contact_count(packed_headers, slot)
     counts[slot] = count
 
 
@@ -455,7 +458,10 @@ def _contact_build_colored_row_map_kernel(
     slots: wp.array[wp.int32],
 ):
     slot = wp.tid()
-    if slot >= num_active_constraints[0] or element_ids_by_color[slot] < contact_offset:
+    if slot >= num_active_constraints[0]:
+        return
+    cid = element_ids_by_color[slot] - contact_offset
+    if cid < wp.int32(0) or packed_headers.static_owner[cid] >= wp.int32(0):
         return
     source_first = reinterpret_float_as_int(packed_headers.data[_OFF_ORIGINAL_CONTACT_FIRST, slot])
     count = contact_get_contact_count(packed_headers, slot)
@@ -540,13 +546,14 @@ def _contact_scatter_colored_rows_kernel(
     source_indices: wp.array[wp.int32],
     slots: wp.array[wp.int32],
     total: wp.array[wp.int32],
+    restore_headers: wp.bool,
 ):
     source_k = wp.tid()
     if source_k >= total[0]:
         return
     destination_k = source_indices[source_k]
     slot = slots[source_k]
-    if source_k == offsets[slot]:
+    if restore_headers and source_k == offsets[slot]:
         original_first = reinterpret_float_as_int(packed_headers.data[_OFF_ORIGINAL_CONTACT_FIRST, slot])
         packed_headers.data[_OFF_CONTACT_FIRST, slot] = reinterpret_int_as_float(original_first)
     for row in range(CC_IMPULSE_DWORDS_PER_CONTACT):
@@ -664,8 +671,15 @@ def contact_scatter_colored_rows(
     total: wp.array[wp.int32],
     row_capacity: int,
     device: wp.DeviceLike = None,
+    *,
+    restore_headers: bool = True,
 ) -> None:
-    """Scatter accumulated impulses and restore canonical contact indices."""
+    """Scatter accumulated impulses to canonical rows.
+
+    With ``restore_headers`` the packed headers switch back to canonical
+    contact indices; a scatter between substeps keeps them in color order
+    for the substeps that still solve the gathered rows.
+    """
     wp.launch(
         _contact_scatter_colored_rows_kernel,
         dim=max(1, int(row_capacity)),
@@ -677,6 +691,7 @@ def contact_scatter_colored_rows(
             source_indices,
             slots,
             total,
+            wp.bool(restore_headers),
         ],
         device=device,
     )

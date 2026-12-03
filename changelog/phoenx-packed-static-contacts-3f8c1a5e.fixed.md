@@ -1,0 +1,1 @@
+Fix PhoenX color-ordered contact headers and rows under mass splitting: contacts against static bodies now use the same full-mass per-body solve as the canonical layout, and recording contact forces no longer makes later substeps solve the wrong contact rows.

@@ -72,7 +72,7 @@ def _contact_body_entry_keys_kernel(
             cid = eid - contact_offset
             if not packed_columns:
                 column = cid
-            if articulation_owner[cid] < wp.int32(0) and (packed_columns or columns.static_owner[cid] < wp.int32(0)):
+            if articulation_owner[cid] < wp.int32(0) and columns.static_owner[cid] < wp.int32(0):
                 key0 = contact_get_body1(columns, column)
                 key1 = contact_get_body2(columns, column)
     keys[2 * slot] = key0

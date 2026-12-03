@@ -234,7 +234,7 @@ class TestRigidFrictionAnchors(unittest.TestCase):
             wp.launch(
                 _contact_scatter_colored_rows_kernel,
                 dim=2,
-                inputs=[ordered, canonical, world._contact_cols, slots, perm, slots, count],
+                inputs=[ordered, canonical, world._contact_cols, slots, perm, slots, count, True],
                 device=model.device,
             )
             contact_container_copy_current_to_prev(canonical, count, device=model.device)

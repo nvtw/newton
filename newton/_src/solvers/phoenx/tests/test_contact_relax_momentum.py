@@ -78,6 +78,7 @@ class TestContactRelaxMomentum(unittest.TestCase):
                 inputs=[
                     world._contact_cols,
                     cc,
+                    cc,
                     world.bodies,
                     world._ingest_scratch.num_contact_columns,
                     wp.bool(False),
