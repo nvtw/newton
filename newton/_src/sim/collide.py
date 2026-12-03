@@ -4429,6 +4429,7 @@ class CollisionPipeline:
                 shape_interior_point=None if self.extra_shape_count > 0 else model._shape_interior_point,
                 mesh_edge_centers=model._mesh_edge_centers,
                 mesh_edge_halves=model._mesh_edge_halves,
+                mesh_edge_trees=model._mesh_edge_trees,
                 shape_support_data=model._shape_support_data,
                 support_lut=model._convex_support_lut,
                 support_vertex_offsets=model._convex_support_vertex_offsets,

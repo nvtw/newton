@@ -119,11 +119,11 @@ def _shfl_xor_i(value: wp.int32, lane_mask: wp.int32) -> wp.int32:
 #if defined(__CUDA_ARCH__)
 return __all_sync(0xffffffffu, predicate);
 #else
-return predicate;
+return false;
 #endif
 """)
 def _warp_all(predicate: bool) -> bool:
-    """Whether ``predicate`` holds on every lane of the warp."""
+    """Whether ``predicate`` holds on every lane of the warp; always false on the CPU, which has no warps."""
     ...
 
 
