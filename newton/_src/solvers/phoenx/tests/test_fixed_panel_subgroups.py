@@ -4,10 +4,12 @@
 """Check compact mechanism solves against independent dense references."""
 
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.phoenx.articulations import fixed_pattern_llt
 from newton._src.solvers.phoenx.articulations.fixed_pattern_llt import FixedPatternPanelLLT
 
 
@@ -176,6 +178,19 @@ class TestFixedPanelSubgroups(unittest.TestCase):
                 self.assertLess(warp_backward, 1.0e-8)
                 self.assertLess(tile_backward, 1.0e-8)
                 self.assertLess(warp_forward, 2.0 * tile_forward)
+
+
+class TestOneWarpWave(unittest.TestCase):
+    def test_one_wave_capacity(self):
+        """One-warp kernels stay selected while one block per mechanism is resident at once."""
+        # 48 SMs with 100 KiB of shared memory each, like an RTX 3080 Laptop.
+        device = SimpleNamespace(sm_count=48, max_shared_memory_per_block=99 * 1024)
+        fits = fixed_pattern_llt._one_warp_blocks_fit_one_wave
+        self.assertTrue(fits(16 * 48, device))
+        self.assertFalse(fits(16 * 48 + 1, device))
+        # 36 staged 16-wide panels (39168 bytes) leave room for two blocks per SM.
+        self.assertTrue(fits(2 * 48, device, 39168))
+        self.assertFalse(fits(2 * 48 + 1, device, 39168))
 
 
 if __name__ == "__main__":

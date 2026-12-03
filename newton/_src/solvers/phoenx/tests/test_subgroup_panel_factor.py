@@ -4,10 +4,12 @@
 """The register subgroup factor must reproduce the tile factor's panels."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.phoenx.articulations import fixed_pattern_llt
 from newton._src.solvers.phoenx.articulations.fixed_pattern_llt import FixedPatternPanelLLT, _make_subgroup_solve_kernel
 
 
@@ -54,9 +56,16 @@ class TestSubgroupPanelFactor(unittest.TestCase):
                 rhs_np = rng.normal(size=int(starts[-1])).astype(np.float32)
                 results = []
                 for subgroup in (True, False):
-                    panel = FixedPatternPanelLLT(
-                        dimensions, starts, permutation, row_bodies, block_size=block_size, device="cuda:0"
-                    )
+                    # The register path also takes the streamed multi-panel
+                    # factor and solve, which large fleets select.
+                    with mock.patch.object(
+                        fixed_pattern_llt, "_one_warp_blocks_fit_one_wave", return_value=not subgroup
+                    ):
+                        panel = FixedPatternPanelLLT(
+                            dimensions, starts, permutation, row_bodies, block_size=block_size, device="cuda:0"
+                        )
+                    if subgroup and block_size == 16:
+                        self.assertGreater(panel._streamed_factor_mechanism.size, 0)
                     small = [m for m, d in enumerate(dimensions) if d <= block_size]
                     np.testing.assert_array_equal(np.sort(panel.subgroup_factor_mechanism.numpy()), small)
                     self.assertTrue(panel.subgroup_packed)

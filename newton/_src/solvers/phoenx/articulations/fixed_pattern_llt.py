@@ -1761,6 +1761,33 @@ def _use_task_queue(mean_ready_count: float, mechanism_count: int, device: wp.De
     )
 
 
+#: One-warp blocks an SM keeps resident at most on every supported GPU (the
+#: per-SM block limit of compute capability 7.5 and 8.6).
+_RESIDENT_ONE_WARP_BLOCKS_PER_SM = 16
+#: Shared memory the driver reserves per block.
+_BLOCK_RESERVED_SHARED_BYTES = 1024
+
+
+def _one_warp_blocks_fit_one_wave(block_count: int, device: wp.Device, shared_bytes: int = 0) -> bool:
+    """Whether ``block_count`` one-warp blocks of ``shared_bytes`` shared memory are resident at once.
+
+    The one-warp-per-mechanism factor and dense solve have the shortest
+    dependent chain per mechanism, so they win while every mechanism gets its
+    own resident block. Past one wave the streamed kernels, which pack four
+    mechanisms per block and stage less shared memory, win on throughput.
+    Factors of 1024 H1 mechanisms are past one wave on an RTX 3080 Laptop
+    (48 SMs) but not on an RTX PRO 6000 Blackwell (188 SMs), where the
+    cooperative factor is faster; the bottling plant's 151 mechanisms fit
+    both.
+    """
+    per_sm = _RESIDENT_ONE_WARP_BLOCKS_PER_SM
+    if shared_bytes > 0:
+        # The opt-in per-block limit is the SM's shared memory less one reserved block share.
+        sm_shared = device.max_shared_memory_per_block + _BLOCK_RESERVED_SHARED_BYTES
+        per_sm = min(per_sm, sm_shared // (shared_bytes + _BLOCK_RESERVED_SHARED_BYTES))
+    return block_count <= per_sm * device.sm_count
+
+
 #: Bit pattern of a signalling NaN, which no arithmetic produces: an unfactored
 #: matrix never compares equal to it.
 _UNFACTORED_BITS = 0x7F800001
@@ -2065,11 +2092,12 @@ class FixedPatternPanelLLT:
         tile_factor_mechanisms = np.setdiff1d(
             cooperative_factor_mechanisms, subgroup_factor_mechanisms, assume_unique=True
         )
-        # Multi-panel 16-wide mechanisms factor on one warp each, four per block.
-        streamed = (
-            (np.asarray(self.symbolic.tile_counts, dtype=np.int32)[tile_factor_mechanisms] > 1)
-            & (block_size == 16)
-            & self.device.is_cuda
+        # Past one wave of the one-warp cooperative blocks, multi-panel 16-wide
+        # mechanisms factor on one warp each, four per block.
+        streamed = (np.asarray(self.symbolic.tile_counts, dtype=np.int32)[tile_factor_mechanisms] > 1) & (
+            block_size == 16
+            and self.device.is_cuda
+            and not _one_warp_blocks_fit_one_wave(tile_factor_mechanisms.size, self.device)
         )
         self._streamed_factor_mechanism = wp.array(tile_factor_mechanisms[streamed], dtype=wp.int32, device=self.device)
         self._tile_factor_mechanism = wp.array(tile_factor_mechanisms[~streamed], dtype=wp.int32, device=self.device)
