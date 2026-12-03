@@ -1778,7 +1778,7 @@ def _one_warp_blocks_fit_one_wave(block_count: int, device: wp.Device, shared_by
     Factors of 1024 H1 mechanisms are past one wave on an RTX 3080 Laptop
     (48 SMs) but not on an RTX PRO 6000 Blackwell (188 SMs), where the
     cooperative factor is faster; the bottling plant's 151 mechanisms fit
-    both.
+    both, as do its 64 dense solves of up to eight panels (two per SM).
     """
     per_sm = _RESIDENT_ONE_WARP_BLOCKS_PER_SM
     if shared_bytes > 0:
@@ -2117,23 +2117,22 @@ class FixedPatternPanelLLT:
             _make_subgroup_solve_kernel(block_size, self.subgroup_packed) if subgroup_mechanisms.size else None
         )
         self.cooperative_mechanism = wp.array(cooperative_mechanisms, dtype=wp.int32, device=self.device)
-        # Multi-panel 16-wide mechanisms stream their stored panels on one warp
-        # each (RTX 3080 Laptop, 1024 worlds: H1 frames 40.7 -> 33.3 ms against
-        # the dense warp solve below). Other multi-panel mechanisms up to
-        # WARP_SOLVE_MAX_ROWS rows solve on one warp from shared memory;
-        # one-panel ones keep the tile solve's rounding.
+        # Multi-panel mechanisms up to WARP_SOLVE_MAX_ROWS rows solve on one
+        # warp from shared memory, which has the shortest dependent chain.
+        # Past one wave of those one-warp blocks, 16-wide mechanisms instead
+        # stream their stored panels on one warp each, four per block (RTX 3080
+        # Laptop, 1024 worlds: H1 frames 40.7 -> 33.3 ms), as do longer ones.
+        # One-panel mechanisms keep the tile solve's rounding.
         tile_counts = np.asarray(self.symbolic.tile_counts, dtype=np.int32)[cooperative_mechanisms]
+        multi_panel = (tile_counts > 1) & self.device.is_cuda
+        fits_warp = multi_panel & (tile_counts * block_size <= WARP_SOLVE_MAX_ROWS)
+        if block_size == 16 and fits_warp.any():
+            max_tiles = int(tile_counts[fits_warp].max())
+            shared_bytes = max_tiles * (max_tiles + 1) // 2 * block_size * (block_size + 1) * 4
+            if not _one_warp_blocks_fit_one_wave(int(fits_warp.sum()), self.device, shared_bytes):
+                fits_warp[:] = False
         fits_sparse_warp = (
-            (tile_counts > 1)
-            & (tile_counts * block_size <= SPARSE_WARP_SOLVE_MAX_ROWS)
-            & (block_size == 16)
-            & self.device.is_cuda
-        )
-        fits_warp = (
-            ~fits_sparse_warp
-            & (tile_counts > 1)
-            & (tile_counts * block_size <= WARP_SOLVE_MAX_ROWS)
-            & self.device.is_cuda
+            multi_panel & ~fits_warp & (tile_counts * block_size <= SPARSE_WARP_SOLVE_MAX_ROWS) & (block_size == 16)
         )
         self._warp_solve_mechanism = wp.array(cooperative_mechanisms[fits_warp], dtype=wp.int32, device=self.device)
         self._sparse_warp_solve_mechanism = wp.array(
