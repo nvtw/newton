@@ -1397,6 +1397,53 @@ connected island moving at conveyor speed), and a relative-velocity bound
 stays as loose because bottles slide along static guide rails at conveyor
 speed.
 
+## Contact-scene column sweeps on a laptop GPU (2026-12-03)
+
+RTX 3080 Laptop (power-braked, about 360-383 MHz SM clock), captured frames.
+Eager per-kernel sums: the tower grid spends 69% of its GPU time in
+`phoenx_iterate_islands` (2.0 ms per launch, 32 per frame), 8% in relax and
+7% in cached prepare; Kapla 61% in `phoenx_singleworld_iterate` (800 color
+launches of about 81 us per frame).
+
+The tower grid is one merged island of 91k columns in 7 colors (21k, 20k,
+20k, 18k, 10k, 1.3k, 10 columns), so each of the 6,144 merged threads (48
+blocks of four merged warps, 190 registers) sweeps about 3.4 columns per
+color step; the box grid has 36k columns in 3 colors. Temporary `clock64`
+probes in the rigid column sweep (cycles; tower grid, iterate / relax):
+
+| phase | iterate | relax |
+|-------|---------|-------|
+| column header | 564 per column | 531 |
+| body velocities, masses, inertia | 3.2k per column | 2.9k |
+| row loads and projection | 5.5k per row | 5.2k |
+| row impulse application | 0.84k per row | 0.65k |
+| between rows | 1.1k per row | 1.3k |
+| merged thread per color step | 84k solving + 17k barrier | 61k + 21k |
+
+Nsight Compute on one tower-grid iterate launch (single-pass metrics work;
+multi-pass replay of `phoenx_singleworld_iterate` under Kapla hung): L1TEX
+throughput 82% of peak, L1 hit rate 34%, L2 hit rate 28%, 254 MB read from
+DRAM per launch (about 700 B per row), 4 of 32 bytes used per sector, one
+active warp per scheduler, long-scoreboard stalls 51% of issue gaps. A row
+loads about 28 fields, each its own 64-byte stretch of a contact tile, after
+the previous row stored its impulses; the 128 merged threads of an SM touch
+far more lines than L1 holds, so later rows of a column miss again although
+they share sectors with the first. Kapla's cooperative sweep (four lanes per
+column, 3.45 rows per column) measures 3.0k cycles per row project and 1.6k
+per column for the body loads.
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Four lanes per column load the next four rows at once, one row each, then solve them in order with velocity shuffles (lean unpacked sweeps, iterate and relax) | tower grid 102.7 -> 96.6 ms, box grid 12.3 -> 14.5 ms (4x fewer columns in flight), and not bitwise: identical code with one lane per group already differs at 3e-8 m/s after three frames |
+| Cached warm start: a column's rows load four at a time (unrolled, sums in row order) | bitwise; tower grid 98.4 -> 97.4, box grid 12.51 -> 12.43, bed 46.5 -> 47.1 ms (noise) |
+
+The remaining lever for the thread-per-column sweeps is the L1 footprint of
+a row (one sector per field per row): a layout whose iterate fields of a row
+share lines, or vector loads of a row's fields, without making the
+color-packed (lane-per-row) Kapla sweep less coalesced.
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
