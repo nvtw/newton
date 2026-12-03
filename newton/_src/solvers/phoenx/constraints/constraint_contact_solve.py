@@ -88,6 +88,7 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_get_tangent1,
     cc_get_tangent1_lambda,
     cc_get_tangent2_lambda,
+    cc_load_rigid_row,
     cc_prepare_surface_target,
     cc_set_bias,
     cc_set_bias_t1,
@@ -1683,7 +1684,17 @@ def _make_contact_iterate_at(
                         separated = cc_get_bias(cc, k) > wp.float32(0.0)
                     if separated:
                         continue
-                n = cc_get_normal(cc, k)
+                if wp.static(cloth_support):
+                    n = cc_get_normal(cc, k)
+                    row_t1 = cc_get_tangent1(cc, k)
+                    row_eff = wp.vec3f(cc_get_eff_n(cc, k), cc_get_eff_t1(cc, k), cc_get_eff_t2(cc, k))
+                    row_bias = wp.vec3f(cc_get_bias(cc, k), cc_get_bias_t1(cc, k), cc_get_bias_t2(cc, k))
+                    row_mobility = wp.vec3f(
+                        cc_get_mobility_nt1(cc, k), cc_get_mobility_nt2(cc, k), cc_get_mobility_t1t2(cc, k)
+                    )
+                else:
+                    # One 16-byte load per four fields of the row.
+                    n, row_t1, r1, r2, row_eff, row_bias, row_mobility = cc_load_rigid_row(cc, k)
                 normal_only = False
                 if wp.static(frictionless_fast_path and not cloth_support):
                     if not use_patch and mu_s == wp.float32(0.0) and mu_k == wp.float32(0.0):
@@ -1695,7 +1706,7 @@ def _make_contact_iterate_at(
                 t1_dir = wp.vec3f(0.0)
                 t2_dir = wp.vec3f(0.0)
                 if not normal_only:
-                    t1_dir = cc_get_tangent1(cc, k)
+                    t1_dir = row_t1
                     t2_dir = wp.cross(n, t1_dir)
 
                 if wp.static(cloth_support):
@@ -1757,8 +1768,6 @@ def _make_contact_iterate_at(
                     )
                     vel_rel = v1_at_p - v0_at_p
                 else:
-                    r1 = cc_get_r0(cc, k)
-                    r2 = cc_get_r1(cc, k)
                     vel_rel = v2 + wp.cross(w2, r2) - v1 - wp.cross(w1, r1)
 
                 jv_n = wp.dot(vel_rel, n)
@@ -1772,13 +1781,13 @@ def _make_contact_iterate_at(
                     if wp.static(not patch_friction):
                         jv_t1 = wp.dot(vel_rel, t1_dir)
                         jv_t2 = wp.dot(vel_rel, t2_dir)
-                        eff_t1 = cc_get_eff_t1(cc, k)
-                        eff_t2 = cc_get_eff_t2(cc, k)
+                        eff_t1 = row_eff[1]
+                        eff_t2 = row_eff[2]
                     elif not use_patch:
                         jv_t1 = wp.dot(vel_rel, t1_dir)
                         jv_t2 = wp.dot(vel_rel, t2_dir)
-                        eff_t1 = cc_get_eff_t1(cc, k)
-                        eff_t2 = cc_get_eff_t2(cc, k)
+                        eff_t1 = row_eff[1]
+                        eff_t2 = row_eff[2]
                     # Moving meshes are nonconvex and use point rows even in
                     # patch mode. Preserve their per-contact velocity field.
                     if wp.static(has_surface_target):
@@ -1787,8 +1796,8 @@ def _make_contact_iterate_at(
                             jv_t1 += target[0]
                             jv_t2 += target[1]
 
-                eff_n = cc_get_eff_n(cc, k)
-                bias_val = cc_get_bias(cc, k)
+                eff_n = row_eff[0]
+                bias_val = row_bias[0]
                 speculative_bias = bias_val
                 friction_in_range = speculative_bias <= idt * _FRICTION_GAP * cc.length_scale
                 if cc.gap.shape[0] > 0:
@@ -1797,12 +1806,12 @@ def _make_contact_iterate_at(
                 bias_t2_val = wp.float32(0.0)
                 if not normal_only:
                     if wp.static(use_bias and not patch_friction):
-                        bias_t1_val = cc_get_bias_t1(cc, k)
-                        bias_t2_val = cc_get_bias_t2(cc, k)
+                        bias_t1_val = row_bias[1]
+                        bias_t2_val = row_bias[2]
                     elif wp.static(use_bias):
                         if not use_patch:
-                            bias_t1_val = cc_get_bias_t1(cc, k)
-                            bias_t2_val = cc_get_bias_t2(cc, k)
+                            bias_t1_val = row_bias[1]
+                            bias_t2_val = row_bias[2]
                 is_speculative = speculative_bias > wp.float32(0.0)
                 if wp.static(not use_bias):
                     bias_val = wp.float32(0.0)
@@ -1933,9 +1942,9 @@ def _make_contact_iterate_at(
                                     cc_set_tangent1_lambda(cc, k, wp.float32(0.0))
                                     cc_set_tangent2_lambda(cc, k, wp.float32(0.0))
                                 else:
-                                    mobility_nt1 = cc_get_mobility_nt1(cc, k)
-                                    mobility_nt2 = cc_get_mobility_nt2(cc, k)
-                                    mobility_t1t2 = cc_get_mobility_t1t2(cc, k)
+                                    mobility_nt1 = row_mobility[0]
+                                    mobility_nt2 = row_mobility[1]
+                                    mobility_t1t2 = row_mobility[2]
                                     tangent_delta = contact_project_tangent_delta(
                                         cc,
                                         k,
@@ -1956,9 +1965,9 @@ def _make_contact_iterate_at(
                                     )
                                 imp = normal_delta * n + tangent_delta[0] * t1_dir + tangent_delta[1] * t2_dir
                             else:
-                                mobility_nt1 = cc_get_mobility_nt1(cc, k)
-                                mobility_nt2 = cc_get_mobility_nt2(cc, k)
-                                mobility_t1t2 = cc_get_mobility_t1t2(cc, k)
+                                mobility_nt1 = row_mobility[0]
+                                mobility_nt2 = row_mobility[1]
+                                mobility_t1t2 = row_mobility[2]
                                 imp = coupled_project(
                                     cc,
                                     k,

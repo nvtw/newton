@@ -27,6 +27,7 @@ from newton._src.solvers.phoenx.constraints.constraint_contact import (
     contact_set_contact_first,
 )
 from newton._src.solvers.phoenx.constraints.contact_container import (
+    _CC_OFF_START_GAP,
     CC_DERIVED_DWORDS_PER_CONTACT,
     CC_DWORDS_PER_CONTACT,
     CC_RIGID_DWORDS_PER_CONTACT,
@@ -328,7 +329,8 @@ class TestColoredContactRows(unittest.TestCase):
         expected_packed_lambdas = lambda_np[:CC_RIGID_DWORDS_PER_CONTACT, expected_order].copy()
         np.testing.assert_array_equal(contact_tile_rows_numpy(packed, "lambdas")[:, :21], expected_packed_lambdas)
         expected_packed_derived = np.zeros_like(derived_np[:, expected_order])
-        expected_packed_derived[-1] = derived_np[-1, expected_order]
+        # Rigid-row gathers copy only the start gap; prepare rebuilds the rest.
+        expected_packed_derived[_CC_OFF_START_GAP] = derived_np[_CC_OFF_START_GAP, expected_order]
         np.testing.assert_array_equal(contact_tile_rows_numpy(packed, "derived")[:, :21], expected_packed_derived)
 
         expected_impulses = impulse_np.copy()

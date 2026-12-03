@@ -749,6 +749,35 @@ and partitioning chain and end before it. Not built:
   sort (same count, same flags): saves one ladder, about 10 us per pass
   after the per-sort rank conditionals.
 
+## Bottling plant contact-row layout (2026-12-03)
+
+A merged-bed lane walks one column's rows (3.56 on average) and loaded
+29 scalars per row from the sixteen-contact field-major tiles: 36.6
+sectors in 19.6 cache lines per column, 81 MB fetched for 28.7 MB used
+per sweep. A warp's lanes shared almost no sectors (unique sectors were
+82% of the per-lane sum). The geometry and prepared rows now use
+eight-contact tiles in which each group of four fields is eight
+consecutive 16-byte words. The sweep loads a row's fields with six
+16-byte loads (22.3 sectors in 10.8 lines per column). The row-parallel
+kernels (one thread per contact) now read a field with a 16-byte stride;
+together the temporal gap and rebase kernels cost 1.4 ms more per 30
+frames. Prepared data
+grows from 19 to 20 dwords per contact (+5.75 MB at the plant's 1.44M
+contact capacity). The plant state hashes are unchanged.
+
+Frames 600-1200, solo GPU, alternating runs against `794fe582c`:
+
+| Change | Kernel effect (nsys, frames 600-630) | FPS |
+| --- | --- | --- |
+| One contiguous record per contact (12 + 20 dwords) | Iterate 79.7 -> 65.2 ms per 30 frames; temporal gap +8.2, rebase +3.4, parallel prepare +1.9 ms (row-parallel kernels lose coalescing) | 63.92, 61.54 vs 65.87, 65.64. Removed |
+| Eight-contact tiles of 16-byte groups (kept) | Iterate 110.7 -> 87.8 us per launch; whole-graph trace 14.61 -> 14.37 ms per frame | 65.82, 65.84 vs 65.65, 65.63; `--pasteuriser-scale 2`: 49.77, 49.78 vs 48.66, 48.66 |
+
+Node-mode traces overstate the gain: their per-frame span fell from 16.06
+to 14.68 ms, but kernels that the change does not touch also ran 6% faster
+in that pair. At the default scale, the main stream waits 4.2 ms per frame
+on the collision side streams, so the sweep saving only partly shortens the
+frame.
+
 ## Many-world tree contacts on a laptop GPU (2026-11-28)
 
 RTX 3080 Laptop (sm_86, 48 SMs, 16 GB, Windows, Warp 1.20 dev), the

@@ -32,6 +32,7 @@ import warp as wp
 __all__ = [
     "read1d_i32",
     "read2d_f32",
+    "read2d_vec4f",
     "write2d_f32",
 ]
 
@@ -64,6 +65,23 @@ def read2d_f32(arr: wp.array2d[wp.float32], i: wp.int32, j: wp.int32) -> wp.floa
     """Bounds-check-free read of ``arr[i, j]`` for a contiguous 2D
     ``float32`` array. Caller is responsible for keeping ``(i, j)``
     in-range."""
+    ...
+
+
+_READ2D_VEC4F_SNIPPET = """
+    const float* __restrict__ p = (const float*)arr.data + (i * arr.shape.dims[1] + j);
+#if defined(__CUDA_ARCH__)
+    const float4 v = *reinterpret_cast<const float4*>(p);
+    return wp::vec_t<4, wp::float32>(v.x, v.y, v.z, v.w);
+#else
+    return wp::vec_t<4, wp::float32>(p[0], p[1], p[2], p[3]);
+#endif
+"""
+
+
+@wp.func_native(_READ2D_VEC4F_SNIPPET)
+def read2d_vec4f(arr: wp.array2d[wp.float32], i: wp.int32, j: wp.int32) -> wp.vec4f:
+    """One 16-byte load of ``arr[i, j:j + 4]``; the element offset ``i * columns + j`` must be a multiple of four."""
     ...
 
 
