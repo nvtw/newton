@@ -65,9 +65,9 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
 )
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.mass_splitting.access import (
-    read_position_with_slot,
-    set_access_mode_with_slot,
-    write_position_unified,
+    read_particle_position_with_slot,
+    set_particle_access_mode_with_slot,
+    write_particle_position_with_slot,
 )
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
 from newton._src.solvers.phoenx.particle import ParticleContainer
@@ -237,18 +237,10 @@ def cloth_bending_prepare_for_iteration_at(
     inv_factor_c = constraints.count_cache[cid, 2]
     inv_factor_d = constraints.count_cache[cid, 3]
 
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_d, slot_d, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     write_float(constraints, _OFF_INV_MASS_A, cid, particles.inverse_mass[p_a] * wp.float32(inv_factor_a))
     write_float(constraints, _OFF_INV_MASS_B, cid, particles.inverse_mass[p_b] * wp.float32(inv_factor_b))
@@ -281,24 +273,20 @@ def cloth_bending_iterate_at(
     body_b = read_int(constraints, _OFF_BODY2, cid)
     body_c = read_int(constraints, _OFF_BODY3, cid)
     body_d = read_int(constraints, _OFF_BODY4, cid)
+    p_a = body_a - num_bodies
+    p_b = body_b - num_bodies
+    p_c = body_c - num_bodies
+    p_d = body_d - num_bodies
 
     slot_a = constraints.slot_cache[cid, 0]
     slot_b = constraints.slot_cache[cid, 1]
     slot_c = constraints.slot_cache[cid, 2]
     slot_d = constraints.slot_cache[cid, 3]
 
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_d, slot_d, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     rest_angle = read_float(constraints, _OFF_REST_ANGLE, cid)
     alpha = read_float(constraints, _OFF_ALPHA, cid)
@@ -309,10 +297,10 @@ def cloth_bending_iterate_at(
     inv_mass_c = read_float(constraints, _OFF_INV_MASS_C, cid)
     inv_mass_d = read_float(constraints, _OFF_INV_MASS_D, cid)
 
-    x0 = read_position_with_slot(bodies, particles, copy_state, body_a, slot_a, num_bodies)
-    x1 = read_position_with_slot(bodies, particles, copy_state, body_b, slot_b, num_bodies)
-    x2 = read_position_with_slot(bodies, particles, copy_state, body_c, slot_c, num_bodies)
-    x3 = read_position_with_slot(bodies, particles, copy_state, body_d, slot_d, num_bodies)
+    x0 = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+    x1 = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+    x2 = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
+    x3 = read_particle_position_with_slot(particles, copy_state, p_d, slot_d)
 
     x02 = x2 - x0
     x03 = x3 - x0
@@ -381,10 +369,10 @@ def cloth_bending_iterate_at(
     x2 = x2 + block_position_delta_1(inv_mass_c, d_lam, dCdx2)
     x3 = x3 + block_position_delta_1(inv_mass_d, d_lam, dCdx3)
 
-    write_position_unified(bodies, particles, copy_state, body_a, slot_a, num_bodies, x0)
-    write_position_unified(bodies, particles, copy_state, body_b, slot_b, num_bodies, x1)
-    write_position_unified(bodies, particles, copy_state, body_c, slot_c, num_bodies, x2)
-    write_position_unified(bodies, particles, copy_state, body_d, slot_d, num_bodies, x3)
+    write_particle_position_with_slot(particles, copy_state, p_a, slot_a, x0)
+    write_particle_position_with_slot(particles, copy_state, p_b, slot_b, x1)
+    write_particle_position_with_slot(particles, copy_state, p_c, slot_c, x2)
+    write_particle_position_with_slot(particles, copy_state, p_d, slot_d, x3)
 
     _write_lambda_sum(constraints, cid, lambda_sum)
 

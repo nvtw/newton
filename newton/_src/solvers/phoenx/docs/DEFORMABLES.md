@@ -105,24 +105,56 @@ bounded that way. Substeps are the stable way to buy stiffness.
 
 ## Performance audit
 
-64 x 64 cloth (8192 triangles, 12416 hinges) and a 32 x 8 x 8 tet block
-(10240 tets), 8 substeps x 8 iterations, CUDA graph replay:
+Cloth grids (`res x res`, triangles plus hinges) and a 32 x 8 x 8 tet block
+(10240 tets), 8 substeps x 8 iterations, CUDA graph replay, ms/frame. The
+laptop GPU's power brake comes and goes, so compare only numbers from the
+same row.
 
-| Scene | PhoenX ms/frame | SolverVBD ms/frame |
-| --- | --- | --- |
-| Cloth 64 x 64 | 287 | 30.6 |
-| Tet block | 533 | 53.6 |
+| Scene | PhoenX | SolverVBD | Ratio |
+| --- | --- | --- | --- |
+| Cloth 64 x 64 (unbraked) | 67.0 | 8.1 | 8.2x |
+| Cloth 128 x 128 (unbraked) | 87.7 | 22.2 | 4.0x |
+| Cloth 64 x 64 (braked) | 287 | 30.6 | 9.4x |
+| Tet block (braked) | 533 | 53.6 | 9.9x |
+
+PhoenX cost barely grows with size (32 x 32: 82 ms, 64 x 64: 67 ms,
+128 x 128: 88 ms, unbraked), so it is a per-colour floor of about 30 us per
+colour step, not a per-row cost. The cloth graph has 27 colours of about
+900 rows, the tet block 44 colours of about 400 rows. Hinges dominate the
+cloth colour count: an interior vertex touches 6 triangles and 12 hinges,
+so at least 18 colours are needed, while triangles alone need about 7. VBD
+colours vertices instead and solves one 3x3 block per vertex.
 
 Kernel split for the cloth: 72% iterate sweeps, 9% relax sweep, 5%
 prepare, 3% fused tail, 5% per-frame coloring (`speculative_*`), 2%
-particle predict. The cost is per colour, not per row: the cloth graph
-has 27 colours of about 900 rows, the tet block 44 colours of about 400
-rows, against 48 SMs x 256 threads of one-launch capacity. Each sweep
-therefore pays 27-44 grid barriers on mostly idle lanes. Hinges dominate
-the cloth colour count: an interior vertex touches 6 triangles and 12
-hinges, so at least 18 colours are needed, while triangles alone need
-about 7. VBD colours vertices instead and solves one 3x3 block per
-vertex.
+particle predict.
+
+ncu on one iterate sweep (one-launch persistent kernel, 48 blocks x 256
+threads): 255 registers, 2 warps per scheduler resident, 4% of cycles
+issue, and 78% of stall cycles are warps waiting at the CTA barrier of the
+grid-wide colour barrier. Each colour runs about 900 rows on 12288 lanes
+and then waits for the slowest row. The row itself is slow because the
+kernel spills: one sweep moves 424k local-load and 286k local-store sectors
+next to 760k global-load sectors, about 20 spill sectors per row.
+
+Kept:
+
+- **Particle-only state helpers in triangle, hinge and Neo-Hookean rows.**
+  These rows only ever touch particles but went through the generic
+  body-or-particle access helpers, which compile in the rigid quaternion
+  synchronization branch. Using the particle helpers (as the ARAP tet row
+  already did) takes the 64 x 64 cloth from 67.0 to 60.5 ms/frame (-10%,
+  two interleaved repeats) with bitwise-identical results.
+
+Tried and rejected:
+
+- **Fused single-block tail for whole colours** (raise the 256-row tail
+  threshold so deformable colours skip the grid barrier and loop over rows
+  in one block): 64 x 64 cloth 72 -> 944 ms/frame, tet block 555 -> 965
+  ms/frame. One SM cannot hide the row latency.
+- **Mass splitting** (12 colours plus a Jacobi overflow holding 45% of the
+  rows): 67 -> 59 ms/frame on the cloth, a modest gain that converges more
+  slowly; not a default.
 
 ## Collision notes (for the collision study)
 

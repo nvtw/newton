@@ -47,9 +47,9 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
 )
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.mass_splitting.access import (
-    read_position_with_slot,
-    set_access_mode_with_slot,
-    write_position_unified,
+    read_particle_position_with_slot,
+    set_particle_access_mode_with_slot,
+    write_particle_position_with_slot,
 )
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
 from newton._src.solvers.phoenx.particle import ParticleContainer
@@ -339,15 +339,9 @@ def cloth_triangle_prepare_for_iteration_at(
     inv_factor_c = constraints.count_cache[cid, 2]
 
     # Flip access mode for each vertex (matches C# FemTriPBD prepare).
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     write_float(constraints, _OFF_INV_MASS_A, cid, particles.inverse_mass[p_a] * wp.float32(inv_factor_a))
     write_float(constraints, _OFF_INV_MASS_B, cid, particles.inverse_mass[p_b] * wp.float32(inv_factor_b))
@@ -387,15 +381,9 @@ def cloth_triangle_iterate_at(
     # Flip each vertex's access mode (slot-aware). C# FemTriPBD calls
     # SetAccessMode on every iterate too; safe to repeat -- a no-op
     # when already POSITION_LEVEL or STATIC.
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     inv_mass_a = read_float(constraints, _OFF_INV_MASS_A, cid)
     inv_mass_b = read_float(constraints, _OFF_INV_MASS_B, cid)
@@ -417,9 +405,9 @@ def cloth_triangle_iterate_at(
     # at average time is intentional (Tonge mass splitting: each iter
     # contributes ``1/N`` progress, accumulating across solver iters).
     # Matches Jitter2's ``FemTriPBD.Iterate`` single-slot pattern.
-    x_a = read_position_with_slot(bodies, particles, copy_state, body_a, slot_a, num_bodies)
-    x_b = read_position_with_slot(bodies, particles, copy_state, body_b, slot_b, num_bodies)
-    x_c = read_position_with_slot(bodies, particles, copy_state, body_c, slot_c, num_bodies)
+    x_a = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+    x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+    x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
     # ``dx = x - position_prev_substep`` is the XPBD damping term anchor
     # (Macklin et al. 2020 "Detailed Rigid Body Simulation with XPBD"):
     # the ``gamma * grad . dx`` term in the lambda numerator is real
@@ -587,9 +575,9 @@ def cloth_triangle_iterate_at(
     x_a = x_a + _project_to_3d(x_axis, y_axis, delta_a)
     x_b = x_b + _project_to_3d(x_axis, y_axis, delta_b)
     x_c = x_c + _project_to_3d(x_axis, y_axis, delta_c)
-    write_position_unified(bodies, particles, copy_state, body_a, slot_a, num_bodies, x_a)
-    write_position_unified(bodies, particles, copy_state, body_b, slot_b, num_bodies, x_b)
-    write_position_unified(bodies, particles, copy_state, body_c, slot_c, num_bodies, x_c)
+    write_particle_position_with_slot(particles, copy_state, p_a, slot_a, x_a)
+    write_particle_position_with_slot(particles, copy_state, p_b, slot_b, x_b)
+    write_particle_position_with_slot(particles, copy_state, p_c, slot_c, x_c)
 
     write_float(constraints, _OFF_ROTATION, cid, rotation)
     _write_lambda_sum_lambda(constraints, cid, lambda_sum_lambda)

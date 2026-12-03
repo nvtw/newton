@@ -42,9 +42,9 @@ from newton._src.solvers.phoenx.constraints.soft_body_math import (
 )
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.mass_splitting.access import (
-    read_position_with_slot,
-    set_access_mode_with_slot,
-    write_position_unified,
+    read_particle_position_with_slot,
+    set_particle_access_mode_with_slot,
+    write_particle_position_with_slot,
 )
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
 from newton._src.solvers.phoenx.particle import ParticleContainer
@@ -323,18 +323,10 @@ def soft_tet_neohookean_prepare_for_iteration_at(
     inv_factor_c = constraints.count_cache[cid, 2]
     inv_factor_d = constraints.count_cache[cid, 3]
 
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_d, slot_d, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     write_float(constraints, _OFF_INV_MASS_A, cid, particles.inverse_mass[p_a] * wp.float32(inv_factor_a))
     write_float(constraints, _OFF_INV_MASS_B, cid, particles.inverse_mass[p_b] * wp.float32(inv_factor_b))
@@ -395,18 +387,10 @@ def soft_tet_neohookean_iterate_at(
     slot_c = constraints.slot_cache[cid, 2]
     slot_d = constraints.slot_cache[cid, 3]
 
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_d, slot_d, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     inv_mass_a = read_float(constraints, _OFF_INV_MASS_A, cid)
     inv_mass_b = read_float(constraints, _OFF_INV_MASS_B, cid)
@@ -421,10 +405,10 @@ def soft_tet_neohookean_iterate_at(
     lambda_h = _read_lambda_sum_h(constraints, cid)
     lambda_d = _read_lambda_sum_d(constraints, cid)
 
-    x_a = read_position_with_slot(bodies, particles, copy_state, body_a, slot_a, num_bodies)
-    x_b = read_position_with_slot(bodies, particles, copy_state, body_b, slot_b, num_bodies)
-    x_c = read_position_with_slot(bodies, particles, copy_state, body_c, slot_c, num_bodies)
-    x_d = read_position_with_slot(bodies, particles, copy_state, body_d, slot_d, num_bodies)
+    x_a = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+    x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+    x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
+    x_d = read_particle_position_with_slot(particles, copy_state, p_d, slot_d)
 
     dx_a = x_a - particles.position_prev_substep[p_a]
     dx_b = x_b - particles.position_prev_substep[p_b]
@@ -503,10 +487,10 @@ def soft_tet_neohookean_iterate_at(
     x_c = x_c + block_position_delta_2(inv_mass_c, update.delta, g_hc, g_dc)
     x_d = x_d + block_position_delta_2(inv_mass_d, update.delta, g_hd, g_dd)
 
-    write_position_unified(bodies, particles, copy_state, body_a, slot_a, num_bodies, x_a)
-    write_position_unified(bodies, particles, copy_state, body_b, slot_b, num_bodies, x_b)
-    write_position_unified(bodies, particles, copy_state, body_c, slot_c, num_bodies, x_c)
-    write_position_unified(bodies, particles, copy_state, body_d, slot_d, num_bodies, x_d)
+    write_particle_position_with_slot(particles, copy_state, p_a, slot_a, x_a)
+    write_particle_position_with_slot(particles, copy_state, p_b, slot_b, x_b)
+    write_particle_position_with_slot(particles, copy_state, p_c, slot_c, x_c)
+    write_particle_position_with_slot(particles, copy_state, p_d, slot_d, x_d)
 
     _write_lambda_sum_h(constraints, cid, lambda_h)
     _write_lambda_sum_d(constraints, cid, lambda_d)
