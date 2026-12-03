@@ -1354,6 +1354,9 @@ contact accuracy are still being investigated.
       <br><code>python -m newton.examples phoenx_monkey_bucket</code>
     </td>
     <td align="center" width="33%">
+      <img width="320" src="docs/images/examples/example_phoenx_ring_toss.jpg" alt="PhoenX rings thrown onto a spear">
+      <br><b>Ring toss onto a spear</b>
+      <br><code>python -m newton.examples phoenx_ring_toss</code>
     </td>
   </tr>
 </table>
