@@ -1359,6 +1359,17 @@ contact accuracy are still being investigated.
       <br><code>python -m newton.examples phoenx_ring_toss</code>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img width="320" src="docs/images/examples/example_phoenx_mesh_toybox.jpg" alt="PhoenX planter filled with thrown mesh spheres, tori, monkeys, and bowls">
+      <br><b>Mixed meshes in a planter</b>
+      <br><code>python -m newton.examples phoenx_mesh_toybox</code>
+    </td>
+    <td align="center" width="33%">
+    </td>
+    <td align="center" width="33%">
+    </td>
+  </tr>
 </table>
 
 The verification example uses scenes and acceptance criteria from the optional

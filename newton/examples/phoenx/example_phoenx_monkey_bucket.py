@@ -61,18 +61,25 @@ GRAB_STIFFNESS, GRAB_DAMPING = 3000.0, 300.0  # [N/m], [N s/m]
 GRAB_ROT_STIFFNESS, GRAB_ROT_DAMPING = 400.0, 30.0  # [N m/rad], [N m s/rad]; explicit, once per frame
 
 
-def bucket_mesh(segments: int = 48) -> newton.Mesh:
-    """A watertight bucket: a tapered cup with a floor, revolved about +z from its profile."""
-    inner_bottom = RADIUS_BOTTOM - WALL + WALL * (RADIUS_TOP - RADIUS_BOTTOM) / BUCKET_HEIGHT
+def cup_mesh(
+    radius_bottom: float = RADIUS_BOTTOM,
+    radius_top: float = RADIUS_TOP,
+    height: float = BUCKET_HEIGHT,
+    wall: float = WALL,
+    segments: int = 48,
+    sdf_resolution: int = 128,
+) -> newton.Mesh:
+    """A watertight tapered cup with a floor, revolved about +z; few segments give a polygonal basin."""
+    inner_bottom = radius_bottom - wall + wall * (radius_top - radius_bottom) / height
     profile = [
-        (RADIUS_BOTTOM, 0.0),
-        (RADIUS_TOP, BUCKET_HEIGHT),
-        (RADIUS_TOP - WALL, BUCKET_HEIGHT),
-        (inner_bottom, WALL),
+        (radius_bottom, 0.0),
+        (radius_top, height),
+        (radius_top - wall, height),
+        (inner_bottom, wall),
     ]
     angles = np.linspace(0.0, 2.0 * math.pi, segments, endpoint=False)
     rings = [np.stack((r * np.cos(angles), r * np.sin(angles), np.full(segments, z)), axis=1) for r, z in profile]
-    vertices = np.concatenate([*rings, [(0.0, 0.0, 0.0), (0.0, 0.0, WALL)]])
+    vertices = np.concatenate([*rings, [(0.0, 0.0, 0.0), (0.0, 0.0, wall)]])
     bottom, top = len(vertices) - 2, len(vertices) - 1
     faces = []
     for i in range(segments):
@@ -90,7 +97,7 @@ def bucket_mesh(segments: int = 48) -> newton.Mesh:
     if volume < 0.0:
         faces = faces[:, ::-1].copy()
     mesh = newton.Mesh(vertices.astype(np.float32), faces.flatten())
-    mesh.build_sdf(max_resolution=128, narrow_band_range=(-0.02, 0.04), margin=0.04)
+    mesh.build_sdf(max_resolution=sdf_resolution, narrow_band_range=(-wall, 2.0 * wall), margin=2.0 * wall)
     return mesh
 
 
@@ -148,7 +155,7 @@ class Example:
         # Bucket with a handle on a revolute joint about the x axis.
         bucket_cfg = newton.ModelBuilder.ShapeConfig(density=BUCKET_DENSITY, mu=GROUND_FRICTION, gap=CONTACT_GAP)
         self.bucket = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()), label="bucket")
-        builder.add_shape_mesh(self.bucket, mesh=bucket_mesh(), cfg=bucket_cfg, color=(0.55, 0.36, 0.2))
+        builder.add_shape_mesh(self.bucket, mesh=cup_mesh(), cfg=bucket_cfg, color=(0.55, 0.36, 0.2))
         free = builder.add_joint_free(self.bucket)
         pivot_z = BUCKET_HEIGHT - 0.04
         pivot_r = RADIUS_TOP - 0.5 * WALL + 0.02
