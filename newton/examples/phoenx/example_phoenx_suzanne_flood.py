@@ -107,18 +107,19 @@ def _y_up_to_z_up(vertices: np.ndarray) -> np.ndarray:
     return np.stack([vertices[:, 0], -vertices[:, 2], vertices[:, 1]], axis=1)
 
 
-def suzanne_mesh() -> newton.Mesh:
-    """The Suzanne collision mesh at its simulated size, centered on its center of mass."""
+def suzanne_mesh(width: float = SUZANNE_WIDTH) -> newton.Mesh:
+    """The Suzanne collision mesh, ``width`` [m] from ear to ear, centered on its center of mass."""
     vertices, faces = _load_obj(Path(newton.examples.get_asset_directory()) / "suzanne" / "suzanne.obj")
     vertices = _y_up_to_z_up(vertices)
-    vertices *= SUZANNE_WIDTH / np.ptp(vertices[:, 0])
+    vertices *= width / np.ptp(vertices[:, 0])
     probe = newton.Mesh(vertices, faces.flatten())
     vertices -= np.asarray(probe.com, dtype=np.float64)
     mesh = newton.Mesh(vertices.astype(np.float32), faces.flatten())
+    scale = width / SUZANNE_WIDTH
     mesh.build_sdf(
         max_resolution=SDF_RESOLUTION,
-        narrow_band_range=(-0.03, 0.05),
-        margin=0.05,
+        narrow_band_range=(-0.03 * scale, 0.05 * scale),
+        margin=0.05 * scale,
         cache_dir=str(Path(tempfile.gettempdir()) / "newton_suzanne_flood_sdf"),
     )
     return mesh
@@ -331,6 +332,9 @@ class Example:
         self.model = builder.finalize()
         self.body_start = self.model._dynamic_capacity.body_start
         # Deep piles of concave bodies touch many neighbors, so size pairs and contacts per monkey.
+        # TODO: Return to the solver's default pipeline once its capacity estimates count runtime
+        # (reserved) mesh shapes; the default broad-phase pair, contact, and mesh-reduction
+        # candidate budgets overflow here (local_studies/ultimate_physics_engine/ENGINE_RESEARCH.md).
         self.pipeline = newton.CollisionPipeline(
             self.model,
             broad_phase="sap",
