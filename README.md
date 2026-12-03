@@ -1349,6 +1349,9 @@ contact accuracy are still being investigated.
       <br><code>python -m newton.examples phoenx_jenga</code>
     </td>
     <td align="center" width="33%">
+      <img width="320" src="docs/images/examples/example_phoenx_monkey_bucket.jpg" alt="PhoenX bucket filled with Suzanne monkeys">
+      <br><b>Bucket of mesh monkeys</b>
+      <br><code>python -m newton.examples phoenx_monkey_bucket</code>
     </td>
     <td align="center" width="33%">
     </td>
