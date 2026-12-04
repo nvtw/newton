@@ -237,9 +237,9 @@ class TestBottlingRegression(unittest.TestCase):
     def test_pasteuriser_infeed_spin_is_bounded(self):
         """A single file jams into the blocked pasteuriser infeed without gaining energy.
 
-        The belts carry the file at most at belt speed and the bed stands
-        against its stop, so the bottles never hold more kinetic energy than
-        the file at belt speed. Where the file buckles against the jam its
+        The belts carry the file at most at belt speed and the bed at most at
+        the chute's speed, so the bottles never hold more kinetic energy than
+        both carried at those speeds. Where the file buckles against the jam its
         bottles roll on each other like gears, and a bottle between two
         neighbours that both move and spin turns faster than belt speed over
         its radius (16.5 rad/s): the third bottle reaches 17.6 rad/s while
@@ -299,8 +299,9 @@ class TestBottlingRegression(unittest.TestCase):
             energy.append(kinetic_energy(qd[bottles]))
 
         sim.run(480, 2, sample)
-        carried = 0.5 * BOTTLE_MASS * _BELT_SPEED**2 * len(file)
-        # The file peaks at 99 % of its belt-speed energy as it reaches belt speed.
+        carried = 0.5 * BOTTLE_MASS * (_BELT_SPEED**2 * len(file) + chute**2 * len(bed))
+        # The file starts at belt speed while the chute drags the bed up to its
+        # speed; together they peak at 78 % of this budget.
         self.assertLess(
             max(energy), 1.02 * carried, f"the bottles hold {max(energy) / carried:.3f} of the belts' energy"
         )
