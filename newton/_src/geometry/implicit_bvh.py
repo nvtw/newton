@@ -792,6 +792,51 @@ def implicit_bvh_query_aabb_next(tree: ImplicitBvhData, query: ImplicitBvhAabbQu
 
 
 @wp.func
+def implicit_bvh_node_overlaps(tree: ImplicitBvhData, node: wp.int32, lower: wp.vec3, upper: wp.vec3) -> bool:
+    """Whether the box of ``node`` (children of ``n`` are ``2n`` and ``2n + 1``) overlaps ``[lower, upper]``.
+
+    .. experimental::
+    """
+    node_lower, node_upper, _span, _last = _node_load(tree, node)
+    return not aabb_disjoint(node_lower, node_upper, lower, upper)
+
+
+@wp.func
+def implicit_bvh_query_aabb_next_in_subtree(
+    tree: ImplicitBvhData, query: ImplicitBvhAabbQuery, root: wp.int32
+) -> ImplicitBvhAabbQuery:
+    """Advance ``query`` to its next overlapping item inside the subtree of ``root``.
+
+    Start with ``query.node = root``. Lanes that own disjoint subtrees of one query
+    thereby walk its hits in parallel.
+
+    .. experimental::
+    """
+    node = query.node
+    item = wp.int32(-1)
+    root_depth = wp.int32(31) - _clz(wp.uint32(root))
+    while node != wp.int32(0) and item < wp.int32(0):
+        lower, upper, _span, _last = _node_load(tree, node)
+        overlaps = not aabb_disjoint(lower, upper, query.lower, query.upper)
+        if overlaps and node < tree.leaf_base:
+            node = node * wp.int32(2)
+        else:
+            if overlaps:
+                item = tree.leaf_item[node - tree.leaf_base]
+            node = implicit_bvh_next_subtree(node)
+            if node != wp.int32(0):
+                shift = wp.int32(31) - _clz(wp.uint32(node)) - root_depth
+                if shift < wp.int32(0):
+                    node = wp.int32(0)
+                elif (node >> shift) != root:
+                    node = wp.int32(0)
+    result = query
+    result.node = node
+    result.item = item
+    return result
+
+
+@wp.func
 def implicit_bvh_query_aabb(tree: ImplicitBvhData, lower: wp.vec3, upper: wp.vec3) -> ImplicitBvhAabbQuery:
     """Start an AABB-overlap query positioned on the first hit (``item == -1`` if none).
 

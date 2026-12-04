@@ -1689,6 +1689,36 @@ cluster commit is 37.2 / 37.4 vs 37.6 ms (second pair; the first new run
 read 40.7 under a concurrent test job). Toybox, bucket, ring toss
 unchanged in time and contacts.
 
+Kept: parallel edge-tree walk. Disabling stage by stage at 24k showed
+that the pairs of monkeys with Sponza's tree-backed edge set (24k of 700k
+pairs) cost ~11.5 ms. Every lane stepped through all hits of the
+pair's tree query in the same order and kept every 128th, which makes the
+traversal a serial chain of dependent node loads per block. Now the block
+expands the query's overlapping nodes breadth-first (deterministic order
+by a block scan, so all blocks of a pair agree on the frontier) until the
+frontier would outgrow the block, the pair's blocks take turns over its
+entries, and each lane walks the subtree of one entry
+(`implicit_bvh_query_aabb_next_in_subtree`). Hits and contacts are
+unchanged: tree vs walk tests for both mesh-mesh kernels, a BVH test
+that the subtree walks of a level partition the hits, and the 1,500-monkey
+flood is bitwise identical to the previous commit over 600 frames
+(body_q and contact hashes every 100 frames). A first version that
+pushed the frontier with atomics gave each block of a pair a different
+frontier, so edges were walked twice or never; the hash check caught it.
+
+| scene | before | after |
+|-------|--------|-------|
+| flood 4k collide | 6.90 ms | 5.51 ms |
+| flood 4k physics | 14.5 ms/frame | 12.9 |
+| flood 24k collide | 53.4 ms | 48.9 |
+| PhoenX nut and bolt | 37.62 / 37.50 | 23.39 / 23.36 |
+| mesh toybox | 2.664 / 2.660 | 2.663 / 2.669 |
+| monkey bucket | 7.371 / 7.379 | 7.404 / 7.405 |
+| ring toss | 3.039 / 3.033 | 3.057 / 3.049 |
+
+Contacts unchanged in toybox, bucket, ring toss; nut and bolt varies
+run to run in both columns.
+
 Measured and not kept (cull):
 
 | idea | result |
