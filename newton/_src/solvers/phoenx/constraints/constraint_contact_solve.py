@@ -69,6 +69,8 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     CC_GROUP_TANGENT_TERMS,
     ContactContainer,
     cc_get_bias,
+    cc_get_bias_t1,
+    cc_get_bias_t2,
     cc_get_derived_group,
     cc_get_frame,
     cc_get_friction_anchors,
