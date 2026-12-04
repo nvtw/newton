@@ -1726,6 +1726,45 @@ Measured and not kept (cull):
 | Min pyramid of the stored samples per coarse cell, rejecting a cluster when the bound over its box exceeds the contact threshold (rigorous for every sampler) | no cluster is rejected: Suzanne's SDF has 7x7x7 coarse cells and Sponza's ~0.6 m cells, so every cell a cluster near a monkey touches holds surface samples. 24k collide 54.6 vs 54.7 ms |
 | Upper estimate for any finer bound: reject a cluster when the SDF at its center exceeds radius + threshold (not rigorous) | 4k collide 7.16 -> 7.02 ms (-2%) and 5 contacts differ; the clusters that pass the box gate really lie near the other surface, so a finer pyramid cannot pay for itself |
 
+Reducer overflow at 24k. The example sized the mesh-reduction candidate
+buffer at 128 per monkey (3.07M); 24k needs 3.20M, so ~540k candidates a
+frame were dropped (reported by the overflow warning): 1.92M instead of
+2.02M rows, and the run was nondeterministic. Kept: the automatic
+`max_triangle_pairs` estimate now counts rows reserved for runtime shapes
+as shapes on bodies; it treated them as static (no body yet) and fell to
+its 1M floor. The flood now uses the estimate (9.2M, clipped with a
+warning to the deterministic packing limit 2^22 - 1 = 4.19M) instead of
+its own constant: 276 MiB of triangle-pair and reducer buffers against
+~220 MiB before. At 4k nothing overflowed and the run is bitwise
+unchanged over 900 frames; its budget grows from 512k to 1.54M, and the
+4x larger reduction hashtable that comes with it cuts 4k collide from
+5.28 to 4.74 ms. 24k: 0 overflows (3.20M candidates), 2.02M rows,
+collide 46.5 ms, and two 4,200-frame runs hash identically. The 24k
+hashtable (2^20 entries for 840k keys) still warns that it is over 80%
+full.
+
+Rejected: block-local pre-reduction of reducer candidates. Every reducer
+slot (12 normal bins x 6 spatial directions + depth, 100 voxel depth
+slots) is an atomic max over (priority, score, fingerprint, id), and the
+fingerprint is unique per pair key, so a slot's winner is the maximum
+over its candidates and also over the candidates of its own block.
+Dropping contacts that hold no block maximum (shared-memory atomic max
+over the block's 184 slots) is therefore exact: rows bitwise identical
+at 4k over 900 frames, and a test failed when voxel holders were
+ignored. It does not pay, because the global reducer already pre-prunes
+by reading the slots: 4k sends 446k candidates for 255k rows, so at most
+the excess can go, and survivors still pay the hashtable probe.
+
+| variant (collide ms, candidates) | 4k | 24k, enough candidate room |
+|------|------|------|
+| base | 5.28, 446k | 46.5, 3.20M |
+| per drain round, two barriers per round | 5.88, 350k | - |
+| running maximum per (pair, block) combo, no barrier per round | 5.61, 365k | 49.0, 2.87M |
+
+Also rejected: a combo -> pair table replacing the global kernel's binary
+search over block offsets: bitwise identical, 4k collide 5.35 -> 5.30 ms,
+24k within noise.
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
