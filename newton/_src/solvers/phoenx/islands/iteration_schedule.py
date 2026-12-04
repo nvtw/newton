@@ -126,6 +126,35 @@ def _join_columns(
         witnesses[slot] = bodies.motion_type.shape[0]
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+const unsigned peers = __match_any_sync(__activemask(), key);
+const int lane = threadIdx.x & 31;
+const int count = __popc(peers);
+const int low = __reduce_min_sync(peers, color);
+const int high = __reduce_max_sync(peers, color);
+if (lane == __ffs(peers) - 1) {
+    atomicAdd(&sizes.data[key], count);
+    atomicMin(&first_color.data[key], low);
+    atomicMax(&last_color.data[key], high);
+}
+#elif defined(__CUDA_ARCH__)
+atomicAdd(&sizes.data[key], 1);
+atomicMin(&first_color.data[key], color);
+atomicMax(&last_color.data[key], color);
+#else
+sizes.data[key] += 1;
+first_color.data[key] = color < first_color.data[key] ? color : first_color.data[key];
+last_color.data[key] = color > last_color.data[key] ? color : last_color.data[key];
+#endif
+""")
+def _count_island_column(
+    sizes: wp.array[int], first_color: wp.array[int], last_color: wp.array[int], key: int, color: int
+):
+    """Add one column of ``color`` to island ``key``'s census, one atomic per island and warp."""
+    ...
+
+
 @wp.kernel(enable_backward=False)
 def _key_columns(
     entries: wp.array[wp.int64],
@@ -148,10 +177,9 @@ def _key_columns(
         elif witness >= 0:
             key = _find(entries, witness)
         if key <= num_bodies:
-            wp.atomic_add(sizes, key, 1)
+            # The merged island keys most columns: per-lane atomics on its root serialize.
             color = wp.lower_bound(starts, 1, num_colors[0] + 1, slot + 1) - 1
-            wp.atomic_min(first_color, key, color)
-            wp.atomic_max(last_color, key, color)
+            _count_island_column(sizes, first_color, last_color, key, color)
     keys[slot] = key
     slots[slot] = slot
 
