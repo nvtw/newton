@@ -778,6 +778,60 @@ in that pair. At the default scale, the main stream waits 4.2 ms per frame
 on the collision side streams, so the sweep saving only partly shortens the
 frame.
 
+## Bottling plant critical path (2026-12-04)
+
+Same factory, frames 600-630 at `8add00cd3` (59 collision passes, two per
+frame, 7.18 ms each). In a node-mode trace the stream ids are the graph
+executor's, not the capture streams: the "main stream idles 4.2 ms per frame
+while side streams run" figure mostly counts the solver's own setup chain,
+which the executor ran on another stream. The solver really waits on
+collision only for the narrow phase's mesh chain, about 0.46 ms per pass.
+
+| Per pass | Mean |
+| --- | ---: |
+| Broad phase (shape bounds to primitive kernel) | 294 us |
+| of which `reuse_pairs` (96 us after a build, 150-267 us with listed leaves) | 170 us |
+| Narrow phase | 831 us |
+| Contact sort, match, gather, surface velocities | 278 us |
+| Solver setup (sorted contacts to first sweep, about 360 nodes) | 1765 us |
+| Substeps | 4013 us |
+
+The narrow phase ends with the mesh chain: it starts 72 us after the
+primitive kernel (the 128-register MPR kernel fills every register file
+first), then the midphase (13 + 160 us), `mesh_triangle_contacts_to_reducer`
+(435 us at 255 registers: 8 warps per SM, two waves for 74k pairs) and a
+109 us tail; the convex chain ends 126 us earlier. In the setup chain the
+radix sorts take about 330 us per pass (23 onesweep passes), graph
+conditionals about 90 us, the direct-contact schedule holds partitioning
+about 80 us past the sleeping branch with two sorts over the column
+capacity, and `_key_columns` took 45 us.
+
+Kept (plant state hashes at frames 100/200/300 unchanged; frames 600-1200,
+solo GPU, alternating runs):
+
+| Change | Kernel effect | Default FPS | Scale 2 FPS |
+| --- | --- | ---: | ---: |
+| base | -- | 68.20, 68.24 | 50.99, 51.00 |
+| Island census: one atomic per island and warp (`__match_any_sync`, `__reduce_*_sync`) | `_key_columns` 45 -> 6.7 us | 68.61, 68.59, 68.74, 68.78 | 51.45 |
+| and `write_pair` claims one slot range per warp | `reuse_pairs` 170 -> 139 us per pass | 68.99, 68.82, 69.01, 69.01 | 51.60, 51.33, 51.60 |
+
+G1 flat at 8192 worlds: 227.0k, 227.1k -> 227.0k, 228.1k env steps/s.
+The `reuse_pairs` cost was contention on the single pair counter, not walk
+length: listed-leaf walks visit at most 100-225 nodes.
+
+Measured and not kept:
+
+| Change | Result |
+| --- | --- |
+| Issue the mesh midphase before the forked convex kernels | Mesh chain starts at once, but the midphase stretches 196 -> 270 us beside MPR; narrow phase 831 -> 833 us |
+| Clear the direct-contact column state in the candidate pass instead of three capacity fills | Strided writes into the 8-wide interaction rows: candidate pass 5 -> 55 us, fills saved 28 us |
+
+Not built: active-prefix sorts for the direct-contact schedule (Warp's
+`capture_if` allocates pinned memory and fails on a forked capture stream;
+a main-stream conditional would add graph nodes); computing the weld
+union or joint commit lists once per frame (the two weld unions differ,
+`local` versus not, and controllers edit joints between passes).
+
 ## Many-world tree contacts on a laptop GPU (2026-11-28)
 
 RTX 3080 Laptop (sm_86, 48 SMs, 16 GB, Windows, Warp 1.20 dev), the
