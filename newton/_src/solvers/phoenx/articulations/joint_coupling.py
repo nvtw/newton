@@ -254,6 +254,12 @@ def _solve_reduced_joint_couplings_kernel(
     bias_rate, mass_coeff, impulse_coeff = soft_constraint_coefficients(
         DEFAULT_HERTZ_LINEAR, DEFAULT_DAMPING_RATIO, wp.float32(1.0) / idt
     )
+    if not use_bias:
+        # The relax phase solves the rows rigidly: their softness only scales the
+        # position correction, so applied here it would leave a velocity that the
+        # pose never integrates.
+        mass_coeff = wp.float32(1.0)
+        impulse_coeff = wp.float32(0.0)
     data = bodies.reduced
     for row in range(first, last):
         if not coupling_row_active(rows, row):
@@ -550,6 +556,10 @@ def _solve_maximal_joint_couplings_kernel(
     bias_rate, mass_coeff, impulse_coeff = soft_constraint_coefficients(
         DEFAULT_HERTZ_LINEAR, DEFAULT_DAMPING_RATIO, wp.float32(1.0) / idt
     )
+    if not use_bias:
+        # Rigid relax rows, as in the reduced kernel.
+        mass_coeff = wp.float32(1.0)
+        impulse_coeff = wp.float32(0.0)
     for row in range(first, last):
         if not coupling_row_active(rows, row):
             rows.multiplier[row] = wp.float32(0.0)

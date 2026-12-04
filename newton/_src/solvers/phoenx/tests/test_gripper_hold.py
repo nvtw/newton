@@ -248,6 +248,11 @@ class _GripperScene:
         q = self.state_0.body_q.numpy().astype(np.float64)
         return q[self.payload, :3] - q[self.fingers, :3].mean(axis=1)
 
+    def slip_velocity(self) -> np.ndarray:
+        """Payload linear velocity relative to the mean of its fingers [m/s], one row per world."""
+        qd = self.state_0.body_qd.numpy().astype(np.float64)
+        return qd[self.payload, :3] - qd[self.fingers, :3].mean(axis=1)
+
     def payload_height(self) -> np.ndarray:
         return self.state_0.body_q.numpy()[self.payload, 2].astype(np.float64)
 
@@ -273,6 +278,9 @@ _MARGINAL = [(shape, 0.5, 0.5, 1.2) for shape in ("box", "cylinder", "sphere", "
 # without motion, so the exact answer is zero; a creep of 0.1 mm per minute would be visible to a robot.
 # Five seconds at that rate is 8 um; the solver measures below 0.1 um.
 _HOLD_CREEP = 5.0e-6
+# Largest reported payload speed [m/s] relative to the fingers during the hold. The poses do not
+# move, so the reported velocity must not either; held grips report below 1 um/s.
+_HOLD_SPEED = 1.0e-4
 # Largest slip [m] while closing and lifting: the soft contact settles by a fraction of a millimetre.
 _LIFT_SLIP = 1.0e-3
 
@@ -288,6 +296,7 @@ class TestGripperHold(unittest.TestCase):
         lifted = scene.slip()
         heights = scene.payload_height()
         scene.advance(seconds)
+        self.hold_velocity = scene.slip_velocity()
         return scene, lifted - start, scene.slip() - lifted, heights
 
     def _assert_held(self, cases, lift_slip, hold_slip, heights):
@@ -296,6 +305,8 @@ class TestGripperHold(unittest.TestCase):
                 self.assertGreater(heights[world], _HALF + 0.9 * _LIFT, "payload was not lifted")
                 self.assertLess(abs(lift_slip[world, 2]), _LIFT_SLIP)
                 self.assertLess(abs(hold_slip[world, 2]), _HOLD_CREEP)
+                # A payload at rest on its fingers must also report no relative velocity.
+                self.assertLess(np.linalg.norm(self.hold_velocity[world]), _HOLD_SPEED)
 
     def test_firm_and_marginal_grips_hold_still(self):
         """Lift twelve payloads of four shapes and hold them five seconds without creep."""
