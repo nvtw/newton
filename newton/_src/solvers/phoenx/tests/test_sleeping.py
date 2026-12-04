@@ -133,7 +133,7 @@ class TestSleepingWarmstart(unittest.TestCase):
                 wp.launch(
                     _phoenx_clear_quiet_contact_warmstart_kernel,
                     6,
-                    inputs=[bodies, contacts, cc, columns, count, 1],
+                    inputs=[bodies, contacts, cc, columns, count, 1, 0],
                 )
 
             if capture:
@@ -1669,6 +1669,210 @@ class TestSleepingKinematicWake(unittest.TestCase):
                 "the substep solve."
             ),
         )
+
+
+def _make_box_row(*, count: int, mu: float, box_half: float = 0.1) -> newton.ModelBuilder:
+    """A row of touching cubes on a ground plane: one contact island."""
+    mb = newton.ModelBuilder()
+    mb.add_ground_plane()
+    for i in range(count):
+        body = mb.add_body(
+            xform=wp.transform(p=wp.vec3(i * (2.0 * box_half + 1.0e-3), 0.0, box_half), q=wp.quat_identity())
+        )
+        mb.add_shape_box(
+            body,
+            hx=box_half,
+            hy=box_half,
+            hz=box_half,
+            cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=mu),
+        )
+    mb.gravity = wp.vec3(mb.up_vector) * -GRAVITY
+    return mb
+
+
+class _CapturedSteps:
+    """Collide and step one frame per replay of a captured graph."""
+
+    def __init__(self, model: newton.Model, solver, dt: float = 1.0 / 60.0):
+        self.model = model
+        self.solver = solver
+        self.dt = dt
+        self.state_0 = model.state()
+        self.state_1 = model.state()
+        self.control = model.control()
+        self.contacts = model.contacts()
+        self.frame()
+        with wp.ScopedCapture() as capture:
+            self.frame()
+        self.graph = capture.graph
+
+    def frame(self):
+        self.model.collide(self.state_0, self.contacts)
+        self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.dt)
+        self.state_0.assign(self.state_1)
+
+    def run(self, frames: int):
+        for _ in range(frames):
+            wp.capture_launch(self.graph)
+
+
+@unittest.skipUnless(
+    wp.get_preferred_device().is_cuda,
+    "SolverPhoenX sleeping tests run on CUDA only.",
+)
+class TestPerBodySleeping(unittest.TestCase):
+    """``sleeping_granularity="body"`` sleeps the quiet part of one contact island."""
+
+    def test_quiet_part_of_island_sleeps_beside_motion(self) -> None:
+        """A spinning sphere keeps spinning on a row that sleeps under it.
+
+        The sphere rests on the last cube of a frictionless row and spins
+        about the vertical, so it never comes to rest. Island sleeping keeps
+        the whole row awake. Per-body sleeping sleeps every cube: the
+        sphere's contact point does not move on its support, so the
+        support is exact as an immovable body and the sphere neither sinks
+        nor stops.
+        """
+        count = 5
+        awake = {}
+        for granularity in ("island", "body"):
+            mb = _make_box_row(count=count, mu=0.0)
+            sphere = mb.add_body(xform=wp.transform(p=wp.vec3((count - 1) * 0.201, 0.0, 0.25), q=wp.quat_identity()))
+            mb.add_shape_sphere(sphere, radius=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.0))
+            model = mb.finalize()
+            qd = model.body_qd.numpy()
+            qd[sphere, 3:] = (0.0, 0.0, 10.0)
+            model.body_qd.assign(qd)
+            solver = newton.solvers.SolverPhoenX(
+                model,
+                substeps=4,
+                solver_iterations=4,
+                sleeping_velocity_threshold=0.05,
+                sleeping_granularity=granularity,
+            )
+            steps = _CapturedSteps(model, solver)
+            steps.state_0.body_qd.assign(qd)
+            steps.run(30)
+            height = float(steps.state_0.body_q.numpy()[sphere, 2])
+            steps.run(120)
+            flags = _sleep_flags(solver)
+            awake[granularity] = flags
+            sink = height - float(steps.state_0.body_q.numpy()[sphere, 2])
+            self.assertLess(abs(sink), 1.0e-3, f"{granularity}: the sphere moved {sink:.2e} m vertically")
+            spin = float(steps.state_0.body_qd.numpy()[sphere, 5])
+            self.assertGreater(spin, 5.0, f"{granularity}: the sphere stopped spinning ({spin:.2f} rad/s)")
+            self.assertEqual(int(flags[sphere + 1]), 0, f"{granularity}: the spinning sphere fell asleep")
+        self.assertEqual(awake["island"].tolist(), [0] * (count + 2), "island sleeping slept part of a moving island")
+        # Slots 1..count are the cubes; the last one carries the sphere.
+        self.assertEqual(awake["body"][1 : count + 1].tolist(), [1] * count, f"quiet cubes awake: {awake['body']}")
+
+    def test_drop_wakes_touched_region_without_pop(self) -> None:
+        """A cube dropped on a sleeping row wakes the cubes it reaches, none of which sink or jump.
+
+        The row sleeps body by body. The falling cube wakes its target at the
+        end of a step, before the next collision pass, so the target never
+        steps without its ground contact. The far end of the row stays asleep,
+        the dropped cube comes to rest on its target, and two runs are
+        bitwise identical.
+        """
+        count = 5
+        runs = []
+        for _ in range(2):
+            mb = _make_box_row(count=count, mu=0.6)
+            drop = mb.add_body(xform=wp.transform(p=wp.vec3(0.0, 3.0, 0.1), q=wp.quat_identity()))
+            mb.add_shape_box(drop, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.6))
+            model = mb.finalize()
+            solver = newton.solvers.SolverPhoenX(
+                model,
+                substeps=4,
+                solver_iterations=4,
+                sleeping_velocity_threshold=0.05,
+                sleeping_granularity="body",
+            )
+            steps = _CapturedSteps(model, solver)
+            steps.run(90)
+            self.assertEqual(_sleep_flags(solver)[1:].tolist(), [1] * (count + 1), "the scene did not settle")
+            rest = steps.state_0.body_q.numpy()[:count].copy()
+
+            # Release the parked cube 0.3 m above the first cube of the row.
+            q = steps.state_0.body_q.numpy()
+            q[drop, :3] = (0.0, 0.0, 0.6)
+            steps.state_0.body_q.assign(q)
+            qd = np.zeros_like(steps.state_0.body_qd.numpy())
+            qd[drop, 2] = -1.0
+            steps.state_0.body_qd.assign(qd)
+            solver.wake_on_external_input(steps.state_0)
+
+            woke_first_before_impact = False
+            max_rise = 0.0
+            max_sink = 0.0
+            far_slept = True
+            for _ in range(60):
+                steps.run(1)
+                q = steps.state_0.body_q.numpy()
+                flags = _sleep_flags(solver)
+                if q[drop, 2] > 0.31 and flags[1] == 0:
+                    woke_first_before_impact = True
+                dz = q[:count, 2] - rest[:, 2]
+                max_rise = max(max_rise, float(dz.max()))
+                max_sink = max(max_sink, float(-dz.min()))
+                far_slept = far_slept and bool(flags[count] == 1)
+            runs.append(
+                (steps.state_0.body_q.numpy(), steps.state_0.body_qd.numpy(), solver.world.bodies.island_root.numpy())
+            )
+
+            self.assertTrue(woke_first_before_impact, "the target cube was not awake when the falling cube arrived")
+            self.assertTrue(far_slept, "the impact woke the far end of the row")
+            self.assertLess(max_rise, 1.0e-3, f"a row cube jumped by {max_rise * 1000:.2f} mm")
+            self.assertLess(max_sink, 1.0e-3, f"a row cube sank by {max_sink * 1000:.2f} mm")
+            final = steps.state_0.body_q.numpy()
+            self.assertAlmostEqual(
+                float(final[drop, 2]), 0.3, delta=2.0e-3, msg="the dropped cube is not resting on top"
+            )
+            self.assertLess(float(np.abs(steps.state_0.body_qd.numpy()[: count + 1]).max()), 0.05)
+
+        for first, second in zip(runs[0], runs[1], strict=True):
+            np.testing.assert_array_equal(first, second)
+
+    def test_sliding_support_carries_sleeping_load(self) -> None:
+        """A support pushed out from under a sleeping cube drags the cube along.
+
+        Both cubes of a two-cube stack sleep. The bottom cube is then pushed
+        sideways and wakes alone. Its contact point slides under the top
+        cube without pushing into it, so the top cube must still wake: as an
+        immovable body it would stay behind and float.
+        """
+        mb = newton.ModelBuilder()
+        mb.add_ground_plane()
+        cubes = []
+        for z in (0.1, 0.301):
+            body = mb.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, z), q=wp.quat_identity()))
+            mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.6))
+            cubes.append(body)
+        mb.gravity = wp.vec3(mb.up_vector) * -GRAVITY
+        model = mb.finalize()
+        solver = newton.solvers.SolverPhoenX(
+            model,
+            substeps=4,
+            solver_iterations=4,
+            sleeping_velocity_threshold=0.05,
+            sleeping_granularity="body",
+        )
+        steps = _CapturedSteps(model, solver)
+        steps.run(90)
+        self.assertEqual(_sleep_flags(solver)[1:].tolist(), [1, 1], "the stack did not settle")
+        start = steps.state_0.body_q.numpy()[cubes[1], :3].copy()
+
+        qd = np.zeros_like(steps.state_0.body_qd.numpy())
+        qd[cubes[0], 0] = 1.5
+        steps.state_0.body_qd.assign(qd)
+        solver.wake_on_external_input(steps.state_0)
+        steps.run(60)
+
+        q = steps.state_0.body_q.numpy()
+        carried = float(q[cubes[1], 0] - start[0])
+        self.assertGreater(carried, 0.01, f"the top cube stayed behind (moved {carried * 1000:.1f} mm)")
+        self.assertAlmostEqual(float(q[cubes[1], 2]), 0.3, delta=5.0e-3, msg="the top cube left its support")
 
 
 if __name__ == "__main__":

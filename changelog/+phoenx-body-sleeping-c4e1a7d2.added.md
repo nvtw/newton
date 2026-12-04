@@ -1,0 +1,1 @@
+Add ``sleeping_granularity="body"`` to ``SolverPhoenX`` so that the settled part of one large contact island sleeps while the rest of it still moves. Sleepers act as immovable supports and wake before the next collision pass when the contact point of an awake body touching them moves.

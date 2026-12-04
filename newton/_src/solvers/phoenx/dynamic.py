@@ -389,7 +389,10 @@ def _drop_tree(dyn: DynamicsData, owners: wp.array[wp.int32], slot: wp.int32):
 def add_body(dyn: DynamicsData, desc: BodyDesc) -> wp.int32:
     """Add a body; returns its model body index, or ``-1`` when the reserved rows are used up.
 
-    The body is simulated from the next :meth:`~newton.solvers.SolverPhoenX.step` on.
+    The body is simulated from the next :meth:`~newton.solvers.SolverPhoenX.step` on. Rows are
+    handed out in call order, so bodies added by concurrent threads get their rows in an
+    order that varies from run to run; add them from one thread in a fixed order when the
+    simulation must be bitwise reproducible.
     """
     if desc.world < 0 or desc.world >= dyn.world_count:
         return _fail(dyn)
@@ -429,6 +432,7 @@ def add_shape(dyn: DynamicsData, body: wp.int32, desc: ShapeDesc) -> wp.int32:
     """Add a collision shape to ``body``, or a static one for ``-1``; returns its model shape index or ``-1``.
 
     The shape collides from the first collision pass after the next :meth:`~newton.solvers.SolverPhoenX.step`.
+    Rows are handed out in call order, as in :func:`add_body`.
     """
     geo = desc.type
     proto = desc.prototype
