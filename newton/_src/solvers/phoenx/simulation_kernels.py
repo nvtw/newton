@@ -30,11 +30,13 @@ from newton._src.solvers.phoenx.constraints.bilateral_joint import (
 )
 from newton._src.solvers.phoenx.constraints.constraint_cloth_bending import (
     CLOTH_BENDING_TIME_US_OFFSET,
+    cloth_bending_is_owned,
     cloth_bending_iterate_at,
     cloth_bending_prepare_for_iteration_at,
 )
 from newton._src.solvers.phoenx.constraints.constraint_cloth_triangle import (
     CLOTH_TRIANGLE_TIME_US_OFFSET,
+    cloth_triangle_hinge,
     cloth_triangle_iterate_at,
     cloth_triangle_prepare_for_iteration_at,
 )
@@ -2881,13 +2883,37 @@ def _constraints_to_elements_kernel(
         b1 = constraint_get_body1(constraints, tid)
         b2 = constraint_get_body2(constraints, tid)
         b3 = read_int(constraints, _CLOTH_TRIANGLE_OFF_BODY3, tid)
+        # Owned hinges add their opposite vertex across the triangle's edge.
+        e0 = wp.int32(-1)
+        e1 = wp.int32(-1)
+        e2 = wp.int32(-1)
+        for k in range(3):
+            h = cloth_triangle_hinge(constraints, tid, wp.int32(k))
+            if h >= wp.int32(0):
+                o = constraint_get_body1(constraints, h)
+                if o == b1 or o == b2 or o == b3:
+                    o = constraint_get_body2(constraints, h)
+                o = _particle_graph_node(o, particles, num_bodies)
+                if k == 0:
+                    e0 = o
+                elif k == 1:
+                    e1 = o
+                else:
+                    e2 = o
         b1 = _particle_graph_node(b1, particles, num_bodies)
         b2 = _particle_graph_node(b2, particles, num_bodies)
         b3 = _particle_graph_node(b3, particles, num_bodies)
-        elements[tid] = _element_data_compact3(b1, b2, b3)
+        if e0 < wp.int32(0) and e1 < wp.int32(0) and e2 < wp.int32(0):
+            elements[tid] = _element_data_compact3(b1, b2, b3)
+        else:
+            elements[tid] = _element_data_compact8(b1, b2, b3, e0, e1, e2, wp.int32(-1), wp.int32(-1))
         return
     if tid < num_joints + num_cloth_triangles + num_cloth_bending:
         element_family[tid] = wp.int32(3)
+        if cloth_bending_is_owned(constraints, tid):
+            # Solved inside its triangle's row; not a separate colour-graph node.
+            elements[tid] = _element_data_compact4(wp.int32(-1), wp.int32(-1), wp.int32(-1), wp.int32(-1))
+            return
         # Cloth-bending: 4 unified-index particle endpoints. body1 / body2
         # are the opposite vertices; body3 / body4 are the shared edge.
         b1 = constraint_get_body1(constraints, tid)
@@ -3905,6 +3931,26 @@ def _make_singleworld_dispatch_func(
                             idt,
                             sor_boost,
                         )
+                    # Hinges merged into this triangle's row, solved after it.
+                    for k in range(3):
+                        hinge = cloth_triangle_hinge(constraints, cid, wp.int32(k))
+                        if hinge >= wp.int32(0):
+                            if wp.static(is_prepare):
+                                cloth_bending_prepare_for_iteration_at(
+                                    constraints, hinge, bodies, particles, copy_state, num_bodies, parallel_id, idt
+                                )
+                            else:
+                                cloth_bending_iterate_at(
+                                    constraints,
+                                    hinge,
+                                    bodies,
+                                    particles,
+                                    copy_state,
+                                    num_bodies,
+                                    parallel_id,
+                                    idt,
+                                    sor_boost,
+                                )
                     if wp.static(enable_column_timers):
                         constraint_accumulate_time_us(
                             constraints,
@@ -3913,7 +3959,9 @@ def _make_singleworld_dispatch_func(
                             elapsed_us(t0, read_global_timer_ns()),
                         )
                 elif cid < cloth_bend_end:
-                    if wp.static(is_prepare):
+                    if cloth_bending_is_owned(constraints, cid):
+                        pass  # solved inside its triangle's row
+                    elif wp.static(is_prepare):
                         cloth_bending_prepare_for_iteration_at(
                             constraints, cid, bodies, particles, copy_state, num_bodies, parallel_id, idt
                         )

@@ -56,8 +56,11 @@ from newton._src.solvers.phoenx.particle import ParticleContainer
 
 __all__ = [
     "CLOTH_TRIANGLE_DWORDS",
+    "CLOTH_TRIANGLE_HINGE0_OFFSET",
     "ClothTriangleData",
     "cloth_lame_from_youngs_poisson_plane_stress",
+    "cloth_triangle_clear_hinges",
+    "cloth_triangle_hinge",
     "cloth_triangle_iterate_at",
     "cloth_triangle_prepare_for_iteration_at",
     "cloth_triangle_set_alpha_lambda",
@@ -134,6 +137,14 @@ class ClothTriangleData:
     lambda_sum_lambda: wp.float32
     lambda_sum_mu: wp.float32
 
+    #: Cids of up to three bending hinges this row also solves (``-1``
+    #: unused). Merging hinges into an adjacent triangle's row keeps the
+    #: rows' math but needs fewer colours; see
+    #: :meth:`PhoenXWorld._assign_hinges_to_triangles`.
+    hinge0: wp.int32
+    hinge1: wp.int32
+    hinge2: wp.int32
+
     #: Opt-in per-column wall-clock accumulator (microseconds). See
     #: :func:`constraint_accumulate_time_us`.
     time_us: wp.float32
@@ -158,6 +169,10 @@ _OFF_ROTATION = wp.constant(dword_offset_of(ClothTriangleData, "rotation"))
 _OFF_LAMBDA_SUM_LAMBDA = wp.constant(dword_offset_of(ClothTriangleData, "lambda_sum_lambda"))
 _OFF_LAMBDA_SUM_MU = wp.constant(dword_offset_of(ClothTriangleData, "lambda_sum_mu"))
 CLOTH_TRIANGLE_TIME_US_OFFSET = wp.constant(dword_offset_of(ClothTriangleData, "time_us"))
+CLOTH_TRIANGLE_HINGE0_OFFSET = dword_offset_of(ClothTriangleData, "hinge0")
+_OFF_HINGE0 = wp.constant(CLOTH_TRIANGLE_HINGE0_OFFSET)
+_OFF_HINGE1 = wp.constant(dword_offset_of(ClothTriangleData, "hinge1"))
+_OFF_HINGE2 = wp.constant(dword_offset_of(ClothTriangleData, "hinge2"))
 
 _MUL_LAMBDA_SUM_LAMBDA = wp.constant(wp.int32(0))
 _MUL_LAMBDA_SUM_MU = wp.constant(wp.int32(1))
@@ -183,6 +198,24 @@ def _read_lambda_sum_mu(constraints: ConstraintContainer, cid: wp.int32) -> wp.f
 @wp.func
 def _write_lambda_sum_mu(constraints: ConstraintContainer, cid: wp.int32, v: wp.float32):
     constraint_write_multiplier(constraints, _MUL_LAMBDA_SUM_MU, cid, v)
+
+
+@wp.func
+def cloth_triangle_clear_hinges(c: ConstraintContainer, cid: wp.int32):
+    """Mark the row as owning no bending hinges."""
+    write_int(c, _OFF_HINGE0, cid, wp.int32(-1))
+    write_int(c, _OFF_HINGE1, cid, wp.int32(-1))
+    write_int(c, _OFF_HINGE2, cid, wp.int32(-1))
+
+
+@wp.func
+def cloth_triangle_hinge(c: ConstraintContainer, cid: wp.int32, k: wp.int32) -> wp.int32:
+    """Cid of the ``k``-th owned bending hinge of triangle ``cid``, ``-1`` if none."""
+    if k == 0:
+        return read_int(c, _OFF_HINGE0, cid)
+    if k == 1:
+        return read_int(c, _OFF_HINGE1, cid)
+    return read_int(c, _OFF_HINGE2, cid)
 
 
 @wp.func

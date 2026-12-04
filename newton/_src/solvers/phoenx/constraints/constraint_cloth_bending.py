@@ -74,8 +74,10 @@ from newton._src.solvers.phoenx.particle import ParticleContainer
 
 __all__ = [
     "CLOTH_BENDING_DWORDS",
+    "CLOTH_BENDING_OWNER_OFFSET",
     "ClothBendingData",
     "cloth_bending_init_rows_kernel",
+    "cloth_bending_is_owned",
     "cloth_bending_iterate_at",
     "cloth_bending_prepare_for_iteration_at",
     "cloth_bending_set_alpha",
@@ -129,6 +131,10 @@ class ClothBendingData:
 
     #: Opt-in per-column wall-clock accumulator (microseconds). See
     #: :func:`constraint_accumulate_time_us`.
+    #: Cid of the triangle row that solves this hinge, ``-1`` when the
+    #: hinge is its own row.
+    owner: wp.int32
+
     time_us: wp.float32
 
 
@@ -146,6 +152,8 @@ _OFF_INV_MASS_B = wp.constant(dword_offset_of(ClothBendingData, "inv_mass_b"))
 _OFF_INV_MASS_C = wp.constant(dword_offset_of(ClothBendingData, "inv_mass_c"))
 _OFF_INV_MASS_D = wp.constant(dword_offset_of(ClothBendingData, "inv_mass_d"))
 CLOTH_BENDING_TIME_US_OFFSET = wp.constant(dword_offset_of(ClothBendingData, "time_us"))
+CLOTH_BENDING_OWNER_OFFSET = dword_offset_of(ClothBendingData, "owner")
+_OFF_OWNER = wp.constant(CLOTH_BENDING_OWNER_OFFSET)
 
 _MUL_LAMBDA_SUM = wp.constant(wp.int32(0))
 
@@ -160,6 +168,12 @@ def _read_lambda_sum(constraints: ConstraintContainer, cid: wp.int32) -> wp.floa
 @wp.func
 def _write_lambda_sum(constraints: ConstraintContainer, cid: wp.int32, v: wp.float32):
     constraint_write_multiplier(constraints, _MUL_LAMBDA_SUM, cid, v)
+
+
+@wp.func
+def cloth_bending_is_owned(c: ConstraintContainer, cid: wp.int32) -> wp.bool:
+    """True when a triangle row solves this hinge."""
+    return read_int(c, _OFF_OWNER, cid) >= wp.int32(0)
 
 
 @wp.func
@@ -427,6 +441,7 @@ def cloth_bending_init_rows_kernel(
     v2_i = edge_indices[t, 3]
 
     cloth_bending_set_type(constraints, cid)
+    write_int(constraints, _OFF_OWNER, cid, wp.int32(-1))
 
     boundary = (o0 < wp.int32(0)) or (o1 < wp.int32(0))
     if boundary:

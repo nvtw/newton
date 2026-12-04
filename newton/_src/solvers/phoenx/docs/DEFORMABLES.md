@@ -182,6 +182,16 @@ are bounded by the middle column: about 1.8x (cloth 64, tets) to 2.6x
 whole tile of lanes over its incident elements; the PhoenX equivalent is
 cooperative rows, as the joints and contacts already have.
 
+**Scope decision.** PhoenX keeps per-constraint rows (one row per triangle,
+hinge or tet) solved in colour sweeps with XPBD / soft-constraint
+compliance. Particle-block (VBD-style, per-particle Gauss-Newton) rows are
+out of scope for the main line by design. A prototype lives only on the
+experiment branch `phoenx/exp-particle-blocks`; a dual (multiplier) form
+of it turned out inconsistent, because multipliers shared by an element's
+vertices get counted once per vertex, so a consistent version is primal
+and needs an inertial target. It merges only if a head-to-head evidence
+package against the best row-based version convinces.
+
 Kept:
 
 - **Particle-only state helpers in triangle, hinge and Neo-Hookean rows.**
@@ -210,6 +220,20 @@ Kept:
   interleaved repeats: cloth 60.0 -> 52.8 ms/frame (-12%), tet block
   125.3 -> 102.6 ms/frame (-18%); accuracy unchanged within noise
   (Neo-Hookean bar 1.006, ARAP bar 1.036, cloth 1.012, stiff cloth 6.95).
+
+- **Hinges merged into triangle rows.** Hinge rows push a cloth grid from 7
+  colours (triangles alone) to 22, and the per-colour cost is close to fixed
+  (64 x 64 cloth: 14.9 ms/frame without hinges, 53.6 with). Each interior
+  hinge now belongs to an adjacent triangle (at most three per triangle,
+  balanced at populate); that triangle's row solves its own area and strain
+  rows and then its hinges, with unchanged math and multipliers. The row's
+  colour-graph nodes are the triangle plus each hinge's opposite vertex, so
+  12 colours suffice. Not used with mass splitting, whose copy-state slots
+  are per colored row. Three interleaved repeats: 64 x 64 cloth 52.8 ->
+  43.2 ms/frame (-18%), 128 x 128 79.2 -> 59.6 ms/frame (-25%); hanging
+  strip 1.0119 -> 1.0123, half cell 1.0104 -> 1.0071. The owned hinges still
+  occupy colour 0 as no-op rows (one extra colour pass); removing them is a
+  follow-up.
 
 Tried and rejected:
 
