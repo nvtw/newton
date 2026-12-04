@@ -395,6 +395,42 @@ _ISLAND_ROW_GROUPS = 64
 _TEMPORAL_SWEEP_COUPLING_BUDGET = 6.0
 
 
+@wp.kernel(enable_backward=False)
+def _shuffle_color_classes_kernel(
+    class_rank: wp.array[wp.int32], num_classes: wp.int32, build_counter: wp.array[wp.int32]
+):
+    """Draw a fresh deterministic permutation of the colour-class order (one thread)."""
+    state = wp.rand_init(wp.int32(0x5EED), build_counter[0])
+    for i in range(num_classes):
+        class_rank[i] = i
+    for k in range(num_classes - 1):
+        i = num_classes - 1 - k
+        j = wp.randi(state, wp.int32(0), i + wp.int32(1))
+        tmp = class_rank[i]
+        class_rank[i] = class_rank[j]
+        class_rank[j] = tmp
+    build_counter[0] = build_counter[0] + wp.int32(1)
+
+
+@wp.kernel(enable_backward=False)
+def _deformable_color_priorities_kernel(
+    color_class: wp.array[wp.int32],
+    tiebreak: wp.array[wp.int32],
+    class_rank: wp.array[wp.int32],
+    num_classes: wp.int32,
+    begin: wp.int32,
+    random_values: wp.array[wp.int32],
+):
+    """Encode each deformable row's colour-class rank in its colouring priority.
+
+    Each class is an independent set, so a greedy colouring that visits the
+    classes in any order needs at most ``num_classes`` colours.
+    """
+    i = wp.tid()
+    rank = class_rank[color_class[i]]
+    random_values[begin + i] = ((num_classes - rank) << wp.int32(18)) | tiebreak[i]
+
+
 class PhoenXWorld:
     """PhoenX solver driver.
 
@@ -2183,6 +2219,102 @@ class PhoenXWorld:
         )
         self.bodies.has_position_level_writers.fill_(flag)
 
+    def _refresh_deformable_color_order(self) -> None:
+        """Order the partitioner's colouring of the deformable rows.
+
+        Deformable rows have static topology, but the per-frame greedy
+        colouring with random priorities and body-pair warm starts needs
+        about 25% more colours than a good static colouring (cloth grid:
+        27-28 vs 22, tet block: 44-48 vs 36). Every colour costs a grid-wide
+        barrier per sweep, so colour the row conflict graph once on the host
+        (MCS, as ``ModelBuilder.color``) and encode the colour classes in the
+        rows' priorities: the speculative colouring then reproduces that
+        colouring on every build. Rigid rows keep their random priorities.
+        """
+        partitioner = getattr(self, "_partitioner", None)
+        begin = int(self.num_joints)
+        end = int(self._contact_offset)
+        if partitioner is None or end <= begin or self.particles is None:
+            return
+        if not hasattr(partitioner, "set_cold_element_range"):
+            return
+        num_rows = end - begin
+        nodes = self.constraints.data.numpy()[1:9, begin:end].view(np.int32).T.copy()
+        width = np.full(num_rows, 8, dtype=np.int32)
+        tri_end = self.num_cloth_triangles
+        bend_end = tri_end + self.num_cloth_bending
+        tet_end = bend_end + self.num_soft_tetrahedra
+        width[:tri_end] = 3
+        width[tri_end:tet_end] = 4
+        particle = nodes - int(self.num_bodies)
+        inv_mass = self.particles.inverse_mass.numpy()
+        valid = (np.arange(8)[None, :] < width[:, None]) & (particle >= 0) & (particle < inv_mass.shape[0])
+        valid[valid] &= inv_mass[particle[valid]] > 0.0
+        rows = np.broadcast_to(np.arange(num_rows)[:, None], nodes.shape)[valid]
+        keys = particle[valid]
+        order = np.lexsort((rows, keys))
+        rows, keys = rows[order], keys[order]
+        pairs = []
+        for d in range(1, int(np.bincount(keys).max(initial=0))):
+            same = keys[d:] == keys[:-d]
+            pairs.append(np.stack([rows[:-d][same], rows[d:][same]], axis=1))
+        colors = wp.zeros(num_rows, dtype=wp.int32, device="cpu")
+        num_colors = 1
+        if pairs:
+            edges = np.unique(np.concatenate(pairs).astype(np.int64), axis=0)
+            if edges.shape[0] > 0:
+                num_colors = wp.utils.graph_coloring_assign(
+                    wp.array(edges.astype(np.int32), dtype=wp.int32, device="cpu"),
+                    colors,
+                    wp.utils.GraphColoringAlgorithm.MCS,
+                )
+        # Priority bits 18..23 hold the colour class rank, the low bits keep
+        # the random tiebreaker. The class order is reshuffled every build:
+        # a fixed order biases the XPBD splitting in one direction (5% extra
+        # stretch in a hanging tet bar at 8 substeps), a random one does not.
+        top = min(int(num_colors), 63)
+        cls = np.minimum(colors.numpy(), top - 1).astype(np.int32)
+        random_values = partitioner._random_values.numpy()
+        self._deformable_color_class = wp.array(cls, dtype=wp.int32, device=self.device)
+        self._deformable_color_tiebreak = wp.array(
+            (random_values[begin:end] & 0x3FFFF).astype(np.int32), dtype=wp.int32, device=self.device
+        )
+        self._deformable_color_classes = top
+        self._deformable_color_begin = begin
+        if getattr(self, "_deformable_color_counter", None) is None:
+            self._deformable_color_counter = wp.zeros(1, dtype=wp.int32, device=self.device)
+            self._deformable_color_rank = wp.zeros(63, dtype=wp.int32, device=self.device)
+        self._rotate_deformable_color_order()
+        partitioner.set_cold_element_range(begin, end)
+
+    def _rotate_deformable_color_order(self) -> None:
+        """Shuffle the deformable colour-class order for the next colouring build."""
+        if getattr(self, "_deformable_color_class", None) is None:
+            return
+        wp.launch(
+            _shuffle_color_classes_kernel,
+            dim=1,
+            inputs=[
+                self._deformable_color_rank,
+                wp.int32(self._deformable_color_classes),
+                self._deformable_color_counter,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            _deformable_color_priorities_kernel,
+            dim=self._deformable_color_class.shape[0],
+            inputs=[
+                self._deformable_color_class,
+                self._deformable_color_tiebreak,
+                self._deformable_color_rank,
+                wp.int32(self._deformable_color_classes),
+                wp.int32(self._deformable_color_begin),
+            ],
+            outputs=[self._partitioner._random_values],
+            device=self.device,
+        )
+
     def populate_cloth_triangles_from_model(
         self,
         model: Model,
@@ -2238,6 +2370,7 @@ class PhoenXWorld:
         # Bump the active-constraint count so the partitioner sees the
         # cloth-triangle suffix from the very first step.
         self._num_active_constraints.fill_(self._contact_offset)
+        self._refresh_deformable_color_order()
 
     def populate_cloth_bending_from_model(
         self,
@@ -2291,6 +2424,7 @@ class PhoenXWorld:
             device=self.device,
         )
         self._num_active_constraints.fill_(self._contact_offset)
+        self._refresh_deformable_color_order()
 
     def populate_soft_tetrahedra_from_model(
         self,
@@ -2398,6 +2532,7 @@ class PhoenXWorld:
             )
             self._soft_tet_uses_neohookean = False
         self._num_active_constraints.fill_(self._contact_offset)
+        self._refresh_deformable_color_order()
 
     def populate_soft_hexahedra_from_arrays(
         self,
@@ -2502,6 +2637,7 @@ class PhoenXWorld:
             device=self.device,
         )
         self._num_active_constraints.fill_(self._contact_offset)
+        self._refresh_deformable_color_order()
 
     def setup_official_deformable_contacts(self, model: Model, pipeline: CollisionPipeline) -> None:
         """Bind Newton's standard soft-contact buffers to PhoenX.
@@ -4260,6 +4396,7 @@ class PhoenXWorld:
                 inputs=[self.bodies, wp.int32(self.num_bodies), self._max_body_speed],
                 device=self.device,
             )
+        self._rotate_deformable_color_order()
         wp.launch(
             _constraints_to_elements_kernel,
             dim=self._constraint_capacity,

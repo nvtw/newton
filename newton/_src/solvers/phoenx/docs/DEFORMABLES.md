@@ -129,13 +129,36 @@ Kernel split for the cloth: 72% iterate sweeps, 9% relax sweep, 5%
 prepare, 3% fused tail, 5% per-frame coloring (`speculative_*`), 2%
 particle predict.
 
+Colour counts by colouring strategy (CPU study, `wp.utils` colourers and
+Python DSatur on the same graphs):
+
+| Mesh | Rows per vertex (max) | PhoenX random greedy | MCS | DSatur | Particle colouring (VBD-style) |
+| --- | --- | --- | --- | --- | --- |
+| Cloth 64 x 64 | 18 | 27 | 22 | 21 | 4 |
+| Tet block | 32 | 44 | 36 | 34 | 4-5 |
+
+Particle colouring (one block row per particle, VBD-style) would cut the
+colour steps 5-9x, and the per-colour-step cost is already close to VBD's
+(about 28 us vs 32 us), so it is the lever for the remaining 4-8x gap. It
+does not fit the shared colouring today: partitioner elements hold at most
+8 nodes (`vec8i`), while a particle row must own its whole 1-ring plus
+hinge opposites (18-32 particles) to be race-free, and contact rows on
+neighbouring particles would conflict with it. It needs variable-length
+element node lists in the partitioner. VBD's block solve is also not more
+robust: it diverged on the stiff strip where XPBD only stretched.
+
 ncu on one iterate sweep (one-launch persistent kernel, 48 blocks x 256
 threads): 255 registers, 2 warps per scheduler resident, 4% of cycles
 issue, and 78% of stall cycles are warps waiting at the CTA barrier of the
 grid-wide colour barrier. Each colour runs about 900 rows on 12288 lanes
 and then waits for the slowest row. The row itself is slow because the
 kernel spills: one sweep moves 424k local-load and 286k local-store sectors
-next to 760k global-load sectors, about 20 spill sectors per row.
+next to 760k global-load sectors, about 20 spill sectors per row. ptxas
+on the cached cloth iterate kernel: 255 registers, 736-byte stack frame,
+978 bytes spill stores and 904 bytes spill loads per thread. Every row
+family is inlined into the one dispatch function, so the deformable path
+pays for the register pressure of the contact and joint paths it shares
+colours with; splitting the dispatch is the next step.
 
 Kept:
 
@@ -145,6 +168,26 @@ Kept:
   synchronization branch. Using the particle helpers (as the ARAP tet row
   already did) takes the 64 x 64 cloth from 67.0 to 60.5 ms/frame (-10%,
   two interleaved repeats) with bitwise-identical results.
+
+- **Static colouring order for deformable rows.** Deformable rows have
+  static topology, but the per-frame speculative colouring with random
+  priorities and body-pair warm starts needs 27-28 colours on the cloth and
+  44-48 on the tet block. The warm-start key (two smallest node ids) is not
+  unique for triangles and hinges, so seeded colours keep failing
+  validation and get patched greedily. Now the world colours the deformable
+  row conflict graph once on the host (MCS, as `ModelBuilder.color`), the
+  partitioner skips warm-start seeding for those rows
+  (`set_cold_element_range`), and the colour class becomes the high bits of
+  each row's priority: 22 colours on the cloth, 36 on the tet block, stable
+  every frame. A fixed class order biased the XPBD splitting (Neo-Hookean
+  bar 1.008 -> 1.056 at 8 substeps, independent of iterations, vanishing at
+  32 substeps); alternating sweep direction made it worse (ARAP bar 1.098)
+  and a cyclic class shift only halved it, but a random class permutation
+  per build restores the random colouring's accuracy. Any class order keeps
+  the colour count, because every class is an independent set. Three
+  interleaved repeats: cloth 60.0 -> 52.8 ms/frame (-12%), tet block
+  125.3 -> 102.6 ms/frame (-18%); accuracy unchanged within noise
+  (Neo-Hookean bar 1.006, ARAP bar 1.036, cloth 1.012, stiff cloth 6.95).
 
 Tried and rejected:
 

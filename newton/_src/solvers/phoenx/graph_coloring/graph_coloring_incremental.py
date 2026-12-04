@@ -554,6 +554,10 @@ class IncrementalContactPartitioner:
         # so the schedule is graph-capture safe.
         self._warm_start_invalidate_counter: wp.array[wp.int32] = wp.zeros(1, dtype=wp.int32, device=device)
         self._warm_start_invalidate_period: int = 0
+        # Elements ``[begin, end)`` skip warm-start seeding; see
+        # :meth:`set_cold_element_range`.
+        self._cold_element_begin: int = 0
+        self._cold_element_end: int = 0
         self._warm_start_skip_color_start_plus_one: wp.array[wp.int32] = wp.zeros(1, dtype=wp.int32, device=device)
         self._warm_start_skip_color_end_plus_one: wp.array[wp.int32] = wp.zeros(1, dtype=wp.int32, device=device)
         self._warm_start_rotate_skip_width: int = 0
@@ -1051,6 +1055,8 @@ class IncrementalContactPartitioner:
                     self._warm_start_skip_color_start_plus_one,
                     self._warm_start_skip_color_end_plus_one,
                     wp.int32(self._ws_body_bits),
+                    wp.int32(self._cold_element_begin),
+                    wp.int32(self._cold_element_end),
                 ],
                 device=self._overflow_flag.device,
             )
@@ -1460,6 +1466,19 @@ class IncrementalContactPartitioner:
         if period < 0:
             raise ValueError(f"period must be >= 0 (got {period})")
         self._warm_start_invalidate_period = int(period)
+
+    def set_cold_element_range(self, begin: int, end: int) -> None:
+        """Colour elements ``[begin, end)`` from their priorities on every
+        ``build_csr`` instead of seeding them from the warm-start cache.
+
+        Meant for rows with static topology whose priorities encode a
+        precomputed colouring (deformable rows); the body-pair cache key
+        is not unique for them, so seeding would degrade that colouring.
+        """
+        if begin < 0 or end < begin:
+            raise ValueError(f"invalid cold element range [{begin}, {end})")
+        self._cold_element_begin = int(begin)
+        self._cold_element_end = int(end)
 
     def set_capture_while_greedy(self, enabled: bool) -> None:
         """Use ``wp.capture_while(num_remaining, ...)`` instead of the
