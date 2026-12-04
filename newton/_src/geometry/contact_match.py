@@ -21,6 +21,11 @@ from .active_prefix_sort import ACTIVE_DISPATCH_MIN_ITEMS, active_prefix_sort_le
 from .contact_reduction_global import encode_oct
 from .contact_sort import SORT_KEY_SENTINEL
 from .sdf_planar_recovery import MeshRecoveryData, empty_mesh_recovery, pair_was_recovered
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 MATCH_NOT_FOUND = wp.constant(wp.int32(-1))
 """Sentinel: no matching key found in last frame's contacts."""

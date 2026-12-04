@@ -245,7 +245,9 @@ class Example:
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
             **cp_kwargs,
-            deterministic=self.deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN
+            if self.deterministic
+            else wp.DeterministicMode.NOT_GUARANTEED,
         )
 
         # Create solver based on user choice

@@ -3,43 +3,21 @@
 
 from typing import TYPE_CHECKING
 
-# Import all viewer classes (they handle missing dependencies at instantiation time)
-from ._src.viewer import (
-    Layer,
-    Picking,
-    ViewerBase,
-    ViewerFile,
-    ViewerGL,
-    ViewerNull,
-    ViewerRerun,
-    ViewerRTX,
-    ViewerUSD,
-    ViewerViser,
-)
+from ._src import viewer as _viewer
 
 if TYPE_CHECKING:
-    from ._src.viewer.viewer_optix import ViewerOptix
+    from ._src.viewer import *  # noqa: F403
 
-__all__ = [
-    "Layer",
-    "Picking",
-    "ViewerBase",
-    "ViewerFile",
-    "ViewerGL",
-    "ViewerNull",
-    "ViewerOptix",
-    "ViewerRTX",
-    "ViewerRerun",
-    "ViewerUSD",
-    "ViewerViser",
-]
+__all__ = [*_viewer.__all__]  # noqa: PLE0604
 
 
 def __getattr__(name: str):
-    # The OptiX backend initializes Warp on import, so load it only when requested.
-    if name == "ViewerOptix":
-        from ._src.viewer.viewer_optix import ViewerOptix  # noqa: PLC0415
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    value = getattr(_viewer, name)
+    globals()[name] = value
+    return value
 
-        globals()[name] = ViewerOptix
-        return ViewerOptix
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -18,7 +18,7 @@ from .kernels import update_shape_xforms
 from .optix_recording import LiveMp4Recorder
 from .picking import Picking
 from .viewer import _DEFAULT_LAYER_ID, Layer, ViewerBase
-from .viewer_gui import ViewerGui
+from .gui.viewer_gui import ViewerGui
 
 try:
     from warp_optix.pathtracing import PathTracingViewerBackend as _PathTracingViewerBackend
