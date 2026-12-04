@@ -678,5 +678,29 @@ class TestDynamicBodies(unittest.TestCase):
         self.assertEqual(int(solver.dynamics.error_count.numpy()[0]), 0)
 
 
+@unittest.skipUnless(wp.is_cuda_available(), "runtime creation tests require CUDA graph capture")
+class TestDeviceSpawnDeterminism(unittest.TestCase):
+    def test_suzanne_flood_is_bitwise_reproducible(self):
+        # The flood throws monkeys from a device kernel. Spawning from parallel threads handed
+        # out body rows in thread order, so two identical runs diverged within 100 frames.
+        import newton.viewer  # noqa: PLC0415
+        from newton.examples.phoenx.example_phoenx_suzanne_flood import Example  # noqa: PLC0415
+
+        def run():
+            args = Example.create_parser().parse_args(["--procedural", "--max-bodies", "160"])
+            example = Example(newton.viewer.ViewerNull(), args)
+            for _ in range(150):
+                example.step()
+            count = int(example.contacts.rigid_contact_count.numpy()[0])
+            return example.state_0.body_q.numpy(), count, example.live_bodies()
+
+        q_a, contacts_a, live_a = run()
+        q_b, contacts_b, live_b = run()
+        self.assertEqual(live_a, 160)
+        self.assertGreater(contacts_a, 0)
+        self.assertEqual((live_a, contacts_a), (live_b, contacts_b))
+        np.testing.assert_array_equal(q_a, q_b)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -230,46 +230,47 @@ def _spawn_kernel(
 ):
     """Throw up to ``budget`` monkeys from spots whose last monkey has flown clear.
 
-    ``counters`` holds ``[frame, spawned this frame, total spawned]``.
+    ``counters`` holds ``[frame, spawned this frame, total spawned]``. One thread visits the
+    spots in a fixed order: device-side :func:`phoenx.add_body` hands out rows in call order,
+    so a serial loop keeps the spawned set and its body rows deterministic.
     """
-    tid = wp.tid()
     n = directions.shape[0]
     frame = counters[0]
-    spot = (tid + frame * 17) % n
-    direction = directions[spot]
-    start = origin + direction * radius
-    last = spot_body[spot]
-    if last >= 0 and phoenx.is_body_active(dyn, last):
-        if wp.length(wp.transform_get_translation(body_q[last]) - start) < LAUNCH_CLEARANCE:
-            return
-    if wp.atomic_add(counters, 1, 1) >= budget:
-        return
-    if wp.atomic_add(counters, 2, 1) >= cap:
-        return
-    rng = wp.rand_init(4321, frame * n + spot)
-    axis = wp.normalize(wp.vec3(wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0)))
-    speed = wp.randf(rng, SPEED_MIN, SPEED_MAX)
-    spin = wp.vec3(wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0))
-    body_desc = phoenx.BodyDesc()
-    body_desc.pose = wp.transform(start, wp.quat_from_axis_angle(axis, wp.randf(rng, 0.0, 6.28)))
-    body_desc.velocity = wp.spatial_vector(direction * speed, spin)
-    body_desc.mass = SUZANNE_MASS
-    body_desc.inertia = inertia
-    body = phoenx.add_body(dyn, body_desc)
-    if body < 0:
-        return
-    shape = phoenx.ShapeDesc()
-    shape.type = int(newton.GeoType.MESH)
-    shape.transform = wp.transform_identity()
-    shape.scale = wp.vec3(1.0)
-    shape.gap = CONTACT_GAP
-    shape.mu = FRICTION
-    shape.collision_group = 1
-    shape.flags = int(newton.ShapeFlags.COLLIDE_SHAPES)
-    shape.prototype = prototype
-    phoenx.add_shape(dyn, body, shape)
-    spot_body[spot] = body
-    wp.atomic_add(alive, 0, 1)
+    for i in range(n):
+        spot = (i + frame * 17) % n
+        direction = directions[spot]
+        start = origin + direction * radius
+        last = spot_body[spot]
+        clear = True
+        if last >= 0 and phoenx.is_body_active(dyn, last):
+            if wp.length(wp.transform_get_translation(body_q[last]) - start) < LAUNCH_CLEARANCE:
+                clear = False
+        if clear and counters[1] < budget and counters[2] < cap:
+            counters[1] = counters[1] + 1
+            counters[2] = counters[2] + 1
+            rng = wp.rand_init(4321, frame * n + spot)
+            axis = wp.normalize(wp.vec3(wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0)))
+            speed = wp.randf(rng, SPEED_MIN, SPEED_MAX)
+            spin = wp.vec3(wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0))
+            body_desc = phoenx.BodyDesc()
+            body_desc.pose = wp.transform(start, wp.quat_from_axis_angle(axis, wp.randf(rng, 0.0, 6.28)))
+            body_desc.velocity = wp.spatial_vector(direction * speed, spin)
+            body_desc.mass = SUZANNE_MASS
+            body_desc.inertia = inertia
+            body = phoenx.add_body(dyn, body_desc)
+            if body >= 0:
+                shape = phoenx.ShapeDesc()
+                shape.type = int(newton.GeoType.MESH)
+                shape.transform = wp.transform_identity()
+                shape.scale = wp.vec3(1.0)
+                shape.gap = CONTACT_GAP
+                shape.mu = FRICTION
+                shape.collision_group = 1
+                shape.flags = int(newton.ShapeFlags.COLLIDE_SHAPES)
+                shape.prototype = prototype
+                phoenx.add_shape(dyn, body, shape)
+                spot_body[spot] = body
+                alive[0] = alive[0] + 1
 
 
 @wp.kernel
@@ -390,7 +391,7 @@ class Example:
     def simulate(self):
         wp.launch(
             _spawn_kernel,
-            dim=self.spots,
+            dim=1,
             inputs=[
                 self.dyn,
                 self.state_0.body_q,
