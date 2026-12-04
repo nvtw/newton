@@ -116,6 +116,7 @@ class TestContactPatchFriction(unittest.TestCase):
         np.testing.assert_array_equal(previous[3:], np.full((2, 3), -7.0, dtype=np.float32))
 
     def test_warmstart_follows_matches_when_columns_reorder(self) -> None:
+        """A fresh collision pass finds each patch's previous impulse through its contact matches."""
         device = require_cuda_graph_capture("PhoenX contact-patch tests")
         scratch = IngestScratch(4, 2, device=device)
         scratch.pair_source_idx.assign(np.array([0, 1], dtype=np.int32))
@@ -124,28 +125,25 @@ class TestContactPatchFriction(unittest.TestCase):
         scratch.num_contact_columns.assign(np.array([2], dtype=np.int32))
         matches = wp.array([1, -1, 0, -1], dtype=wp.int32, device=device)
         previous_contact_to_cid = wp.array([10, 11, -1, -1], dtype=wp.int32, device=device)
-        reuse = wp.array([1], dtype=wp.int32, device=device)
         patch = contact_patch_friction_zeros(2, device=device)
         patch.prev_impulse_world.assign(np.array([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float32))
-
-        with wp.ScopedCapture(device=device) as capture:
-            gather_contact_patch_warmstart(
-                patch,
-                scratch,
-                matches,
-                previous_contact_to_cid,
-                reuse,
-                10,
-                wp.array([GeoType.BOX, GeoType.BOX], dtype=wp.int32, device=device),
-                enable_body_pair_grouping=False,
-                device=device,
-            )
-        wp.capture_launch(capture.graph)
-
-        np.testing.assert_array_equal(
-            patch.impulse_world.numpy(),
-            np.array([[2.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32),
-        )
+        # Generation changed (0): follow the matches. Generation reused (1): contacts keep their indices.
+        for reuse_flag, expected in ((0, [[2.0, 0.0, 0.0], [1.0, 0.0, 0.0]]), (1, [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])):
+            reuse = wp.array([reuse_flag], dtype=wp.int32, device=device)
+            with wp.ScopedCapture(device=device) as capture:
+                gather_contact_patch_warmstart(
+                    patch,
+                    scratch,
+                    matches,
+                    previous_contact_to_cid,
+                    reuse,
+                    10,
+                    wp.array([GeoType.BOX, GeoType.BOX], dtype=wp.int32, device=device),
+                    enable_body_pair_grouping=False,
+                    device=device,
+                )
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(patch.impulse_world.numpy(), np.array(expected, dtype=np.float32))
 
     def test_patch_box_rests_on_plane_under_graph_capture(self) -> None:
         require_cuda_graph_capture("PhoenX contact-patch tests")
@@ -170,6 +168,37 @@ class TestContactPatchFriction(unittest.TestCase):
         self.assertAlmostEqual(float(scene.body_position(body)[2]), 0.5, delta=0.03)
         self.assertLess(abs(float(scene.body_velocity(body)[2])), 0.05)
         self.assertLess(abs(float(scene.body_velocity(body)[0])), 0.05)
+
+    def test_patch_torsion_stops_a_spinning_box(self) -> None:
+        """Torsional friction about the patch normal stops a box spinning on a plane, as point friction does.
+
+        A cube of half extent ``a`` on its four corner contacts resists spin about the normal
+        with the moment ``mu m g sqrt(2) a``, so a spin ``w0`` stops after
+        ``w0 * (2/3 m a^2) / (mu m g sqrt(2) a)``, 0.096 s here. A patch that collapses its
+        points into one central tangent row would let the box spin on.
+        """
+        require_cuda_graph_capture("PhoenX contact-patch tests")
+        spins = {}
+        for model in ("point", "patch"):
+            scene = _PhoenXScene(substeps=10, solver_iterations=3, velocity_iterations=1, contact_friction_model=model)
+            scene.add_ground_plane()
+            body = scene.add_box(position=(0.0, 0.0, 0.5), half_extents=(0.5, 0.5, 0.5))
+            scene.finalize()
+            qd = scene.state.body_qd.numpy()
+            qd[body, 3:6] = (0.0, 0.0, 2.0)
+            scene.state.body_qd.assign(qd)
+            spin = []
+            for _ in range(30):
+                scene.step()
+                spin.append(float(scene.bodies.angular_velocity.numpy()[body + 1][2]))
+            spins[model] = np.asarray(spin)
+        for model, spin in spins.items():
+            with self.subTest(friction=model):
+                self.assertLess(abs(spin[-1]), 1.0e-3)
+        # Both stop within the analytic time; the patch spins down as fast as the points.
+        frames_point = int(np.argmax(np.abs(spins["point"]) < 1.0e-2))
+        frames_patch = int(np.argmax(np.abs(spins["patch"]) < 1.0e-2))
+        self.assertLessEqual(abs(frames_patch - frames_point), 2)
 
     def test_raw_mesh_contacts_retain_point_friction(self) -> None:
         require_cuda_graph_capture("PhoenX contact-patch tests")

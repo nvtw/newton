@@ -1,0 +1,1 @@
+Fix `SolverPhoenX` patch friction losing its warm start whenever contacts are collided again, and give patch contacts torsional friction about their normal so held and resting bodies no longer spin and creep.
