@@ -16,6 +16,7 @@ import warp as wp
 
 import newton
 import newton.utils
+from newton._src.solvers.phoenx.benchmarks.quality import make_robot_validate
 from newton._src.solvers.phoenx.benchmarks.runner import SceneHandle, _gpu_used_bytes
 from newton._src.solvers.phoenx.benchmarks.scenarios.reference_solvers import REFERENCE_SOLVERS, make_reference_solver
 from newton.examples.robot.example_robot_dr_legs_phoenx import (
@@ -69,6 +70,7 @@ def build(
     step_layout: str = "multi_world",
     prepare_refresh_stride: int | str = "auto",
     joint_mode: str = "maximal_direct",
+    mujoco_cone: str = "pyramidal",
 ) -> SceneHandle:
     """Build a DR-Legs-on-ground PhoenX scene."""
     if solver_name != "phoenx" and solver_name not in REFERENCE_SOLVERS:
@@ -93,6 +95,9 @@ def build(
     # and MuJoCo maps them to solref, so authored springs would give each solver
     # a different scene.
     dr_legs.default_shape_cfg.mu = 0.75
+    # No speculative contact gap: every solver of this scene solves the same touching
+    # Newton contacts.
+    dr_legs.rigid_gap = 0.0
 
     # Pinned like example_robot_dr_legs_phoenx: newer revisions renamed the USD prims.
     asset_path = newton.utils.download_asset("disneyresearch", ref="261cd1f429619d8ef4f546bd788ab9dea906b5e1")
@@ -122,7 +127,8 @@ def build(
 
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.replicate(dr_legs, num_worlds)
-    # Default (rigid) ground material, like the robot above.
+    # Default (rigid) ground material and no gap, like the robot above.
+    builder.rigid_gap = 0.0
     builder.add_ground_plane()
 
     model = builder.finalize()
@@ -138,7 +144,9 @@ def build(
         )
         solver_steps, step_dt = 1, frame_dt
     else:
-        solver = make_reference_solver(model, solver_name, solver_iterations, njmax=300, nconmax=64)
+        solver = make_reference_solver(
+            model, solver_name, solver_iterations, njmax=300, nconmax=64, mujoco_cone=mujoco_cone
+        )
         solver_steps, step_dt = substeps, frame_dt / substeps
     state_1 = model.state()
 
@@ -190,5 +198,6 @@ def build(
         substeps=substeps,
         solver_iterations=solver_iterations,
         simulate_one_frame=simulate_one_frame,
+        validate=make_robot_validate(model, lambda: state_0, fall_height=0.12),
         setup_bytes=setup_bytes,
     )

@@ -113,6 +113,8 @@ class TestColoredContactRows(unittest.TestCase):
         )
         scene.add_ground_plane()
         scene.add_box((0.0, 0.0, 0.48), (0.5, 0.5, 0.5), mass=10.0)
+        # Ground rows are solved per body in canonical order; the box pair is packed.
+        scene.add_box((0.0, 0.0, 1.47), (0.5, 0.5, 0.5), mass=10.0)
         scene.finalize()
         scene.step()
 
@@ -234,6 +236,84 @@ class TestColoredContactRows(unittest.TestCase):
         # of accumulated divergence after 120 PGS steps.
         np.testing.assert_allclose(packed_position, canonical_position, rtol=1.0e-4, atol=1.5e-5)
         np.testing.assert_allclose(packed_velocity, canonical_velocity, rtol=1.0e-4, atol=3.2e-5)
+
+    def test_packed_headers_keep_static_contacts_on_full_mass(self) -> None:
+        """Packed layouts leave ground rows to the body's full-mass sweep.
+
+        Under mass splitting, contacts against static bodies are solved per
+        body on its full mass in canonical row order. Packed headers and rows
+        must neither re-solve those rows by color nor rebase them after
+        integration with split masses or the packed tangent-mobility layout.
+        A lone box touches only the ground, so every row is static-owned and
+        all three layouts must agree bit for bit through the relax phase.
+        """
+
+        def run(*, headers: bool, rows: bool) -> tuple[np.ndarray, np.ndarray]:
+            scene = _PhoenXScene(
+                fps=120,
+                substeps=4,
+                solver_iterations=4,
+                velocity_iterations=1,
+                step_layout="single_world",
+                mass_splitting=True,
+                colored_contact_headers=headers,
+                colored_contact_rows=rows,
+                max_colored_partitions=8,
+                mass_splitting_batch_size=1,
+            )
+            scene.add_ground_plane()
+            # Tilted slightly so the rows carry torque and friction.
+            scene.add_box((0.0, 0.0, 0.205), (0.4, 0.25, 0.2), orientation=(0.01, 0.0, 0.0, 0.99995))
+            scene.finalize()
+            self.assertTrue(scene.world._separate_static_contacts)
+            for _ in range(20):
+                scene.step()
+            if rows:
+                self.assertEqual(int(scene.world._contact_row_total.numpy()[0]), 0)
+            return scene.bodies.position.numpy(), scene.bodies.velocity.numpy()
+
+        canonical_position, canonical_velocity = run(headers=False, rows=False)
+        self.assertGreater(float(np.abs(canonical_velocity).max()), 1.0e-6)
+        for rows in (False, True):
+            position, velocity = run(headers=True, rows=rows)
+            np.testing.assert_array_equal(position, canonical_position)
+            np.testing.assert_array_equal(velocity, canonical_velocity)
+
+    def test_recording_impulses_keeps_packed_rows_in_color_order(self) -> None:
+        """Reading contact impulses each substep must not change packed dynamics.
+
+        Recording scatters the color-ordered rows to canonical rows after every
+        substep. The packed headers must keep indexing the gathered rows until
+        the last substep, or later substeps solve other columns' rows.
+        """
+
+        def run(*, record: bool) -> tuple[np.ndarray, np.ndarray]:
+            scene = _PhoenXScene(
+                fps=120,
+                substeps=4,
+                solver_iterations=4,
+                velocity_iterations=1,
+                step_layout="single_world",
+                mass_splitting=True,
+                colored_contact_headers=True,
+                colored_contact_rows=True,
+                max_colored_partitions=8,
+                mass_splitting_batch_size=1,
+            )
+            scene.add_ground_plane()
+            for i in range(3):
+                scene.add_box((0.03 * (i % 2), 0.0, 0.2 + 0.4 * i), (0.4, 0.25, 0.2))
+            scene.finalize()
+            scene.world._set_record_contact_impulses(record)
+            for _ in range(10):
+                scene.step()
+            self.assertGreater(int(scene.world._contact_row_total.numpy()[0]), 0)
+            return scene.bodies.position.numpy(), scene.bodies.velocity.numpy()
+
+        position, velocity = run(record=False)
+        recorded_position, recorded_velocity = run(record=True)
+        np.testing.assert_array_equal(recorded_position, position)
+        np.testing.assert_array_equal(recorded_velocity, velocity)
 
     def test_arbitrary_contact_counts_round_trip_in_graph(self) -> None:
         """Interleaved columns with 1, 7, and 13 contacts have no row cap."""

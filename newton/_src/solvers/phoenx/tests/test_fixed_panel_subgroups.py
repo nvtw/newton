@@ -4,10 +4,13 @@
 """Check compact mechanism solves against independent dense references."""
 
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.phoenx.articulations import fixed_pattern_llt
 from newton._src.solvers.phoenx.articulations.fixed_pattern_llt import FixedPatternPanelLLT
 
 
@@ -91,16 +94,21 @@ class TestFixedPanelSubgroups(unittest.TestCase):
             with self.subTest(width=width):
                 self._check_batch(width, (3, width - 1, width, width + 1, 2 * width + 3))
 
-    def _multi_panel_errors(self, width, dimensions, chain):
-        """Return the warp and tile solves' worst (backward, forward) errors over random right-hand sides."""
+    def _multi_panel_errors(self, width, dimensions, chain, streamed):
+        """Return the warp and tile solves' worst (backward, forward) errors over random right-hand sides.
+
+        ``streamed`` selects the streamed 16-wide warp solve, which fleets past
+        one wave of dense one-warp blocks take, over the dense warp solve.
+        """
         rng = np.random.default_rng(width + len(dimensions))
         starts = np.concatenate(([0], np.cumsum(dimensions))).astype(np.int32)
         permutation = np.concatenate([rng.permutation(d) for d in dimensions]).astype(np.int32)
         # A chain of bodies leaves panels outside the band structurally absent.
         rows = tuple(frozenset((r, r + 1) if chain else (0, 1)) for r in range(starts[-1]))
-        solver = FixedPatternPanelLLT(dimensions, starts, permutation, rows, block_size=width, device="cuda:0")
+        with mock.patch.object(fixed_pattern_llt, "_one_warp_blocks_fit_one_wave", return_value=not streamed):
+            solver = FixedPatternPanelLLT(dimensions, starts, permutation, rows, block_size=width, device="cuda:0")
         multi_panel = [m for m, d in enumerate(dimensions) if d > width]
-        warp_mechanisms = solver._sparse_warp_solve_mechanism if width == 16 else solver._warp_solve_mechanism
+        warp_mechanisms = solver._sparse_warp_solve_mechanism if streamed else solver._warp_solve_mechanism
         np.testing.assert_array_equal(np.sort(warp_mechanisms.numpy()), multi_panel)
         tables = solver.panel_index.numpy()
         offsets = solver.panel_table_offset.numpy()
@@ -160,15 +168,17 @@ class TestFixedPanelSubgroups(unittest.TestCase):
     def test_warp_multi_panel_solves(self):
         """Multi-panel mechanisms solve on one warp as accurately as the tile solve."""
         cases = (
-            (16, (17, 40, 54, 66, 81, 96, 128), False),
-            (16, (20, 47, 64, 99, 112), True),
-            (32, (33, 64, 75, 128), False),
-            (32, (40, 96, 127), True),
+            (16, (17, 40, 54, 66, 81, 96, 128), False, False),
+            (16, (17, 40, 54, 66, 81, 96, 128), False, True),
+            (16, (20, 47, 64, 99, 112), True, False),
+            (16, (20, 47, 64, 99, 112), True, True),
+            (32, (33, 64, 75, 128), False, False),
+            (32, (40, 96, 127), True, False),
         )
-        for width, dimensions, chain in cases:
-            with self.subTest(width=width, chain=chain):
+        for width, dimensions, chain, streamed in cases:
+            with self.subTest(width=width, chain=chain, streamed=streamed):
                 (warp_backward, warp_forward), (tile_backward, tile_forward) = self._multi_panel_errors(
-                    width, dimensions, chain
+                    width, dimensions, chain, streamed
                 )
                 # Both are backward stable far below float32 epsilon (about
                 # 1e-9 here); forward errors of these ill-conditioned factors
@@ -176,6 +186,19 @@ class TestFixedPanelSubgroups(unittest.TestCase):
                 self.assertLess(warp_backward, 1.0e-8)
                 self.assertLess(tile_backward, 1.0e-8)
                 self.assertLess(warp_forward, 2.0 * tile_forward)
+
+
+class TestOneWarpWave(unittest.TestCase):
+    def test_one_wave_capacity(self):
+        """One-warp kernels stay selected while one block per mechanism is resident at once."""
+        # 48 SMs with 100 KiB of shared memory each, like an RTX 3080 Laptop.
+        device = SimpleNamespace(sm_count=48, max_shared_memory_per_block=99 * 1024)
+        fits = fixed_pattern_llt._one_warp_blocks_fit_one_wave
+        self.assertTrue(fits(16 * 48, device))
+        self.assertFalse(fits(16 * 48 + 1, device))
+        # 36 staged 16-wide panels (39168 bytes) leave room for two blocks per SM.
+        self.assertTrue(fits(2 * 48, device, 39168))
+        self.assertFalse(fits(2 * 48 + 1, device, 39168))
 
 
 if __name__ == "__main__":

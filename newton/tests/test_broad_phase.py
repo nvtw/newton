@@ -11,6 +11,7 @@ import warp as wp
 
 from newton import NewtonWarning
 from newton._src.geometry import broad_phase_nxn
+from newton._src.geometry.broad_phase_common import write_pair
 from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base
 from newton._src.geometry.flags import ShapeFlags
 from newton.geometry import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseSAP
@@ -171,7 +172,39 @@ def _test_nxn_pair_indices(indices: wp.array[int], sizes: wp.array[int], pairs: 
     pairs[tid] = wp.vec2i(row, col)
 
 
+@wp.kernel(enable_backward=False, module="unique")
+def _write_divergent_pairs_kernel(
+    flags: wp.array[wp.int32], pairs: wp.array[wp.vec2i], pair_count: wp.array[int], max_pairs: int
+):
+    tid = wp.tid()
+    # Some lanes write once, some twice, some not at all, in varying warp patterns.
+    for repeat in range(flags[tid]):
+        write_pair(wp.vec2i(tid, repeat), pairs, pair_count, max_pairs)
+
+
 class TestBroadPhase(unittest.TestCase):
+    def test_write_pair_from_divergent_lanes(self):
+        """Pairs written by any subset of a warp's lanes take distinct slots; overflow is counted."""
+        rng = np.random.default_rng(5)
+        flags = rng.integers(0, 3, 40_001).astype(np.int32)
+        flags[:2000] = (np.arange(2000) % 7 == 0).astype(np.int32)
+        written = {(i, r) for i in range(len(flags)) for r in range(flags[i])}
+        for device in get_test_devices():
+            for capacity in (len(written), len(written) // 2):
+                with self.subTest(device=device, capacity=capacity):
+                    pairs = wp.full(capacity, wp.vec2i(-1, -1), dtype=wp.vec2i, device=device)
+                    pair_count = wp.zeros(1, dtype=int, device=device)
+                    wp.launch(
+                        _write_divergent_pairs_kernel,
+                        dim=len(flags),
+                        inputs=[wp.array(flags, dtype=wp.int32, device=device), pairs, pair_count, capacity],
+                        device=device,
+                    )
+                    self.assertEqual(int(pair_count.numpy()[0]), len(written))
+                    stored = [tuple(pair) for pair in pairs.numpy()]
+                    self.assertEqual(len(set(stored)), capacity)
+                    self.assertTrue(set(stored) <= written)
+
     def test_nxn_pair_index_boundaries(self):
         """Map row boundaries exactly through the largest int32 single-world pair count."""
         rng = np.random.default_rng(42)

@@ -349,10 +349,101 @@ def _side_world_contact_point(
 # ---------------------------------------------------------------------------
 
 
+@wp.func
+def _rebase_contact_rows(
+    cc: ContactContainer,
+    bodies: BodyContainer,
+    b1: wp.int32,
+    b2: wp.int32,
+    first: wp.int32,
+    count: wp.int32,
+    factor1: wp.float32,
+    factor2: wp.float32,
+    tangent_mobility: wp.bool,
+    lane: wp.int32,
+    rows_per_column: wp.int32,
+    rebase_levers: wp.bool,
+    advance_gap: wp.bool,
+    idt: wp.float32,
+):
+    """Rebase one column's rows ``[first, first + count)``; see :func:`rebase_ordinary_contact_relax_kernel`."""
+    shift1 = bodies.position_prev_substep[b1] - bodies.position[b1]
+    shift2 = bodies.position_prev_substep[b2] - bodies.position[b2]
+    if advance_gap and cc.gap.shape[0] > 0:
+        # Substep rotation of each body; its translation is ``-shift``.
+        rotation1 = body_load_orientation(bodies, b1) * wp.quat_inverse(bodies.orientation_prev_substep[b1])
+        rotation2 = body_load_orientation(bodies, b2) * wp.quat_inverse(bodies.orientation_prev_substep[b2])
+        bias_rate, _mass_coeff, _impulse_coeff = cc_soft_coefficients(cc, idt)
+        for k in range(first + lane, first + count, rows_per_column):
+            r1 = cc_get_r0(cc, k)
+            r2 = cc_get_r1(cc, k)
+            moved1 = wp.quat_rotate(rotation1, r1) - r1 - shift1
+            moved2 = wp.quat_rotate(rotation2, r2) - r2 - shift2
+            gap = cc.gap[k] + wp.dot(moved2 - moved1, cc_get_normal(cc, k))
+            cc.gap[k] = gap
+            cc_set_bias(cc, k, contact_normal_bias(gap, idt, bias_rate, cc.length_scale))
+    if not rebase_levers:
+        return
+    inverse_mass1 = bodies.inverse_mass[b1] * factor1
+    inverse_mass2 = bodies.inverse_mass[b2] * factor2
+    inverse_inertia1 = mat33_from_sym6(bodies.inverse_inertia_world[b1]) * factor1
+    inverse_inertia2 = mat33_from_sym6(bodies.inverse_inertia_world[b2]) * factor2
+    # The common impulse point follows the bodies' translation weighted like their witnesses,
+    # see :func:`contact_point_weight`.
+    weight1 = contact_point_weight(bodies, b1, b2)
+    point_shift = -(weight1 * shift1 + (wp.float32(1.0) - weight1) * shift2)
+    # Rebase rows independently; no impulse or body velocity is modified.
+    for k in range(first + lane, first + count, rows_per_column):
+        # The row's groups load and store whole; the biases keep their values.
+        masses = cc_get_derived_group(cc, CC_GROUP_MASSES, k)
+        tangent_terms = cc_get_derived_group(cc, CC_GROUP_TANGENT_TERMS, k)
+        lever0 = cc_get_derived_group(cc, CC_GROUP_LEVER0, k)
+        lever1 = cc_get_derived_group(cc, CC_GROUP_LEVER1, k)
+        r1 = wp.vec3f(lever0[1], lever0[2], lever0[3]) + shift1 + point_shift
+        r2 = wp.vec3f(lever1[0], lever1[1], lever1[2]) + shift2 + point_shift
+        normal, tangent1 = cc_get_frame(cc, k)
+        tangent2 = wp.cross(normal, tangent1)
+        eff_n = effective_mass_scalar(normal, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2)
+        tangent_response1 = contact_mobility_scalar(
+            tangent1, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2
+        )
+        tangent_response2 = contact_mobility_scalar(
+            tangent2, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2
+        )
+        if not tangent_mobility:
+            # Ordinary columns and reduced-coordinate consumers retain
+            # reciprocal effective masses; packed rigid PGS uses mobility.
+            tangent_response1 = wp.float32(1.0) / tangent_response1 if tangent_response1 > 0.0 else 0.0
+            tangent_response2 = wp.float32(1.0) / tangent_response2 if tangent_response2 > 0.0 else 0.0
+        cc_set_derived_group(cc, CC_GROUP_MASSES, k, wp.vec4f(eff_n, tangent_response1, tangent_response2, masses[3]))
+        rn1 = wp.cross(r1, normal)
+        rn2 = wp.cross(r2, normal)
+        rt11 = wp.cross(r1, tangent1)
+        rt12 = wp.cross(r2, tangent1)
+        rt21 = wp.cross(r1, tangent2)
+        rt22 = wp.cross(r2, tangent2)
+        response_t11 = inverse_inertia1 * rt11
+        response_t12 = inverse_inertia2 * rt12
+        response_t21 = inverse_inertia1 * rt21
+        response_t22 = inverse_inertia2 * rt22
+        mobility_nt1 = wp.dot(rn1, response_t11) + wp.dot(rn2, response_t12)
+        mobility_nt2 = wp.dot(rn1, response_t21) + wp.dot(rn2, response_t22)
+        mobility_t1t2 = wp.dot(rt11, response_t21) + wp.dot(rt12, response_t22)
+        cc_set_derived_group(
+            cc, CC_GROUP_TANGENT_TERMS, k, wp.vec4f(tangent_terms[0], tangent_terms[1], mobility_nt1, mobility_nt2)
+        )
+        cc_set_derived_group(cc, CC_GROUP_LEVER0, k, wp.vec4f(mobility_t1t2, r1[0], r1[1], r1[2]))
+        pd_eff_soft = lever1[3]
+        if pd_eff_soft > wp.float32(0.0) and eff_n > wp.float32(0.0):
+            pd_eff_soft = wp.float32(1.0) / (wp.float32(1.0) / eff_n + cc_get_pd_gamma(cc, k))
+        cc_set_derived_group(cc, CC_GROUP_LEVER1, k, wp.vec4f(r2[0], r2[1], r2[2], pd_eff_soft))
+
+
 @wp.kernel(enable_backward=False)
 def rebase_ordinary_contact_relax_kernel(
     columns: ContactColumnContainer,
     cc: ContactContainer,
+    static_cc: ContactContainer,
     bodies: BodyContainer,
     column_count: wp.array[wp.int32],
     mass_splitting: wp.bool,
@@ -373,6 +464,9 @@ def rebase_ordinary_contact_relax_kernel(
     the material points at the impulse point and refreshes its normal bias, so a
     following substep that reuses the prepared rows neither admits an approach
     that was already spent nor keeps pushing out a resolved penetration.
+
+    Static-owned columns keep their rows in canonical order in ``static_cc``,
+    in the layout of their body's full-mass sweep.
     """
     first_column, lane = wp.tid()
     for cid in range(first_column, column_count[0], column_stride):
@@ -385,87 +479,26 @@ def rebase_ordinary_contact_relax_kernel(
             continue
         b1 = contact_get_body1(columns, cid)
         b2 = contact_get_body2(columns, cid)
-        shift1 = bodies.position_prev_substep[b1] - bodies.position[b1]
-        shift2 = bodies.position_prev_substep[b2] - bodies.position[b2]
-        first = contact_get_contact_first(columns, cid)
         count = contact_get_contact_count(columns, cid)
-        if advance_gap and cc.gap.shape[0] > 0:
-            # Substep rotation of each body; its translation is ``-shift``.
-            rotation1 = body_load_orientation(bodies, b1) * wp.quat_inverse(bodies.orientation_prev_substep[b1])
-            rotation2 = body_load_orientation(bodies, b2) * wp.quat_inverse(bodies.orientation_prev_substep[b2])
-            bias_rate, _mass_coeff, _impulse_coeff = cc_soft_coefficients(cc, idt)
-            for k in range(first + lane, first + count, rows_per_column):
-                r1 = cc_get_r0(cc, k)
-                r2 = cc_get_r1(cc, k)
-                moved1 = wp.quat_rotate(rotation1, r1) - r1 - shift1
-                moved2 = wp.quat_rotate(rotation2, r2) - r2 - shift2
-                gap = cc.gap[k] + wp.dot(moved2 - moved1, cc_get_normal(cc, k))
-                cc.gap[k] = gap
-                cc_set_bias(cc, k, contact_normal_bias(gap, idt, bias_rate, cc.length_scale))
-        if not rebase_levers:
+        if columns.static_owner[owner_cid] >= wp.int32(0):
+            # The body's sweep solves these rows on its full mass.
+            first = contact_get_contact_first(columns, cid)
+            if packed_headers:
+                first = contact_get_original_contact_first(columns, cid)
+            _rebase_contact_rows(
+                static_cc, bodies, b1, b2, first, count, wp.float32(1.0), wp.float32(1.0), wp.bool(False),
+                lane, rows_per_column, rebase_levers, advance_gap, idt,
+            )  # fmt: skip
             continue
         factor1 = wp.float32(1.0)
         factor2 = wp.float32(1.0)
         if mass_splitting:
             factor1 = wp.float32(contact_get_count1(columns, cid))
             factor2 = wp.float32(contact_get_count2(columns, cid))
-        inverse_mass1 = bodies.inverse_mass[b1] * factor1
-        inverse_mass2 = bodies.inverse_mass[b2] * factor2
-        inverse_inertia1 = mat33_from_sym6(bodies.inverse_inertia_world[b1]) * factor1
-        inverse_inertia2 = mat33_from_sym6(bodies.inverse_inertia_world[b2]) * factor2
-        # The common impulse point follows the bodies' translation weighted like their witnesses,
-        # see :func:`contact_point_weight`.
-        weight1 = contact_point_weight(bodies, b1, b2)
-        point_shift = -(weight1 * shift1 + (wp.float32(1.0) - weight1) * shift2)
-        # Rebase rows independently; no impulse or body velocity is modified.
-        for k in range(first + lane, first + count, rows_per_column):
-            # The row's groups load and store whole; the biases keep their values.
-            masses = cc_get_derived_group(cc, CC_GROUP_MASSES, k)
-            tangent_terms = cc_get_derived_group(cc, CC_GROUP_TANGENT_TERMS, k)
-            lever0 = cc_get_derived_group(cc, CC_GROUP_LEVER0, k)
-            lever1 = cc_get_derived_group(cc, CC_GROUP_LEVER1, k)
-            r1 = wp.vec3f(lever0[1], lever0[2], lever0[3]) + shift1 + point_shift
-            r2 = wp.vec3f(lever1[0], lever1[1], lever1[2]) + shift2 + point_shift
-            normal, tangent1 = cc_get_frame(cc, k)
-            tangent2 = wp.cross(normal, tangent1)
-            eff_n = effective_mass_scalar(
-                normal, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2
-            )
-            tangent_response1 = contact_mobility_scalar(
-                tangent1, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2
-            )
-            tangent_response2 = contact_mobility_scalar(
-                tangent2, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2
-            )
-            if not packed_headers:
-                # Ordinary columns and reduced-coordinate consumers retain
-                # reciprocal effective masses; packed rigid PGS uses mobility.
-                tangent_response1 = wp.float32(1.0) / tangent_response1 if tangent_response1 > 0.0 else 0.0
-                tangent_response2 = wp.float32(1.0) / tangent_response2 if tangent_response2 > 0.0 else 0.0
-            cc_set_derived_group(
-                cc, CC_GROUP_MASSES, k, wp.vec4f(eff_n, tangent_response1, tangent_response2, masses[3])
-            )
-            rn1 = wp.cross(r1, normal)
-            rn2 = wp.cross(r2, normal)
-            rt11 = wp.cross(r1, tangent1)
-            rt12 = wp.cross(r2, tangent1)
-            rt21 = wp.cross(r1, tangent2)
-            rt22 = wp.cross(r2, tangent2)
-            response_t11 = inverse_inertia1 * rt11
-            response_t12 = inverse_inertia2 * rt12
-            response_t21 = inverse_inertia1 * rt21
-            response_t22 = inverse_inertia2 * rt22
-            mobility_nt1 = wp.dot(rn1, response_t11) + wp.dot(rn2, response_t12)
-            mobility_nt2 = wp.dot(rn1, response_t21) + wp.dot(rn2, response_t22)
-            mobility_t1t2 = wp.dot(rt11, response_t21) + wp.dot(rt12, response_t22)
-            cc_set_derived_group(
-                cc, CC_GROUP_TANGENT_TERMS, k, wp.vec4f(tangent_terms[0], tangent_terms[1], mobility_nt1, mobility_nt2)
-            )
-            cc_set_derived_group(cc, CC_GROUP_LEVER0, k, wp.vec4f(mobility_t1t2, r1[0], r1[1], r1[2]))
-            pd_eff_soft = lever1[3]
-            if pd_eff_soft > wp.float32(0.0) and eff_n > wp.float32(0.0):
-                pd_eff_soft = wp.float32(1.0) / (wp.float32(1.0) / eff_n + cc_get_pd_gamma(cc, k))
-            cc_set_derived_group(cc, CC_GROUP_LEVER1, k, wp.vec4f(r2[0], r2[1], r2[2], pd_eff_soft))
+        _rebase_contact_rows(
+            cc, bodies, b1, b2, contact_get_contact_first(columns, cid), count, factor1, factor2, packed_headers,
+            lane, rows_per_column, rebase_levers, advance_gap, idt,
+        )  # fmt: skip
 
 
 def _make_contact_prepare_for_iteration_at(

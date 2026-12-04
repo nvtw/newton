@@ -276,6 +276,88 @@ exactly the same shape as Dylan's nightly harness plus what the ASV
 - **`h1_flat`**: headless clone of `newton.examples.robot_h1`.
   Taller humanoid, similar setup.
 
+- **`anymal_rl`** and **`dr_legs`**: the PhoenX Anymal RL environment's model
+  holding its default pose, and the DR Legs open-loop walking animation
+  (loop-closing joints).
+
+The robot scenarios hand `SceneHandle.validate` a
+[`quality.make_robot_validate`](quality.py) callback: root heights, fallen
+fraction, root uprightness and travel, ground penetration from a private
+collision pass, and the loop-closure error of joints outside every
+articulation. It reads Newton state only, so every solver is judged by the
+same numbers, and `run_one` calls it after the timed region.
+
+## Fair comparison: PhoenX vs MuJoCo Warp vs Steel (2026-12-04)
+
+Equal problem: Newton contacts for every solver, `rigid_gap = 0`, the default
+(rigid) shape material, joint limits on, 4 substeps x 8 iterations, the same
+PD targets and gains (MuJoCo position actuators get `kp = ke`, `kv = kd`).
+Each solver runs its best mode that passes the quality check. Throughput is
+world steps/s after a 1 s settle (8 warmup + 64 measured frames, graph
+replay, solo GPU, RTX PRO 6000 Blackwell). The peak is the best power-of-two
+count up to 32768; within 2 % of the best, the lower count wins. Quality
+comes from 1024 worlds over 5 s, sampled every simulated second.
+
+| Scene | Solver (mode) | Peak | Steps/s | Root z [m] | Fallen | Max pen. [mm] | Loop err. [mm] |
+|---|---|---|---|---|---|---|---|
+| G1 | PhoenX reduced | 32768 (still rising) | 1.50M | 0.791 | 0 | 1.0 (1.9 worst) | |
+| G1 | MuJoCo elliptic | 16384 | 1.02M | 0.791 | 0 | 0.6 (0.7) | |
+| G1 | Steel serial | 16384 | 0.58M | 0.792 | 0 | 0.4 (0.6) | |
+| H1 | PhoenX reduced | 32768 (still rising) | 3.40M | 0.095 | all | 0.7 (2.0) | |
+| H1 | MuJoCo pyramidal | 16384 | 2.55M | 0.095 | all | 0.4 (2.6) | |
+| H1 | Steel serial | 16384 | 1.37M | 0.096 | all | 0.3 (0.3) | |
+| Anymal | PhoenX reduced | 8192 | 5.93M | 0.518 | 0 | 1.8 | |
+| Anymal | MuJoCo elliptic | 16384 | 3.78M | 0.518 | 0 | 1.2 | |
+| Anymal | Steel serial | 16384 | 1.53M | 0.520 | 0 | 0.2 | |
+| DR Legs | PhoenX reduced | 16384 | 0.28M | 0.047 | all, ~2 s | 3.5 (10.9) | 0.14 (3.1) |
+| DR Legs | PhoenX maximal_direct | 2048 | 0.19M | 0.243 | 0 | 0.7 (1.2) | 0.00 |
+| DR Legs | MuJoCo pyramidal | 8192 | 1.17M | 0.042 | all, ~3 s | 0.3 (2.5) | 0.97 (1.8) |
+| DR Legs | Steel serial | 16384 | 0.063M | 0.075 | 81 %, ~3 s | 16.9 (29.0) | 2.3 (7.1) |
+
+Steel colored is 2-3x slower than Steel serial on every scene and rejects DR
+Legs' loop closures; MuJoCo pyramidal fails the quality check on G1 (falls,
+root z 0.37 m) and Anymal (sinks about 2 cm/s, root z 0.43 m after 5 s),
+because its soft pyramidal friction rows let the feet creep. Without a policy
+H1 falls over in about 1 s in every solver, so H1 compares only falling and
+lying contact.
+
+Verdict at equal quality: PhoenX is faster on G1 (1.47x MuJoCo, 2.6x Steel,
+and still rising), H1 (1.33x MuJoCo) and Anymal (1.57x MuJoCo elliptic; 1.17x
+even against MuJoCo pyramidal at 5.07M, which fails the check). PhoenX loses
+DR Legs: MuJoCo is 4.2x faster than PhoenX reduced, and both fall over in the
+open-loop walk (PhoenX reduced at 2 s, MuJoCo at 3 s; with 8 substeps PhoenX
+reduced also lasts 3 s). More MuJoCo iterations (32) or substeps (8) don't
+keep it up. Only PhoenX `maximal_direct` keeps DR Legs walking, at 0.19M
+steps/s. Three reduced-coordinate solvers agree on the fall, so treat that
+as a model difference rather than better physics.
+
+Why PhoenX loses DR Legs (nsys, 8192 worlds, 160 captured substeps): PhoenX
+reduced spends 7.4 ms of GPU time per substep, against 1.57 ms for MuJoCo. 72 %
+of it goes to the loop closures: `_assemble_reduced_loop_tree_columns_kernel`
+(1.64 ms per launch, two per substep, 44 %) and
+`_solve_reduced_loop_trees_direct_kernel` (0.51 ms, four per substep, 28 %).
+Contacts, factorization and integration together take about 1.3 ms per
+substep, below MuJoCo's whole step, in which the loop rows
+(`_equality_connect`) cost 0.22 ms. PhoenX `maximal_direct` spends 11 ms per
+substep, mostly in the direct joint-equality solve (grouped right-hand-side
+solve 22 %, streamed factor 15 %, matrix assembly 12 %).
+
+Not equalised: MuJoCo `iterations` are Newton steps with a line search (up to
+50 steps, early exit per world at `tolerance`), PhoenX iterations are fixed
+PGS sweeps without a line search plus one velocity iteration, and Steel
+serial solves contact rows in generalized coordinates (`"immediate"`), an
+exact Gauss-Seidel, not a shortcut. MuJoCo contacts stay soft at its default
+`solref`. PhoenX keeps about 1-2 mm of resting penetration where Steel keeps
+0.2 mm.
+
+Changes that made the setup equal: Anymal and DR Legs used the default 0.1 m
+contact gap, now 0. Anymal kept its authored contact springs, which MuJoCo
+maps to `solref`, and now uses the default material. The PhoenX Anymal path
+timed the environment's observation and reward kernels, and now runs the same
+physics loop as the reference solvers. The reference solvers' collision
+pipeline is now sized with PhoenX's tight contact capacity instead of Newton's
+default.
+
 To add a scene, drop a new module under `scenarios/` that exposes a
 `build(num_worlds, solver_name, substeps, solver_iterations)`
 returning a `runner.SceneHandle`, then register it in

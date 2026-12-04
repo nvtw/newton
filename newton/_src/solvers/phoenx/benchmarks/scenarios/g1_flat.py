@@ -17,10 +17,12 @@ import warp as wp
 import newton
 import newton.utils
 from newton import JointTargetMode
+from newton._src.solvers.phoenx.benchmarks.quality import make_robot_validate
 from newton._src.solvers.phoenx.benchmarks.runner import (
     SceneHandle,
     _gpu_used_bytes,
 )
+from newton._src.solvers.phoenx.benchmarks.scenarios.reference_solvers import REFERENCE_SOLVERS, make_reference_solver
 
 
 def build(
@@ -34,13 +36,16 @@ def build(
     step_layout: str = "multi_world",
     prepare_refresh_stride: int | str = "auto",
     asset: str = "usd_with_hands",
+    mujoco_cone: str = "elliptic",
 ) -> SceneHandle:
     """Build a G1-on-ground scene with ``num_worlds`` replicated
     humanoids driven by ``solver_name`` ('phoenx', 'mujoco', 'steel' or
     'steel_colored').
 
     ``asset`` selects the 29-DOF G1 with hands from USD (``"usd_with_hands"``) or
-    the handless MJCF model the RL environments train (``"mjcf_29dof"``)."""
+    the handless MJCF model the RL environments train (``"mjcf_29dof"``). ``mujoco_cone``
+    selects MuJoCo's friction cone: ``"elliptic"`` (with ``impratio=100``, as in the
+    G1 example) or ``"pyramidal"``."""
     mem_before = _gpu_used_bytes()
 
     g1 = newton.ModelBuilder()
@@ -113,32 +118,15 @@ def build(
         )
         outer_steps = substeps
         call_dt = frame_dt / substeps
-    elif solver_name == "mujoco":
-        solver = newton.solvers.SolverMuJoCo(
+    elif solver_name in REFERENCE_SOLVERS:
+        # One reference-solver step per substep, like PhoenX above.
+        solver = make_reference_solver(
             model,
-            use_mujoco_cpu=False,
-            # The Newton contacts every solver of this scene receives.
-            use_mujoco_contacts=False,
-            solver="newton",
-            integrator="implicitfast",
+            solver_name,
+            solver_iterations,
             njmax=300,
             nconmax=150,
-            cone="elliptic",
-            impratio=100,
-            iterations=solver_iterations,
-            ls_iterations=50,
-        )
-        outer_steps = substeps
-        call_dt = frame_dt / substeps
-    elif solver_name in ("steel", "steel_colored"):
-        # Same outer loop as the others: one SolverSteel step per substep.
-        solver = newton.solvers.SolverSteel(
-            model,
-            solve_mode="colored" if solver_name == "steel_colored" else "serial",
-            articulated_contact_response="propagation" if solver_name == "steel_colored" else "immediate",
-            iterations=solver_iterations,
-            # PhoenX enforces joint limits; Steel must solve the same scene.
-            enable_joint_limits=True,
+            mujoco_cone=mujoco_cone,
         )
         outer_steps = substeps
         call_dt = frame_dt / substeps
@@ -180,5 +168,6 @@ def build(
         substeps=substeps,
         solver_iterations=solver_iterations,
         simulate_one_frame=simulate_one_frame,
+        validate=make_robot_validate(model, lambda: box["state_0"], fall_height=0.4),
         setup_bytes=setup_bytes,
     )

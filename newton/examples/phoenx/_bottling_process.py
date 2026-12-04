@@ -31,7 +31,7 @@ _MACHINES = "/Plant/Process/Machines/L1"
 _INLET_PLATE = "/Plant/Line/IFM/Modules/IFM_A/Colliders/DeadPlates/InletPlate"
 # m/s, carries the plant's rated output in single file at the admission pitch.
 _BELT_SPEED = BOTTLES_PER_MINUTE / 60.0 * SINGLE_FILE_PITCH
-_GUIDE_WIDTH = 0.08  # m, at the working faces of the driven bottle guides.
+_GUIDE_WIDTH = 0.08  # m, at the working faces of the single-file guides.
 _POOL_MAT = "/Plant/Blockout/Pool/mattop"
 _WET_END_MAT = "/Plant/Blockout/WetEnd/mattop"
 _WET_END_RAIL = "/Plant/Blockout/WetEnd/rail_green"
@@ -393,7 +393,12 @@ def add_filling_transport(scene, path, *, motor_off, layout=None, inlet_speed=No
     deck_width = guide_width + 0.02
     # Guide the bottle near its centre of mass and leave the heel free as it
     # rolls over the curved sections. The source straight guides start 80 mm
-    # above the deck.
+    # above the deck. Like the source's UHMW rails, the guides stand still.
+    # A queue pressed into a slower conveyor zigzags between them, so each
+    # bottle loads its guide with a share of the line pressure; guides moving
+    # with the belt would add their friction on that load to the pressure
+    # bottle by bottle and grow it exponentially along the queue, until the
+    # file squeezed bottles out upwards.
     guide_base, guide_top = np.array([0.0, 0.0, 0.07]), np.array([0.0, 0.0, 0.098])
     section = 0
     zones = []
@@ -434,12 +439,9 @@ def add_filling_transport(scene, path, *, motor_off, layout=None, inlet_speed=No
                 bottom = edge + guide_base
                 top = edge + guide_top
                 vertices, indices = _strip(top, bottom) if side < 0 else _strip(bottom, top)
-                rail = newton.Mesh(vertices, indices, compute_inertia=False, enable_surface_velocity=not motor_off)
+                rail = newton.Mesh(vertices, indices, compute_inertia=False)
                 rail_label = f"{label}/Guide_{'left' if side > 0 else 'right'}"
                 builder.add_shape_mesh(-1, mesh=rail, cfg=rail_cfg, label=rail_label + "/collision")
-                if not motor_off:
-                    scene.belts.append((rail, velocity, rail_label))
-                    zone.append(rail_label)
     if layout is None:
         return
     outlet = path[-1]

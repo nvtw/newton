@@ -228,11 +228,13 @@ class TestRigidFrictionAnchors(unittest.TestCase):
         matches = wp.array([1, 0, -1, -1, -1, -1, -1, -1], dtype=wp.int32, device=model.device)
         valid_ids = wp.zeros(8, dtype=wp.int32, device=model.device)
         no_reuse = wp.zeros(1, dtype=wp.int32, device=model.device)
+        no_overflow = wp.zeros(1, dtype=wp.int32, device=model.device)
+        world_overflow = wp.zeros(1, dtype=wp.bool, device=model.device)
         with wp.ScopedCapture(device=model.device) as capture:
             wp.launch(
                 _contact_scatter_colored_rows_kernel,
                 dim=2,
-                inputs=[ordered, canonical, world._contact_cols, slots, perm, slots, count],
+                inputs=[ordered, canonical, world._contact_cols, slots, perm, slots, count, True],
                 device=model.device,
             )
             contact_container_copy_current_to_prev(canonical, count, device=model.device)
@@ -252,8 +254,10 @@ class TestRigidFrictionAnchors(unittest.TestCase):
                     world._active_contact_views(),
                     0,
                     1,
+                    no_overflow,
                     valid_ids,
                     canonical,
+                    world_overflow,
                 ],
                 device=model.device,
             )

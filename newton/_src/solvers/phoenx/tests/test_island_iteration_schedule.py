@@ -10,6 +10,7 @@ import warp as wp
 import newton
 from newton._src.solvers.phoenx.islands.iteration_schedule import (
     _MERGED_THREADS,
+    _count_island_column,
     _count_small_island_steps,
     _index_colors,
     _key_island_order,
@@ -34,7 +35,70 @@ def _split_block_barriers(state: wp.array[wp.int32], steps: wp.array2d[wp.int32]
         _sync_island_warps()
 
 
+def _make_census_kernel(cuda_output=None):
+    # A distinct closure constant gives each build its own module.
+    build = 0 if cuda_output is None else 1
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def census(
+        keys: wp.array[int],
+        colors: wp.array[int],
+        sizes: wp.array[int],
+        first_color: wp.array[int],
+        last_color: wp.array[int],
+    ):
+        slot = wp.tid()
+        key = keys[slot]
+        if key >= 0 * wp.static(build):
+            _count_island_column(sizes, first_color, last_color, key, colors[slot])
+
+    census.module.options["cuda_output"] = cuda_output
+    return census
+
+
 class TestIslandIterationSchedule(unittest.TestCase):
+    def test_island_census_matches_per_column_atomics(self):
+        """Warp-shared census atomics give each island's exact size and color span.
+
+        A PTX build for an older architecture checks the per-lane path of GPUs below sm_80.
+        """
+        if not wp.is_cuda_available():
+            self.skipTest("CUDA required")
+        device = wp.get_device("cuda:0")
+        rng = np.random.default_rng(3)
+        count, islands = 50_000, 37
+        # Mostly one island, as in a merged bed, plus shuffled keys, inactive lanes and
+        # colors that do not grow with the slot.
+        keys = np.where(rng.random(count) < 0.8, 5, rng.integers(-1, islands, count)).astype(np.int32)
+        colors = rng.integers(0, 19, count).astype(np.int32)
+        active = keys >= 0
+        expected_first = np.full(islands, 2147483647)
+        expected_last = np.full(islands, -1)
+        np.minimum.at(expected_first, keys[active], colors[active])
+        np.maximum.at(expected_last, keys[active], colors[active])
+        arrays = [wp.array(a, dtype=int, device=device) for a in (keys, colors)]
+        archs = []
+        ptx_target_arch = wp.config.ptx_target_arch
+        try:
+            for cuda_output in (None, "ptx"):
+                wp.config.ptx_target_arch = 75 if cuda_output == "ptx" else ptx_target_arch
+                kernel = _make_census_kernel(cuda_output)
+                archs.append(kernel.module._get_compile_arch(device))
+                with self.subTest(arch=archs[-1]):
+                    sizes = wp.zeros(islands, dtype=int, device=device)
+                    first = wp.full(islands, 2147483647, dtype=int, device=device)
+                    last = wp.full(islands, -1, dtype=int, device=device)
+                    with wp.ScopedCapture(device=device) as capture:
+                        wp.launch(kernel, dim=count, inputs=[*arrays, sizes, first, last], device=device)
+                    wp.capture_launch(capture.graph)
+                    np.testing.assert_array_equal(sizes.numpy(), np.bincount(keys[active], minlength=islands))
+                    np.testing.assert_array_equal(first.numpy(), expected_first)
+                    np.testing.assert_array_equal(last.numpy(), expected_last)
+        finally:
+            wp.config.ptx_target_arch = ptx_target_arch
+        # The sm_75 build takes the per-lane path; on sm_80 and newer the first takes the shared one.
+        self.assertLess(archs[1], 80)
+
     def test_color_index_covers_the_entire_island(self):
         """Index every live slot with its color and the end of that color's run."""
         device = "cpu"

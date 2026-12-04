@@ -8,7 +8,9 @@ import unittest
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.phoenx.articulations.reduced_contact_block import _fallback_world_block_dim
+from newton._src.solvers.phoenx.benchmarks.quality import make_robot_validate
 from newton._src.solvers.phoenx.benchmarks.runner import SceneHandle, run_one
 from newton._src.solvers.phoenx.benchmarks.scenarios.feather_pgs_common import _validate_simulation_state
 
@@ -101,6 +103,41 @@ class TestPhoenXBenchmarkValidation(unittest.TestCase):
 
         self.assertEqual(events, ["simulate", "simulate", "simulate", "validate"])
         self.assertEqual(result["validation_marker"], 1)
+
+    def test_robot_validate_measures_quality_from_state(self):
+        """Report root heights, falls, ground penetration and loop-closure error."""
+        radius = 0.1
+        robot = newton.ModelBuilder()
+        robot.rigid_gap = 0.0
+        root = robot.add_link(xform=wp.transform((0.0, 0.0, radius - 0.004), wp.quat_identity()))
+        robot.add_shape_sphere(root, radius=radius)
+        leg = robot.add_link(xform=wp.transform((0.5, 0.0, 1.0), wp.quat_identity()))
+        tree = [
+            robot.add_joint_free(root),
+            robot.add_joint_revolute(root, leg, parent_xform=wp.transform((0.5, 0.0, 0.0), wp.quat_identity())),
+        ]
+        robot.add_articulation(tree)
+        # A loop closure whose two frames sit 0.02 m apart.
+        robot.add_joint_ball(
+            root,
+            leg,
+            parent_xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform((-0.52, 0.0, 0.0), wp.quat_identity()),
+        )
+        builder = newton.ModelBuilder()
+        builder.replicate(robot, 2)
+        builder.rigid_gap = 0.0
+        builder.add_ground_plane()
+        model = builder.finalize()
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+        metrics = make_robot_validate(model, lambda: state, fall_height=0.2)()
+
+        self.assertAlmostEqual(metrics["root_z_mean"], radius - 0.004, places=5)
+        self.assertEqual(metrics["fallen_frac"], 1.0)
+        self.assertAlmostEqual(metrics["ground_pen_max_mm"], 4.0, places=2)
+        self.assertAlmostEqual(metrics["loop_err_max_mm"], 20.0, places=2)
 
 
 if __name__ == "__main__":

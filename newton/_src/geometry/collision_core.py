@@ -15,6 +15,7 @@ from .collision_convex import (
     create_write_convex_query_result,
 )
 from .contact_data import ContactData
+from .simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale
 from .support_function import (
     GenericShapeData,
     GeoTypeEx,
@@ -932,12 +933,37 @@ def _compute_mesh_vs_convex_query_aabb(
 
 
 @wp.func
-def _mesh_triangle_is_front_facing_local(
+def _axis_separates_triangle_from_box(
+    axis: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3, half_extent: wp.vec3
+) -> bool:
+    """Return whether ``axis`` separates a triangle from a box centered at the origin."""
+    p0 = wp.dot(axis, v0)
+    p1 = wp.dot(axis, v1)
+    p2 = wp.dot(axis, v2)
+    radius = wp.dot(wp.vec3(wp.abs(axis[0]), wp.abs(axis[1]), wp.abs(axis[2])), half_extent)
+    return wp.min(p0, wp.min(p1, p2)) > radius or wp.max(p0, wp.max(p1, p2)) < -radius
+
+
+@wp.func
+def _mesh_triangle_may_contact(
     mesh_id: wp.uint64,
     center_in_bvh: wp.vec3,
+    aabb_lower: wp.vec3,
+    aabb_upper: wp.vec3,
     tri_idx: int,
 ) -> bool:
-    """Check triangle winding against a point in unscaled mesh-local space."""
+    """Return whether a BVH candidate triangle can lie within the contact threshold of a convex shape.
+
+    Rejects back faces, judged against an interior point of the shape, and
+    triangles that miss the padded query box. The box holds every point
+    within the contact threshold of the shape, so a missed triangle is
+    farther than the threshold. The BVH only compares bounds, and its boxes
+    already cover the box face axes; the face normal and the nine edge cross
+    axes of the triangle-box separating-axis test drop triangles whose bounds
+    overlap the box only next to them, such as the coplanar neighbors of a
+    triangle a shape rests on. All in the unscaled mesh-BVH frame: an axis
+    scale maps boxes to boxes and keeps intersections.
+    """
     mesh = wp.mesh_get(mesh_id)
     idx0 = mesh.indices[tri_idx * 3 + 0]
     idx1 = mesh.indices[tri_idx * 3 + 1]
@@ -947,8 +973,37 @@ def _mesh_triangle_is_front_facing_local(
     v1 = mesh.points[idx1]
     v2 = mesh.points[idx2]
     face_normal = wp.cross(v1 - v0, v2 - v0)
-    center_dist = wp.dot(face_normal, center_in_bvh - v0)
-    return not (center_dist < 0.0)
+    if wp.dot(face_normal, center_in_bvh - v0) < 0.0:
+        return False
+
+    center = 0.5 * (aabb_lower + aabb_upper)
+    v0 = v0 - center
+    v1 = v1 - center
+    v2 = v2 - center
+    # Grow the box by a float32 rounding allowance so that only clear misses are dropped.
+    half_extent = 0.5 * (aabb_upper - aabb_lower)
+    rounding = GJK_CUTOFF_TOLERANCE * (
+        coordinate_scale(center)
+        + coordinate_scale(half_extent)
+        + wp.max(coordinate_scale(v0), wp.max(coordinate_scale(v1), coordinate_scale(v2)))
+    )
+    half_extent = half_extent + wp.vec3(rounding)
+    if _axis_separates_triangle_from_box(face_normal, v0, v1, v2, half_extent):
+        return False
+    for i in range(3):
+        edge = v1 - v0
+        if i == 1:
+            edge = v2 - v1
+        elif i == 2:
+            edge = v0 - v2
+        # Cross products of the box axes with the edge.
+        if _axis_separates_triangle_from_box(wp.vec3(0.0, -edge[2], edge[1]), v0, v1, v2, half_extent):
+            return False
+        if _axis_separates_triangle_from_box(wp.vec3(edge[2], 0.0, -edge[0]), v0, v1, v2, half_extent):
+            return False
+        if _axis_separates_triangle_from_box(wp.vec3(-edge[1], edge[0], 0.0), v0, v1, v2, half_extent):
+            return False
+    return True
 
 
 @wp.func
@@ -1026,7 +1081,7 @@ def mesh_vs_convex_midphase_thread(
     query = wp.mesh_query_aabb(mesh_id, aabb_lower, aabb_upper)
     tri_index = wp.int32(0)
     while wp.mesh_query_aabb_next(query, tri_index):
-        if _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
+        if _mesh_triangle_may_contact(mesh_id, center_in_bvh, aabb_lower, aabb_upper, tri_index):
             out_idx = wp.atomic_add(triangle_pairs_count, 0, 1)
             if out_idx < triangle_pairs.shape[0]:
                 triangle_pairs[out_idx] = wp.vec3i(mesh_shape, non_mesh_shape, tri_index)
@@ -1124,7 +1179,7 @@ def mesh_vs_convex_midphase(
     while wp.tile_query_valid(query):
         result_tile = wp.tile_mesh_query_aabb_next(query)
         tri_index = wp.untile(result_tile)
-        if tri_index >= 0 and not _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
+        if tri_index >= 0 and not _mesh_triangle_may_contact(mesh_id, center_in_bvh, aabb_lower, aabb_upper, tri_index):
             tri_index = -1
 
         # Pair order is unconstrained; append without a block-wide scan and broadcast.

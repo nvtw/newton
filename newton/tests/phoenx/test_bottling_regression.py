@@ -311,6 +311,64 @@ class TestBottlingRegression(unittest.TestCase):
         )
         self.assertGreater(min(low), -0.002)
 
+    def test_queued_single_file_stays_on_its_deck(self):
+        """A long single file queued around the plant's low turn against a stop stays standing on its deck.
+
+        A pressed queue zigzags in its 80 mm guide channel, so each bottle
+        loads a guide with a share of the line pressure. While the guides
+        moved with the belt, their friction on that load added to the
+        pressure bottle by bottle, and the pressure grew exponentially along
+        the queue: about 130 bottles built over 1 kN between neighbours instead
+        of the belts' own ~130 N, squeezed bottles out of the file and threw
+        them off the line, as WetEnd_00197 left the pasteuriser feed at 95 s.
+        """
+        scene = _scene()
+        builder = scene.builder
+        # The return run's last 8 m, its low turn and the straight to the infeed chute.
+        y = 38.4
+        turn = _arc((1.96, y + 0.16), 0.16, math.pi, 1.5 * math.pi, 1)
+        xy = np.vstack(((1.8, y + 8.16), turn, (3.0, y)))
+        path = np.column_stack((xy, np.full(len(xy), _DECK)))
+        add_filling_transport(scene, path, motor_off=False)
+        _end_stop(builder, xy[-1, 0], y, 0.1)
+        # The single file stands on the route at the admission pitch, moving with its belt.
+        length = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+        stations = np.arange(0.1, length[-1] - 0.05, SINGLE_FILE_PITCH)
+        centers = np.column_stack([np.interp(stations, length, column) for column in xy.T])
+        heading = np.gradient(xy, length, axis=0)
+        heading = np.column_stack([np.interp(stations, length, column) for column in heading.T])
+        heading /= np.linalg.norm(heading, axis=1, keepdims=True)
+        bottles = np.asarray(
+            [
+                add_plant_bottle(
+                    builder,
+                    wp.transform((float(cx), float(cy), _DECK + 0.001), wp.quat_identity()),
+                    f"File_{i:03d}",
+                    velocity=(*(_BELT_SPEED * h), 0.0),
+                )
+                for i, ((cx, cy), h) in enumerate(zip(centers, heading, strict=True))
+            ]
+        )
+        sim = _physics(scene)
+        lift, spin = [], []
+
+        def sample(_, q, qd):
+            lift.append(float(np.abs(q[bottles, 2] - _DECK).max()))
+            spin.append(float(np.linalg.norm(qd[bottles, 3:], axis=1).max()))
+
+        _, qd = sim.run(600, 15, sample)
+        self.assertGreater(len(bottles), 100)
+        # Every bottle stays on its deck and the queue comes to rest against the stop.
+        self.assertLess(max(lift), 0.003, f"a bottle rose {1000.0 * max(lift):.0f} mm off its deck")
+        self.assertLess(
+            max(spin),
+            _BELT_SPEED * math.sqrt(BOTTLE_MASS / BOTTLE_INERTIA[2]),
+            f"a bottle spun at {max(spin):.1f} rad/s",
+        )
+        self.assertLess(float(np.median(np.linalg.norm(qd[bottles, :3], axis=1))), 0.01)
+        # Like the source's UHMW rails, the guides stand still; only the decks move.
+        self.assertEqual([label for *_, label in scene.belts if not label.endswith("/Deck")], [])
+
     def test_cased_bottles_ride_a_conveyor(self):
         """Bottles stay in a case carried across a belt transfer into a standing stop.
 
