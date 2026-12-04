@@ -11,7 +11,8 @@ monkey is the same concave triangle mesh (999 triangles, ears and open eye socke
 used for rendering and collision alike, and collides through a signed distance field baked
 once for all of them. The courtyard is one static triangle mesh with its own signed distance
 field. Bodies are created at runtime from device code, so the whole flood runs inside one
-CUDA graph. Contacts are solved with graph coloring and mass splitting, and sleeping is on.
+CUDA graph. Contacts are solved with graph coloring and mass splitting, and each settled
+monkey sleeps on its own while the rest of the pile still moves.
 
 The courtyard is the Crytek Sponza atrium when ``Sponza.gltf`` and ``Sponza.bin`` from the
 Khronos glTF-Sample-Assets repository (Cryengine Limited License, not distributed with
@@ -352,6 +353,7 @@ class Example:
             substeps=args.substeps,
             solver_iterations=args.iterations,
             sleeping_velocity_threshold=args.sleep_threshold,
+            sleeping_granularity=args.sleep_granularity,
             velocity_iterations=1,
             mass_splitting=args.colors > 0,
             mass_splitting_overflow_only=args.colors > 0,
@@ -503,6 +505,12 @@ class Example:
         parser.add_argument("--contacts-per-body", type=int, default=128, help="Rigid contact capacity per monkey.")
         parser.add_argument(
             "--sleep-threshold", type=float, default=0.05, help="Sleeping velocity threshold [m/s]; 0 disables."
+        )
+        parser.add_argument(
+            "--sleep-granularity",
+            choices=("island", "body"),
+            default="body",
+            help="Sleep whole contact islands or each quiet body.",
         )
         parser.add_argument(
             "--environment-voxel",

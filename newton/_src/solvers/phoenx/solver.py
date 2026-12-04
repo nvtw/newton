@@ -538,6 +538,7 @@ class SolverPhoenX(SolverBase):
         sleeping_velocity_threshold: float = 0.0,
         sleeping_frames_required: int = 30,
         sleeping_motion_threshold: float = 0.0,
+        sleeping_granularity: str = "island",
         prepare_refresh_stride: int | str = "auto",
         parallel_contact_prepare: bool | None = None,
         island_parallel_iterations: bool | None = None,
@@ -749,6 +750,17 @@ class SolverPhoenX(SolverBase):
                 dynamic bodies settle. Requires sleeping to be enabled.
                 ``0.0`` keeps the velocity-based sleep test. The velocity
                 threshold also applies to wake-up and moving kinematics.
+            sleeping_granularity: What sleeps together. ``"island"``
+                (default) sleeps a contact island once all of its bodies are
+                quiet and wakes it as a whole. ``"body"`` sleeps each body
+                once it has been quiet for ``sleeping_frames_required``
+                frames, so the settled part of one large pile sleeps while
+                its surface still moves; bodies joined by joints still sleep
+                and wake together. Awake bodies see a sleeper as an
+                immovable support at rest. A sleeper wakes at the end of a
+                step in which the contact point of an awake body touching
+                it moves faster than the threshold, before the next
+                collision pass looks for its contacts.
             joint_mode: Joint representation and solve strategy. ``"maximal_direct"``
                 (default) keeps independent-body dynamics, solves structural
                 joint rows as one sparse mechanism system, and leaves inequality
@@ -1428,6 +1440,7 @@ class SolverPhoenX(SolverBase):
             sleeping_velocity_threshold=float(sleeping_velocity_threshold),
             sleeping_frames_required=int(sleeping_frames_required),
             sleeping_motion_threshold=float(sleeping_motion_threshold),
+            sleeping_granularity=sleeping_granularity,
             prepare_refresh_stride=prepare_refresh_stride,
             parallel_contact_prepare=parallel_contact_prepare,
             island_parallel_iterations=island_parallel_iterations,

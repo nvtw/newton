@@ -266,10 +266,12 @@ from newton._src.solvers.phoenx.sleeping_kernels import (
     _phoenx_belt_island_kernel,
     _phoenx_clear_quiet_contact_warmstart_kernel,
     _phoenx_collapse_sleeping_elements_kernel,
+    _phoenx_contact_motion_wake_kernel,
     _phoenx_copy_elements_to_int2d_kernel,
     _phoenx_detect_active_islands_kernel,
     _phoenx_detect_active_islands_reduced_kernel,
     _phoenx_finalize_body_aabb_diagonal_kernel,
+    _phoenx_freeze_sleepers_kernel,
     _phoenx_inject_chain_edges_kernel,
     _phoenx_inject_reduced_contact_edges_kernel,
     _phoenx_island_max_velocity_kernel,
@@ -280,6 +282,7 @@ from newton._src.solvers.phoenx.sleeping_kernels import (
     _phoenx_self_wake_fanin_kernel,
     _phoenx_shape_aabb_fanin_kernel,
     _phoenx_surface_activity_kernel,
+    _phoenx_thaw_sleepers_kernel,
 )
 from newton._src.solvers.phoenx.sleeping_motion import create_motion_sleep_history, score_island_motion
 from newton._src.solvers.phoenx.solver_config import (
@@ -487,6 +490,7 @@ class PhoenXWorld:
         sleeping_velocity_threshold: float = 0.0,
         sleeping_frames_required: int = 30,
         sleeping_motion_threshold: float = 0.0,
+        sleeping_granularity: str = "island",
         prepare_refresh_stride: int | str = "auto",
         parallel_contact_prepare: bool | None = None,
         island_parallel_iterations: bool | None = None,
@@ -1485,6 +1489,11 @@ class PhoenXWorld:
         if motion_threshold > 0.0 and not self._sleeping_enabled:
             raise ValueError("sleeping_motion_threshold requires a positive sleeping_velocity_threshold")
         self._sleeping_motion_threshold_squared = wp.float32(motion_threshold * motion_threshold)
+        if sleeping_granularity not in ("island", "body"):
+            raise ValueError(f"sleeping_granularity must be 'island' or 'body' (got {sleeping_granularity!r})")
+        # Per-body sleeping: contacts do not join islands, so a body sleeps
+        # with the bodies it shares joints with once they are all quiet.
+        self._sleeping_per_body: bool = self._sleeping_enabled and sleeping_granularity == "body"
         self._sleeping_motion_history = (
             create_motion_sleep_history(self.num_bodies, self.device) if motion_threshold > 0.0 else None
         )
@@ -1575,6 +1584,16 @@ class PhoenXWorld:
             self._body_aabb_lower = wp.zeros((self.num_bodies, 3), dtype=wp.float32, device=self.device)
             self._body_aabb_upper = wp.zeros((self.num_bodies, 3), dtype=wp.float32, device=self.device)
             self._body_aabb_diagonal = wp.zeros(self.num_bodies, dtype=wp.float32, device=self.device)
+        # Per-body sleeping: per island root, the contact point of an awake
+        # body on the island moves this step; and the mass properties set aside while a
+        # sleeper is immovable during the substeps.
+        self._contact_wake: wp.array[wp.int32] | None = None
+        self._frozen_inverse_mass: wp.array[wp.float32] | None = None
+        self._frozen_inverse_inertia: wp.array[wp.mat33f] | None = None
+        if self._sleeping_per_body:
+            self._contact_wake = wp.zeros(self.num_bodies, dtype=wp.int32, device=self.device)
+            self._frozen_inverse_mass = wp.zeros(self.num_bodies, dtype=wp.float32, device=self.device)
+            self._frozen_inverse_inertia = wp.zeros(self.num_bodies, dtype=wp.mat33f, device=self.device)
 
         # Cached references installed by :meth:`attach_collision_pipeline`.
         # When non-None, :meth:`step` falls back to them for the optional
@@ -3703,6 +3722,8 @@ class PhoenXWorld:
             and prefactor(wp.float32(1.0 / self.substep_dt))
         )
         if self._sleeping_enabled:
+            if self._sleeping_per_body:
+                self._contact_wake.zero_()
             self._run_sleeping_pass(shape_body, shape_aabb_lower, shape_aabb_upper)
             if self._contact_input_active_this_step:
                 # Classify before clearing newly dormant impulses. Awake contacts
@@ -3717,6 +3738,7 @@ class PhoenXWorld:
                         self._contact_cols,
                         self._ingest_scratch.num_contact_columns,
                         wp.int32(self._contact_patch_enabled),
+                        wp.int32(self._sleeping_per_body),
                     ],
                     device=self.device,
                 )
@@ -3726,6 +3748,14 @@ class PhoenXWorld:
             direct.wait_factor()
         if direct_schedule_pending:
             self._direct_contact_schedule.join()
+        if self._sleeping_per_body:
+            # After the side-stream factorization, which reads the masses.
+            wp.launch(
+                _phoenx_freeze_sleepers_kernel,
+                dim=self.num_bodies,
+                inputs=[self.bodies, self._frozen_inverse_mass, self._frozen_inverse_inertia],
+                device=self.device,
+            )
         self._color_contact_graph(reuse_partition)
 
         # Substep order: bias-on solve -> integrate -> bias-off relax. Reversing
@@ -3888,7 +3918,47 @@ class PhoenXWorld:
         # Contact matching and the next ingest use canonical order, so publish
         # final persistent state once after every substep has completed.
         self._scatter_colored_contact_rows()
+        if self._sleeping_per_body:
+            self._wake_sleepers_near_motion()
         self._update_inertia_and_clear_forces()
+
+    def _flag_sleepers_in_moving_contacts(self) -> None:
+        """Flag the sleepers under a moving contact point of an awake body."""
+        if self._contact_input_active_this_step and self.rigid_contact_max > 0:
+            wp.launch(
+                _phoenx_contact_motion_wake_kernel,
+                dim=self.rigid_contact_max,
+                inputs=[
+                    self._contact_views,
+                    self.bodies,
+                    self._sleeping_activity,
+                    wp.float32(self._sleeping_velocity_threshold),
+                ],
+                outputs=[self._contact_wake],
+                device=self.device,
+            )
+
+    def _wake_sleepers_near_motion(self) -> None:
+        """Return the sleepers' mass and wake those an awake body moves on.
+
+        A sleeper flagged at the start or at the end of the step wakes
+        after the substeps, so the next collision pass finds every contact of
+        it, its supports included. During the step it stays an immovable
+        support: its contacts with other sleepers were not detected.
+        """
+        wp.launch(
+            _phoenx_thaw_sleepers_kernel,
+            dim=self.num_bodies,
+            inputs=[self.bodies, self._frozen_inverse_mass, self._frozen_inverse_inertia],
+            device=self.device,
+        )
+        self._flag_sleepers_in_moving_contacts()
+        wp.launch(
+            _phoenx_apply_wake_flag_kernel,
+            dim=self.num_bodies,
+            inputs=[self.bodies, self._contact_wake],
+            device=self.device,
+        )
 
     def _build_contact_graph(
         self,
@@ -4586,6 +4656,10 @@ class PhoenXWorld:
             and self._ingest_scratch is not None
         )
 
+    def _sleep_contact_row_start(self) -> int:
+        """First constraint row whose island edges per-body sleeping gates, or past every row."""
+        return self._contact_offset if self._sleeping_per_body else self._constraint_capacity
+
     def _build_contact_islands(self) -> None:
         """Build connectivity and distribute independent islands across solver blocks."""
         # --- Copy elements into the 2D UF input. ---
@@ -4600,6 +4674,7 @@ class PhoenXWorld:
                 wp.int32(self.num_bodies),
                 self.bodies,
                 self._island_active,
+                wp.int32(self._sleep_contact_row_start()),
             ],
             outputs=[self._island_interaction_bodies],
             device=self.device,
@@ -4617,7 +4692,7 @@ class PhoenXWorld:
                 outputs=[self._island_interaction_bodies, self._uf_num_interactions],
                 device=self.device,
             )
-            if self._reduced_contact_islands():
+            if self._reduced_contact_islands() and not self._sleeping_per_body:
                 wp.launch(
                     _phoenx_inject_reduced_contact_edges_kernel,
                     dim=self.max_contact_columns,
@@ -4777,11 +4852,12 @@ class PhoenXWorld:
                 self._elements,
                 self._num_active_constraints,
                 wp.int32(self.num_bodies),
+                wp.int32(self._sleep_contact_row_start()),
             ],
             outputs=[self._island_active],
             device=self.device,
         )
-        if self._reduced_contact_islands():
+        if self._reduced_contact_islands() and not self._sleeping_per_body:
             wp.launch(
                 _phoenx_detect_active_islands_reduced_kernel,
                 dim=self.max_contact_columns,
@@ -4796,6 +4872,10 @@ class PhoenXWorld:
                 outputs=[self._island_active],
                 device=self.device,
             )
+
+        if self._sleeping_per_body:
+            # Sleepers flagged at the start of the step wake after it.
+            self._flag_sleepers_in_moving_contacts()
 
         # Seed the UF counter from the regular-element count so chain
         # edges atomically claim slots past it.

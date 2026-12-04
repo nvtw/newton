@@ -1668,6 +1668,41 @@ Measured and not kept:
 | Voxel-depth slots off | 262k -> 223k rows, 18.1 -> 13.4 ms, but settling worse (median speed 1.0 -> 2.2 cm/s, 96% awake), and the slots keep deep contacts for a bolt tipping onto the ground |
 | Pack edges in cluster (Morton) order, dropping the index indirection | nut and bolt still +2.4%; reordering edges changes corner ownership and reducer ties: toybox 1771 -> 1898 contacts and +7% time, bucket 7498 -> 7890 |
 
+### Per-body sleeping in the flood (2026-12-04)
+
+Island sleeping cannot sleep part of the flood: the pile is one contact
+island, and a few monkeys still sliding or rocking above 5 cm/s keep it
+awake (99.2% of 24k bodies awake). Kept: `sleeping_granularity="body"`,
+now the flood's default. Contacts no longer join islands (joints still
+do), so each body counts its own quiet frames. While a body sleeps it is
+immovable during the substeps (inverse mass and inertia set aside and
+restored after them): its contacts with other sleepers and the ground are
+not detected, so a finite mass would let an awake load push it through
+its supports, and island sleeping's kept-mass "ghost" velocity (8.3 cm/s
+at a 1:1 mass ratio) woke it at once. An immovable body at rest is exact
+for a neighbor whose contact point rests on it. So after the substeps a
+sleeper wakes when an awake neighbor's contact point on it moves faster
+than the threshold, in any direction. Waking then, before the next
+collision pass, means the next step finds all of its contacts, so
+nothing sinks or pops. Contacts with an awake body keep their warm start.
+Island mode is bitwise identical to before (flood dump at 900 frames);
+per-body mode is bitwise reproducible.
+
+Physics ms/frame and awake share, island -> body: 4k monkeys at frame
+1500, 14.47 -> 13.95 ms, 87.0 -> 72.6%; 24k at frame 4200, 73.64 ->
+58.14 ms, 99.2 -> 71.8%. Collision dominates, so sleepers save mostly
+the pairs with both sides asleep, which the broad-phase filter drops.
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Sleep a body only when all its contact neighbors are quiet (1-ring) | 4k: 77.6% awake, 14.11 ms; jittering monkeys keep their neighbors awake |
+| 1-ring plus the motion metric at 5 mm | 4k: 80.7%, 14.19 ms |
+| Wake on the neighbor's body speed plus a spin bound | a spinning body woke every neighbor within the contact gap |
+| Sleepers keep their mass in the solve | ghost velocity woke them each step |
+| Wake only when the contact point moves toward the sleeper | 4k: 67.3%, 13.74 ms; 24k: 53.3%, 50.41 ms; but a support sliding or falling away leaves its sleeping load floating (regression test: load moves 0.0 mm) |
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at

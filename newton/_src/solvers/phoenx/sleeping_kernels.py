@@ -52,6 +52,7 @@ from newton._src.solvers.phoenx.body import (
     MOTION_STATIC,
     BodyContainer,
     mat33_from_sym6,
+    sym6_from_mat33,
 )
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
     ContactColumnContainer,
@@ -78,9 +79,11 @@ __all__ = [
     "_phoenx_begin_sleeping_pass_kernel",
     "_phoenx_clear_quiet_contact_warmstart_kernel",
     "_phoenx_collapse_sleeping_elements_kernel",
+    "_phoenx_contact_motion_wake_kernel",
     "_phoenx_copy_elements_to_int2d_kernel",
     "_phoenx_detect_active_islands_kernel",
     "_phoenx_finalize_body_aabb_diagonal_kernel",
+    "_phoenx_freeze_sleepers_kernel",
     "_phoenx_inject_chain_edges_kernel",
     "_phoenx_island_max_velocity_kernel",
     "_phoenx_island_root_and_activity_kernel",
@@ -91,6 +94,7 @@ __all__ = [
     "_phoenx_self_wake_fanin_kernel",
     "_phoenx_shape_aabb_fanin_kernel",
     "_phoenx_surface_activity_kernel",
+    "_phoenx_thaw_sleepers_kernel",
 ]
 
 
@@ -109,6 +113,30 @@ def _body_needs_cold_contact_start(bodies: BodyContainer, body: wp.int32) -> wp.
     return bodies.island_root[body] >= 0
 
 
+@wp.func
+def _body_awake_dynamic(bodies: BodyContainer, body: wp.int32) -> wp.bool:
+    if body < 0 or body >= bodies.motion_type.shape[0]:
+        return False
+    if bodies.motion_type[body] != MOTION_DYNAMIC or bodies.inverse_mass[body] == 0.0:
+        return False
+    return bodies.island_root[body] < 0
+
+
+@wp.func
+def _contact_needs_cold_start(bodies: BodyContainer, body0: wp.int32, body1: wp.int32, per_body: wp.int32) -> wp.bool:
+    """Whether a contact touching a sleeper restarts cold.
+
+    Island sleeping clears every such contact. Per-body sleeping keeps the
+    impulses of contacts with an awake body: they are solved every step, so
+    their impulses stay current.
+    """
+    if not (_body_needs_cold_contact_start(bodies, body0) or _body_needs_cold_contact_start(bodies, body1)):
+        return False
+    if per_body != wp.int32(0):
+        return not (_body_awake_dynamic(bodies, body0) or _body_awake_dynamic(bodies, body1))
+    return True
+
+
 @wp.kernel(enable_backward=False)
 def _phoenx_clear_quiet_contact_warmstart_kernel(
     bodies: BodyContainer,
@@ -117,6 +145,7 @@ def _phoenx_clear_quiet_contact_warmstart_kernel(
     columns: ContactColumnContainer,
     num_columns: wp.array[wp.int32],
     patch_enabled: wp.int32,
+    per_body: wp.int32,
 ):
     """Clear dormant impulses after sleep classification, retaining friction anchors.
 
@@ -129,13 +158,13 @@ def _phoenx_clear_quiet_contact_warmstart_kernel(
     if index < contacts.rigid_contact_count[0] and index < cc.impulses.shape[1]:
         body0 = contacts.shape_body[contacts.rigid_contact_shape0[index]]
         body1 = contacts.shape_body[contacts.rigid_contact_shape1[index]]
-        if _body_needs_cold_contact_start(bodies, body0) or _body_needs_cold_contact_start(bodies, body1):
+        if _contact_needs_cold_start(bodies, body0, body1, per_body):
             cc_set_normal_lambda(cc, index, 0.0)
             cc_set_tangent1_lambda(cc, index, 0.0)
             cc_set_tangent2_lambda(cc, index, 0.0)
     if patch_enabled != 0 and index < num_columns[0] and index < columns.patch.impulse_world.shape[0]:
-        if _body_needs_cold_contact_start(bodies, contact_get_body1(columns, index)) or _body_needs_cold_contact_start(
-            bodies, contact_get_body2(columns, index)
+        if _contact_needs_cold_start(
+            bodies, contact_get_body1(columns, index), contact_get_body2(columns, index), per_body
         ):
             columns.patch.impulse_world[index] = wp.vec3(0.0)
 
@@ -237,6 +266,7 @@ def _phoenx_detect_active_islands_kernel(
     elements: wp.array[ElementInteractionData],
     num_active_constraints: wp.array[wp.int32],
     num_bodies: wp.int32,
+    contact_row_start: wp.int32,
     # out: island_active[root] = 1 if some sleeping member of that island
     # shares a constraint with an awake dynamic body this step.
     island_active: wp.array[wp.int32],
@@ -248,9 +278,13 @@ def _phoenx_detect_active_islands_kernel(
     awake source: they're always in contact with everything that
     settled on them, so treating them as awake would prevent any
     island from ever sleeping.
+
+    Rows from ``contact_row_start`` on are contacts. Per-body sleeping passes
+    the first contact row: a body moving on a sleeper wakes it through
+    :func:`_phoenx_contact_motion_wake_kernel` instead.
     """
     tid = wp.tid()
-    if tid >= num_active_constraints[0]:
+    if tid >= num_active_constraints[0] or tid >= contact_row_start:
         return
     el = elements[tid]
     has_awake = wp.int32(0)
@@ -455,6 +489,7 @@ def _phoenx_copy_elements_to_int2d_kernel(
     num_bodies: wp.int32,
     bodies: BodyContainer,
     island_active: wp.array[wp.int32],
+    contact_row_start: wp.int32,
     interaction_bodies: wp.array2d[wp.int32],
 ):
     """Pack dynamic bodies and moving kinematic or articulated bodies into each active interaction row.
@@ -471,6 +506,10 @@ def _phoenx_copy_elements_to_int2d_kernel(
     sleeping brick lands in the same compact island; the per-island
     score kernel reads kinematic velocity and lifts the score above
     threshold, waking the island.
+
+    Per-body sleeping passes the first contact row as ``contact_row_start``
+    and leaves the contact rows out: only joints group bodies, so a body in
+    contact counts its sleep frames on its own.
     """
     tid = wp.tid()
     if tid >= num_active_constraints[0]:
@@ -500,6 +539,8 @@ def _phoenx_copy_elements_to_int2d_kernel(
                 continue
         interaction_bodies[tid, write_idx] = b
         write_idx = write_idx + wp.int32(1)
+    if tid >= contact_row_start:
+        write_idx = wp.int32(0)
     for j in range(write_idx, MAX_BODIES):
         interaction_bodies[tid, j] = wp.int32(-1)
 
@@ -925,3 +966,104 @@ def _phoenx_activity_wake_kernel(bodies: BodyContainer, activity: wp.array[wp.in
     root = bodies.island_root[body]
     if activity[body] != 0 and root >= 0:
         wp.atomic_max(wake, root, 1)
+
+
+# ---------------------------------------------------------------------------
+# Per-body sleeping: frozen sleepers, wake by moving contacts.
+# ---------------------------------------------------------------------------
+
+
+@wp.kernel(enable_backward=False)
+def _phoenx_freeze_sleepers_kernel(
+    bodies: BodyContainer,
+    inverse_mass: wp.array[wp.float32],
+    inverse_inertia: wp.array[wp.mat33f],
+):
+    """Make sleeping bodies immovable for the substeps of one step.
+
+    A sleeper rests in equilibrium among quiet neighbors, so its awake
+    neighbors see it as a support at rest: a kinematic body with zero
+    velocity. Its contacts with other sleepers and static geometry are not
+    detected, so a finite mass would let the load of an awake body push it
+    without support (and wake it). The mass properties return in
+    :func:`_phoenx_thaw_sleepers_kernel` after the substeps.
+    """
+    b = wp.tid()
+    if bodies.motion_type[b] != MOTION_DYNAMIC or bodies.island_root[b] < wp.int32(0):
+        return
+    inverse_mass[b] = bodies.inverse_mass[b]
+    inverse_inertia[b] = bodies.inverse_inertia[b]
+    bodies.inverse_mass[b] = wp.float32(0.0)
+    bodies.inverse_inertia[b] = wp.mat33f(0.0)
+    bodies.inverse_inertia_world[b] = sym6_from_mat33(wp.mat33f(0.0))
+    bodies.velocity[b] = wp.vec3f(0.0)
+    bodies.angular_velocity[b] = wp.vec3f(0.0)
+
+
+@wp.kernel(enable_backward=False)
+def _phoenx_thaw_sleepers_kernel(
+    bodies: BodyContainer,
+    inverse_mass: wp.array[wp.float32],
+    inverse_inertia: wp.array[wp.mat33f],
+):
+    """Restore the mass properties that :func:`_phoenx_freeze_sleepers_kernel` set aside.
+
+    The end-of-step inertia refresh rebuilds the world inverse inertia.
+    """
+    b = wp.tid()
+    if bodies.motion_type[b] != MOTION_DYNAMIC or bodies.island_root[b] < wp.int32(0):
+        return
+    bodies.inverse_mass[b] = inverse_mass[b]
+    bodies.inverse_inertia[b] = inverse_inertia[b]
+
+
+@wp.kernel(enable_backward=False)
+def _phoenx_contact_motion_wake_kernel(
+    contacts: ContactViews,
+    bodies: BodyContainer,
+    activity: wp.array[wp.int32],
+    threshold: wp.float32,
+    wake_flag: wp.array[wp.int32],
+):
+    """Flag sleepers whose contact point on an awake body moves.
+
+    A sleeper is an immovable body at rest. That is exact for an awake
+    neighbor whose contact point rests on it, and wrong once the point
+    moves: a neighbor pushing in would need the sleeper to yield, one
+    sliding underneath would drag it along, and one moving away may be its
+    support. The point's speed is the neighbor's velocity at the contact
+    point, so a body spinning about the contact normal leaves the sleeper
+    asleep. Driven bodies always wake their neighbors. Contacts exist while
+    the shapes are within their contact gap, so a body moving toward a
+    sleeper usually wakes it before they touch.
+    """
+    i = wp.tid()
+    if i >= contacts.rigid_contact_count[0]:
+        return
+    shape0 = contacts.rigid_contact_shape0[i]
+    shape1 = contacts.rigid_contact_shape1[i]
+    if shape0 < 0 or shape1 < 0:
+        return
+    body0 = contacts.shape_body[shape0]
+    body1 = contacts.shape_body[shape1]
+    count = bodies.motion_type.shape[0]
+    if body0 <= 0 or body1 <= 0 or body0 >= count or body1 >= count:
+        return
+    point0 = contacts.rigid_contact_point0[i]
+    point1 = contacts.rigid_contact_point1[i]
+    for side in range(2):
+        sleeper, mover, point = body1, body0, point0
+        if side == 1:
+            sleeper, mover, point = body0, body1, point1
+        if bodies.motion_type[sleeper] != MOTION_DYNAMIC:
+            continue
+        root = bodies.island_root[sleeper]
+        if root < wp.int32(0):
+            continue
+        motion = bodies.motion_type[mover]
+        if motion == MOTION_STATIC or (motion == MOTION_DYNAMIC and bodies.island_root[mover] >= wp.int32(0)):
+            continue
+        lever = wp.quat_rotate(bodies.orientation[mover], point - bodies.body_com[mover])
+        velocity = bodies.velocity[mover] + wp.cross(bodies.angular_velocity[mover], lever)
+        if wp.length_sq(velocity) >= threshold * threshold or activity[mover] != wp.int32(0):
+            wp.atomic_max(wake_flag, root, wp.int32(1))
