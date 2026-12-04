@@ -257,6 +257,24 @@ def is_shape_pair_same_body_filtered(shape_a: int, shape_b: int, shape_body: wp.
     return body_a >= 0 and body_a == shape_body[shape_b]
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+const unsigned active = __activemask();
+const int lane = threadIdx.x & 31;
+const int leader = __ffs(active) - 1;
+int base = 0;
+if (lane == leader)
+    base = atomicAdd(&counter.data[0], __popc(active));
+return __shfl_sync(active, base, leader) + __popc(active & ((1u << lane) - 1u));
+#else
+return counter.data[0]++;
+#endif
+""")
+def _claim_pair_slot(counter: wp.array[int]) -> int:
+    """Claim the next slot of a single counter with one atomic per warp."""
+    ...
+
+
 @wp.func
 def write_pair(
     pair: wp.vec2i,
@@ -264,7 +282,8 @@ def write_pair(
     candidate_pair_count: wp.array[int],  # Size one array
     max_candidate_pair: int,
 ):
-    pairid = wp.atomic_add(candidate_pair_count, 0, 1)
+    # Every lane writing a pair at once shares one atomic on the single counter.
+    pairid = _claim_pair_slot(candidate_pair_count)
 
     if pairid >= max_candidate_pair:
         return
