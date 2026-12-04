@@ -1514,6 +1514,9 @@ class PhoenXWorld:
         self._sleeping_activity = (
             wp.zeros(self.num_bodies, dtype=wp.int32, device=self.device) if self._sleeping_enabled else None
         )
+        # Per body slot: a link of an actuated reduced articulation, which keeps what it touches
+        # awake. Empty until :meth:`set_sleeping_load_bearing` marks links.
+        self._sleeping_load_bearing = wp.zeros(0, dtype=wp.int32, device=self.device)
         # Per island root: the sleeping island touches a surface-velocity mesh.
         self._belt_island = (
             wp.zeros(self.num_bodies, dtype=wp.int32, device=self.device) if self._sleeping_enabled else None
@@ -4718,6 +4721,15 @@ class PhoenXWorld:
             device=self.device,
         )
 
+    def set_sleeping_load_bearing(self, load_bearing: np.ndarray) -> None:
+        """Mark the body slots of links whose reduced articulation is actuated.
+
+        Such a link carries the load of what it touches and never sleeps, so a
+        body it touches stays awake with it instead of freezing in its grip.
+        """
+        if self._sleeping_enabled and np.any(load_bearing):
+            self._sleeping_load_bearing = wp.array(load_bearing.astype(np.int32), device=self.device)
+
     def _reduced_contact_islands(self) -> bool:
         """Whether reduced-articulation contact columns must join the sleeping islands."""
         return (
@@ -4746,6 +4758,7 @@ class PhoenXWorld:
                 self.bodies,
                 self._island_active,
                 wp.int32(self._sleep_contact_row_start()),
+                self._sleeping_load_bearing,
             ],
             outputs=[self._island_interaction_bodies],
             device=self.device,
@@ -4776,6 +4789,7 @@ class PhoenXWorld:
                         wp.int32(self.num_bodies),
                         self._island_active,
                         wp.int32(self._island_interaction_bodies.shape[0]),
+                        self._sleeping_load_bearing,
                     ],
                     outputs=[self._island_interaction_bodies, self._uf_num_interactions],
                     device=self.device,
@@ -4982,6 +4996,7 @@ class PhoenXWorld:
                 self.bodies,
                 self._island_builder.set_nr,
                 self._sleeping_activity,
+                self._sleeping_load_bearing,
                 wp.float32(self._sleeping_velocity_threshold),
             ],
             outputs=[self._island_root_per_compact, self._island_max_velocity],
