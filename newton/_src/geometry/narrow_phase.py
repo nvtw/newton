@@ -4497,6 +4497,7 @@ class NarrowPhase:
                     compute_mesh_mesh_block_offsets_scan(
                         shape_pairs_mesh_mesh=mesh_mesh_pairs,
                         shape_pairs_mesh_mesh_count=mesh_mesh_pair_count,
+                        shape_data=shape_data,
                         shape_edge_range=shape_edge_range,
                         shape_heightfield_index=shape_heightfield_index,
                         heightfield_data=heightfield_data,

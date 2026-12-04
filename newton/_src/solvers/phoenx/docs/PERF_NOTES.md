@@ -1819,6 +1819,55 @@ script; base 12.2-13.0 ms across sessions):
 | Pair pre-test with the kernel's own cluster and tree-root box gates, per pair before the mesh kernel | keeps 48.7k of 57.8k pairs at 4k and 533k of 687k at 24k (touching: 14.5k and ~110k); box gates on 32-edge cluster spheres are far looser than the SDF, so at most ~2 ms of the 24k per-combo setup could go. Not built |
 | Direct-mapped reducer slots per pair instead of the hashtable | not built: 184 slots (1,472 B) per pair, 785 MB for the 533k pre-tested pairs at 24k against 71 MiB of hashtable, and probing is not the cost (a 2x table saves 2%) |
 
+### Edge search by coverage (2026-12-04)
+
+The edge tree made `nut_bolt_sdf --solver xpbd --benchmark` drop from
+~1250 FPS (dae23d03a~1) to ~50, ~121 after the parallel walk. Nut
+(15,919 edges) and bolt (48,526) both get trees, the partner's SDF box
+covers the whole other part, so the query culls nothing, and the load
+balancer charged each tree-backed side one block.
+
+Kept: a pair against a set with a tree now measures how much of the
+set's box its query box overlaps (`mesh_edge_set_coverage`, product of
+per-axis overlap fractions in unscaled mesh coordinates). Below one edge
+per cluster (1/32) it queries the tree; a query box covering the whole
+set walks every edge (nut and bolt); anything between walks the
+clusters. Sets without a tree keep the cluster walk, and sets of at most
+one block of edges (128) walk every edge. The load balancer charges one
+block only when a pose-free bound (`mesh_edge_set_coverage_bound`: a
+cube as wide as the SDF box diagonal) says the tree pays, so a covering
+pair is spread over blocks again. Contacts are bitwise unchanged
+(tree, cluster and flat-list vs walk tests; a test of the three
+choices). Pre = dae23d03a~1, tip = f49092792, alternating runs:
+
+| scene | pre | tip | new |
+|-------|-----|-----|-----|
+| nut and bolt xpbd, FPS (600 frames) | 1254.1 / 1256.0 | 121.1 / 121.5 | 1250.1 / 1254.3 |
+| nut and bolt PhoenX, FPS (600 frames) | 361.9 / 361.9 | 96.1 / 96.0 | 365.6 / 365.6 |
+| flood 4k collide (frame 1500), ms | no flood example | 4.389 / 4.347 | 4.349 |
+| flood 24k collide (frame 4800), ms | no flood example | 32.61 / 32.78 | 32.38 |
+| mesh toybox, ms/frame | 2.596 / 2.601 | 2.627 / 2.635 | 2.624 / 2.636 |
+| monkey bucket | 7.261 / 7.255 | 7.308 / 7.299 | 7.294 / 7.289 |
+| ring toss | 2.992 / 2.991 | 2.999 / 3.000 | 2.997 / 2.995 |
+
+Toybox, bucket and ring toss have no tree-backed set, so they run as on
+the tip. Against a full edge walk on the same code (edge table emptied),
+the cluster walk costs the toybox 0.3% (2.636 vs 2.628 ms, three runs
+each) and saves the bucket 0.2%; the rest of their gap to pre lies
+outside this series (the full walk on the new code is still ~1% above
+pre in the toybox).
+
+Measured and not kept:
+
+| variant | result |
+|---------|--------|
+| Pose-free coverage for the tree decision only, cluster walk otherwise | nut and bolt xpbd 1264 FPS (100-frame benchmark), flood 4k neutral; superseded to also drop the clusters for covering pairs |
+| Coverage for every set above 128 edges, plain walk when it is 1 | flood 4k +0.7%, 24k 32.61 -> 33.33 ms: the per-(pair, mode) query-box math costs more than it saves, and the box's axis-aligned bound in mesh space covers a neighboring monkey whole while the oriented SDF-box gate still culls its corners |
+| Plain walk only when the set's box lies inside the oriented SDF box, for every set | flood 4k 4.51 ms, 24k 33.78 ms: still more setup per pair |
+| Copy of the whole `MeshEdgeTree` entry per pair (arrays included) instead of field reads | flood 4k +1.8% (4.44 vs 4.36 ms) |
+| Never walk clusters | nut and bolt xpbd 1247 FPS, no better than clusters: their cost there is not the cluster pass |
+| Clusters only below half coverage | toybox unchanged (2.638 vs 2.636 ms) |
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at

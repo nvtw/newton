@@ -1,0 +1,1 @@
+Fix slow mesh-versus-texture-SDF contacts between large meshes whose bounds overlap, such as a nut on a bolt: each pair now picks the edge tree, the edge-cluster cull or the plain edge walk by how much of the mesh the other shape's SDF box covers, so the tree serves only shapes small next to the mesh; contacts are unchanged.

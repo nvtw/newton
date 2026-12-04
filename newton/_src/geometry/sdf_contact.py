@@ -172,7 +172,8 @@ class EdgeCullResult:
 MESH_EDGE_TREE_MIN_EDGES = 8192
 """Edge sets with at least this many edges get a BVH in their :class:`MeshEdgeTree`.
 
-A pair against a texture SDF then visits only the edges near the SDF box instead
+A pair against a texture SDF whose box covers little of the set (see
+:func:`mesh_edge_set_coverage`) then visits only the edges near the SDF box instead
 of walking every edge of the set. Smaller sets walk their edge clusters, which
 cull ``MESH_SDF_BLOCK_DIM`` clusters per pass and beat the serial tree traversal
 until a set needs many passes."""
@@ -211,6 +212,10 @@ class MeshEdgeTree:
     """Start of the edge set in the packed edge arrays; ``-1`` marks the empty sentinel."""
     max_radius: wp.float32
     """Largest unscaled edge half-length of the set [m]."""
+    lower: wp.vec3
+    """Unscaled lower corner of the box around all edge bounding spheres of the set [m]."""
+    upper: wp.vec3
+    """Unscaled upper corner of the box around all edge bounding spheres of the set [m]."""
     cluster_items: wp.array[wp.int32]
     cluster_bounds: wp.array[wp.vec4]
 
@@ -296,6 +301,8 @@ def build_mesh_edge_trees(
         entry = MeshEdgeTree()
         entry.edge_start = int(start)
         entry.max_radius = float(centers[:, 3].max())
+        entry.lower = wp.vec3(*(centers[:, :3] - centers[:, 3:]).min(axis=0))
+        entry.upper = wp.vec3(*(centers[:, :3] + centers[:, 3:]).max(axis=0))
         entry.cluster_items = items_wp
         entry.cluster_bounds = bounds_wp
         if len(centers) >= MESH_EDGE_TREE_MIN_EDGES:
@@ -324,6 +331,55 @@ def find_mesh_edge_tree(mesh_edge_trees: wp.array[MeshEdgeTree], edge_start: int
         if mesh_edge_trees[lo].edge_start == edge_start:
             return lo
     return -1
+
+
+@wp.func
+def mesh_edge_set_coverage(set_lower: wp.vec3, set_upper: wp.vec3, query_lower: wp.vec3, query_upper: wp.vec3) -> float:
+    """Share of an edge set's box (:attr:`MeshEdgeTree.lower`, ``upper``) that a texture-SDF pair's query box overlaps.
+
+    Both boxes are in unscaled mesh coordinates (:func:`mesh_edge_tree_query_bounds`), and
+    the share is the product of the per-axis overlap fractions (a flat axis counts fully
+    when it overlaps). A pair against a set with a tree queries the tree below one edge
+    per cluster, whose visits then stay under the cluster tests of the walk; otherwise
+    it walks the clusters that pass the SDF box gate, or every edge when the query box
+    covers the whole set (a nut on a bolt), where the gate would keep nearly every
+    cluster. Sets without a tree skip the coverage and walk their clusters: at their
+    size it costs more per pair than it saves.
+    """
+    covered = float(1.0)
+    for axis in range(3):
+        span = set_upper[axis] - set_lower[axis]
+        overlap = wp.min(query_upper[axis], set_upper[axis]) - wp.max(query_lower[axis], set_lower[axis])
+        if overlap <= 0.0:
+            covered = 0.0
+        elif overlap < span:
+            covered *= overlap / span
+    return covered
+
+
+@wp.func
+def mesh_edge_set_coverage_bound(
+    set_size: wp.vec3, sdf_size: wp.vec3, inv_sdf_scale: wp.vec3, mesh_scale: wp.vec3
+) -> float:
+    """Pose-free estimate of :func:`mesh_edge_set_coverage` for the load balancer.
+
+    The SDF box (unscaled size ``sdf_size``), whatever its pose, fits in a cube as wide as
+    its scaled diagonal; this is the share of the set's scaled box (unscaled size
+    ``set_size``) such a cube can overlap.
+    """
+    reach = wp.length(wp.cw_div(sdf_size, inv_sdf_scale))
+    covered = float(1.0)
+    for axis in range(3):
+        span = set_size[axis] * wp.abs(mesh_scale[axis])
+        if span > reach:
+            covered *= reach / span
+    return covered
+
+
+@wp.func
+def mesh_edge_tree_pays(coverage: float) -> bool:
+    """Whether a pair covering ``coverage`` of a set with a tree (:func:`mesh_edge_set_coverage`) queries the tree."""
+    return coverage * float(MESH_EDGE_CLUSTER_SIZE) < 1.0
 
 
 @wp.func
@@ -380,7 +436,7 @@ def mesh_edge_tree_query_bounds(
 @wp.func
 def start_mesh_edge_tree_query(
     mesh_edge_trees: wp.array[MeshEdgeTree],
-    edge_start: int,
+    edge_range: wp.vec2i,
     sdf_lower: wp.vec3,
     sdf_upper: wp.vec3,
     threshold: float,
@@ -388,17 +444,26 @@ def start_mesh_edge_tree_query(
     X_mesh_to_sdf: wp.transform,
     mesh_scale: wp.vec3,
     edge_radius_scale: float,
-) -> tuple[int, ImplicitBvhAabbQuery]:
-    """Start the edge query of a texture-SDF pair; the tree index is ``-1`` when the edge set has no tree."""
+) -> tuple[int, int, ImplicitBvhAabbQuery]:
+    """Choose how a texture-SDF pair finds the set's edges near the SDF box, and start its tree query.
+
+    Returns ``(tree_idx, cluster_set, query)``: the index of the set's entry as
+    ``tree_idx`` when the pair queries its tree, else as ``cluster_set`` when it walks
+    the clusters; ``-1`` otherwise. See :func:`mesh_edge_set_coverage`.
+    """
     query = ImplicitBvhAabbQuery()
     query.node = 0
     query.item = -1
-    tree_idx = find_mesh_edge_tree(mesh_edge_trees, edge_start)
-    if tree_idx >= 0:
-        if mesh_edge_trees[tree_idx].tree.item_count == 0:
-            tree_idx = -1
-    if tree_idx >= 0:
-        entry = mesh_edge_trees[tree_idx]
+    tree_idx = int(-1)
+    cluster_set = int(-1)
+    # A set the plain walk covers in one pass gains nothing from its clusters.
+    if edge_range[1] > MESH_SDF_BLOCK_DIM:
+        cluster_set = find_mesh_edge_tree(mesh_edge_trees, edge_range[0])
+    # Only sets with a tree pay for the coverage; the others walk their clusters.
+    if cluster_set >= 0 and mesh_edge_trees[wp.max(cluster_set, 0)].tree.item_count > 0:
+        # Field reads, not a copy of the whole entry, keep this setup cheap.
+        set_lower = mesh_edge_trees[cluster_set].lower
+        set_upper = mesh_edge_trees[cluster_set].upper
         lower, upper = mesh_edge_tree_query_bounds(
             sdf_lower,
             sdf_upper,
@@ -407,12 +472,18 @@ def start_mesh_edge_tree_query(
             X_mesh_to_sdf,
             mesh_scale,
             edge_radius_scale,
-            entry.max_radius,
+            mesh_edge_trees[cluster_set].max_radius,
         )
-        query.lower = lower
-        query.upper = upper
-        query.node = wp.where(entry.tree.item_count > 0, 1, 0)
-    return tree_idx, query
+        coverage = mesh_edge_set_coverage(set_lower, set_upper, lower, upper)
+        if mesh_edge_tree_pays(coverage):
+            tree_idx = cluster_set
+            cluster_set = -1
+            query.lower = lower
+            query.upper = upper
+            query.node = 1
+        elif coverage >= 1.0:
+            cluster_set = -1
+    return tree_idx, cluster_set, query
 
 
 @wp.func
@@ -1477,6 +1548,7 @@ def _create_sdf_contact_funcs(
 def compute_mesh_mesh_edge_counts(
     shape_pairs_mesh_mesh: wp.array[wp.vec2i],
     shape_pairs_mesh_mesh_count: wp.array[int],
+    shape_data: wp.array[wp.vec4],
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
@@ -1493,8 +1565,9 @@ def compute_mesh_mesh_edge_counts(
     Sums the edge counts of both shapes in each pair — each shape may be
     a triangle mesh or a heightfield. Threads stride over the active pair
     prefix and accumulate its total edge count. An edge set with a
-    :class:`MeshEdgeTree` facing a texture SDF only visits the edges near that
-    SDF, so it counts as one block's worth of edges at most.
+    :class:`MeshEdgeTree` facing a texture SDF small enough for its tree
+    (:func:`mesh_edge_set_coverage_bound`) only visits the edges near that SDF,
+    so it counts as one block's worth of edges at most.
     """
     pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
     for i in range(wp.tid(), pair_count, total_num_threads):
@@ -1514,10 +1587,23 @@ def compute_mesh_mesh_edge_counts(
                 edge_count = edge_range[1]
                 other_sdf = shape_sdf_index[pair[1 - mode]]
                 if not has_hfield and other_sdf >= 0 and other_sdf < texture_sdf_table.shape[0]:
-                    if texture_sdf_table[other_sdf].coarse_texture.width > 0:
+                    texture_sdf = texture_sdf_table[other_sdf]
+                    if texture_sdf.coarse_texture.width > 0:
                         edge_set = find_mesh_edge_tree(mesh_edge_trees, edge_range[0])
-                        if edge_set >= 0:
-                            if mesh_edge_trees[edge_set].tree.item_count > 0:
+                        if edge_set >= 0 and mesh_edge_trees[wp.max(edge_set, 0)].tree.item_count > 0:
+                            sdf_scale = wp.vec3(1.0, 1.0, 1.0)
+                            if not texture_sdf.scale_baked:
+                                other_data = shape_data[pair[1 - mode]]
+                                sdf_scale = wp.vec3(other_data[0], other_data[1], other_data[2])
+                            inv_sdf_scale, _min_sdf_scale = safe_sdf_scale_inverse(sdf_scale)
+                            data = shape_data[shape_idx]
+                            coverage = mesh_edge_set_coverage_bound(
+                                mesh_edge_trees[edge_set].upper - mesh_edge_trees[edge_set].lower,
+                                texture_sdf.sdf_box_upper - texture_sdf.sdf_box_lower,
+                                inv_sdf_scale,
+                                wp.vec3(data[0], data[1], data[2]),
+                            )
+                            if mesh_edge_tree_pays(coverage):
                                 edge_count = wp.min(edge_count, MESH_SDF_BLOCK_DIM)
                 pair_edges += edge_count
                 if not has_hfield:
@@ -1607,6 +1693,7 @@ def scan_block_counts(
 def compute_mesh_mesh_block_offsets_scan(
     shape_pairs_mesh_mesh: wp.array[wp.vec2i],
     shape_pairs_mesh_mesh_count: wp.array[int],
+    shape_data: wp.array[wp.vec4],
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
@@ -1638,6 +1725,7 @@ def compute_mesh_mesh_block_offsets_scan(
         inputs=[
             shape_pairs_mesh_mesh,
             shape_pairs_mesh_mesh_count,
+            shape_data,
             shape_edge_range,
             shape_heightfield_index,
             heightfield_data,
@@ -2005,15 +2093,16 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 sdf_aabb_lower = texture_sdf.sdf_box_lower
                 sdf_aabb_upper = texture_sdf.sdf_box_upper
 
-                # Against a texture SDF, a large edge set visits only the edges
-                # its tree reports near the SDF box (a superset of the edges the
-                # cull below accepts) instead of walking all of them.
+                # Against a texture SDF, a large edge set the SDF box covers little of
+                # visits only the edges its tree reports near the box (a superset of
+                # the edges the cull below accepts) instead of walking all of them.
                 edge_tree_idx = int(-1)
+                cluster_set = int(-1)
                 edge_query = ImplicitBvhAabbQuery()
                 if not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
-                    edge_tree_idx, edge_query = start_mesh_edge_tree_query(
+                    edge_tree_idx, cluster_set, edge_query = start_mesh_edge_tree_query(
                         mesh_edge_trees,
-                        edge_range_tri[0],
+                        edge_range_tri,
                         sdf_aabb_lower,
                         sdf_aabb_upper,
                         contact_threshold_unscaled,
@@ -2023,12 +2112,10 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         edge_radius_scale,
                     )
 
-                # Smaller edge sets against a texture SDF walk only the edges of
-                # their clusters whose bounding spheres pass the SDF box gate of
-                # the cull below (a superset of the edges it accepts).
-                cluster_set = int(-1)
-                if edge_tree_idx < 0 and not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
-                    cluster_set = find_mesh_edge_tree(mesh_edge_trees, edge_range_tri[0])
+                # Other edge sets the SDF box covers little of walk only the edges of
+                # their clusters whose bounding spheres pass the SDF box gate of the
+                # cull below (a superset of the edges it accepts); the rest walk all
+                # edges (see ``mesh_edge_set_coverage``).
                 cluster_items = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_items
                 cluster_bounds = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_bounds
                 cluster_window = int(0)
@@ -2604,11 +2691,12 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 # Tree-backed edge sets: see ``mesh_sdf_collision_kernel``. The pair's
                 # blocks split the subtrees of the query frontier (below).
                 edge_tree_idx = int(-1)
+                cluster_set = int(-1)
                 edge_query = ImplicitBvhAabbQuery()
                 if not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
-                    edge_tree_idx, edge_query = start_mesh_edge_tree_query(
+                    edge_tree_idx, cluster_set, edge_query = start_mesh_edge_tree_query(
                         mesh_edge_trees,
-                        edge_range_tri[0],
+                        edge_range_tri,
                         sdf_aabb_lower,
                         sdf_aabb_upper,
                         contact_threshold_unscaled,
@@ -2617,11 +2705,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         mesh_scale_tri,
                         edge_radius_scale,
                     )
-                # Other texture-SDF edge sets walk their edge clusters near the SDF box;
-                # see ``mesh_sdf_collision_kernel``. The pair's blocks split the clusters.
-                cluster_set = int(-1)
-                if edge_tree_idx < 0 and not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
-                    cluster_set = find_mesh_edge_tree(mesh_edge_trees, edge_range_tri[0])
+                # Or walk the clusters near the SDF box, or every edge; see
+                # ``mesh_sdf_collision_kernel``. The pair's blocks split the clusters.
                 cluster_items = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_items
                 cluster_bounds = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_bounds
                 cluster_window = int(0)
