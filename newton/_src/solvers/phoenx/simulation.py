@@ -2305,8 +2305,11 @@ class PhoenXWorld:
         valid[valid] &= inv_mass[particle[valid]] > 0.0
         rows = np.broadcast_to(np.arange(num_rows)[:, None], nodes.shape)[valid]
         keys = particle[valid]
-        order = np.lexsort((rows, keys))
-        rows, keys = rows[order], keys[order]
+        # A row can list a particle twice (a boundary hinge repeats its edge
+        # vertex). Unique (particle, row) pairs keep self-loops out of the
+        # conflict graph; the native colouring writes out of bounds on them.
+        incidence = np.unique(np.stack([keys, rows], axis=1), axis=0)
+        keys, rows = incidence[:, 0], incidence[:, 1]
         pairs = []
         for d in range(1, int(np.bincount(keys).max(initial=0))):
             same = keys[d:] == keys[:-d]

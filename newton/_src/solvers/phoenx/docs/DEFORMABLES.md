@@ -328,6 +328,19 @@ instead of 43.5 and the tet block at 48.7 instead of 110.7. About 56% of
 the sweep time is row work and 44% the per-colour floor, so the row cost
 (registers, spills, math) is now worth as much as the colour count.
 
+### Benchmark and test crashes (fixed)
+
+About a third of the benchmark runs and some test runs died with a host
+access violation (`OSError: exception: access violation ...` or no
+output at all). The faulthandler traceback points into
+`wp.utils.graph_coloring_assign`, called by the host colouring of the
+deformable rows. A boundary hinge row lists its edge vertex twice, so the
+row conflict graph contained self-loops (48 on a 12 x 12 cloth), and the
+native colouring writes out of bounds on them ("The node_idx -1 is out of
+range!") and corrupts the heap; the process then crashed at a random later
+point. Row incidences are now de-duplicated before the edges are built;
+`test_deformable_coloring.py` checks the graph handed to the colouring.
+
 ## Collision notes (for the collision study)
 
 Observations only; no collision path was changed here.
@@ -346,6 +359,33 @@ Observations only; no collision path was changed here.
   rigid contact on a triangle interior distributes the impulse to three
   particles in one row. That row shares the colour graph with the
   triangle's elastic row.
+
+## Heavy loads on light cloth (open)
+
+A ball dropped onto a 1 m, 16 x 16 cloth of 1 kg with its border pinned
+(`tri_ke = tri_ka = 1e4`, 8 substeps x 8 iterations): 1 kg rests with
+14 mm of penetration, 2 kg with 36 mm, and 4 kg and 8.4 kg fall through.
+
+| Change (ball mass) | Result |
+| --- | --- |
+| 32 iterations, 8 substeps (4 kg) | held, 7 mm penetration, 5.5% strain |
+| 8 iterations, 32 substeps (4 kg) | held, no penetration, 4.0% strain |
+| 8 iterations, 32 substeps (8.4 kg) | held, no penetration, 5.9% strain |
+| Rigid (unsoftened) particle contact rows (8.4 kg) | falls through |
+| Warm-started triangle multipliers | NaN within a second, also at 1 kg; stiff strip NaN |
+| Host colouring fix below (8.4 kg, 4 kg) | still falls through |
+
+So it is not the soft-contact leak but Gauss-Seidel convergence at a
+mass ratio of about 2400 between the ball and one cloth particle: each
+contact iteration transfers only a particle's worth of momentum, because
+the row sees the particle's mass, not the cloth's response at that point.
+Substeps help because the contact impulses are warm-started across them.
+The fix that keeps the row design is a contact response through the
+cloth's constrained mobility, as articulations already do for their
+contacts (`direct_contact_response.py`): factor the cloth rows once per
+substep and let contact rows on cloth particles use that Schur response.
+`test_cloth_heavy_load.py` (8.4 kg ball, 16 x 16 cloth) is the intended
+regression test; it is not committed while it fails.
 
 ## Open items
 
