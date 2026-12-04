@@ -65,6 +65,7 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
 )
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.mass_splitting.access import (
+    particle_access_flip_pending,
     read_particle_position_with_slot,
     set_particle_access_mode_with_slot,
     write_particle_position_with_slot,
@@ -297,11 +298,6 @@ def cloth_bending_iterate_at(
     slot_c = constraints.slot_cache[cid, 2]
     slot_d = constraints.slot_cache[cid, 3]
 
-    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
-
     rest_angle = read_float(constraints, _OFF_REST_ANGLE, cid)
     alpha = read_float(constraints, _OFF_ALPHA, cid)
     lambda_sum = _read_lambda_sum(constraints, cid)
@@ -315,6 +311,20 @@ def cloth_bending_iterate_at(
     x1 = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
     x2 = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
     x3 = read_particle_position_with_slot(particles, copy_state, p_d, slot_d)
+    # Flip to POSITION_LEVEL only when a vertex is not there yet, then re-read.
+    flip_a = particle_access_flip_pending(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL)
+    flip_b = particle_access_flip_pending(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL)
+    flip_c = particle_access_flip_pending(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL)
+    flip_d = particle_access_flip_pending(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL)
+    if flip_a or flip_b or flip_c or flip_d:
+        set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
+        x0 = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+        x1 = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+        x2 = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
+        x3 = read_particle_position_with_slot(particles, copy_state, p_d, slot_d)
 
     x02 = x2 - x0
     x03 = x3 - x0

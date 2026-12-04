@@ -26,6 +26,7 @@ from __future__ import annotations
 import warp as wp
 
 from newton._src.solvers.phoenx.access_mode import (
+    ACCESS_MODE_STATIC,
     synchronize_pose_velocity,
     synchronize_position_velocity,
 )
@@ -35,6 +36,7 @@ from newton._src.solvers.phoenx.particle import ParticleContainer, particle_set_
 
 __all__ = [
     "get_state_index",
+    "particle_access_flip_pending",
     "read_angular_velocity_unified",
     "read_orientation_unified",
     "read_particle_position_with_slot",
@@ -233,6 +235,26 @@ def read_particle_position_with_slot(
     if slot < wp.int32(0):
         return particles.position[particle_id]
     return copy_state.position[slot]
+
+
+@wp.func
+def particle_access_flip_pending(
+    particles: ParticleContainer,
+    copy_state: CopyStateContainer,
+    particle_id: wp.int32,
+    slot: wp.int32,
+    new_access_mode: wp.int32,
+) -> wp.bool:
+    """Whether :func:`set_particle_access_mode_with_slot` would change any state.
+
+    Lets a row load its access modes and positions in one round trip and
+    take the flip path only when needed; the flip itself then runs
+    unchanged, followed by a fresh position read.
+    """
+    if slot < wp.int32(0):
+        current = particles.access_mode[particle_id]
+        return current != new_access_mode and current != wp.int32(ACCESS_MODE_STATIC)
+    return copy_state.access_mode[slot] != new_access_mode
 
 
 @wp.func

@@ -173,6 +173,15 @@ _FAST_TAIL_SOLVE_CONTACT_INNER_SWEEPS = 1
 _FAST_TAIL_SOLVE_OUTER_ITERATION_CHUNK = 1
 _BLOCK_WORLD_SOLVE_INNER_SWEEPS = 1
 
+# Deformable row families present in a scene. Single-world sweeps compile
+# only the families present, so a cloth scene does not carry the tet and
+# hex row code (and its registers) and vice versa.
+DEFORMABLE_FAMILY_CLOTH_TRIANGLES = 1
+DEFORMABLE_FAMILY_CLOTH_BENDING = 2
+DEFORMABLE_FAMILY_SOFT_TETRAHEDRA = 4
+DEFORMABLE_FAMILY_SOFT_HEXAHEDRA = 8
+DEFORMABLE_FAMILIES_ALL = 15
+
 # Body-N dword offsets in the per-constraint header. Each constraint
 # type stores (type, body1, body2) at dwords 0/1/2 then extra bodies
 # at dwords 3/4 (cloth-tri uses body3 only; soft-tet and cloth-bend
@@ -245,6 +254,11 @@ def _rigid_singleton_lane_allocation(
 
 
 __all__ = [
+    "DEFORMABLE_FAMILIES_ALL",
+    "DEFORMABLE_FAMILY_CLOTH_BENDING",
+    "DEFORMABLE_FAMILY_CLOTH_TRIANGLES",
+    "DEFORMABLE_FAMILY_SOFT_HEXAHEDRA",
+    "DEFORMABLE_FAMILY_SOFT_TETRAHEDRA",
     "_PER_WORLD_COLORING_BLOCK_DIM",
     "_PER_WORLD_FAST_FAMILIES",
     "_STRAGGLER_BLOCK_DIM",
@@ -1219,6 +1233,7 @@ def _make_fast_tail_prepare_plus_iterate_kernel(
     has_soft_contact_pd: bool = False,
     cloth_support: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     cached_prepare: bool = False,
     enable_column_timers: bool = False,
     patch_friction: bool = False,
@@ -1265,6 +1280,7 @@ def _make_fast_tail_prepare_plus_iterate_kernel(
             cloth_support=cloth_support,
             enable_column_timers=enable_column_timers,
             soft_tet_neohookean=soft_tet_neohookean,
+            deformable_families=deformable_families,
             has_joints=has_joints,
             skip_joint_pgs=skip_joint_pgs,
             has_mass_splitting=False,
@@ -1279,6 +1295,7 @@ def _make_fast_tail_prepare_plus_iterate_kernel(
             cloth_support=cloth_support,
             enable_column_timers=enable_column_timers,
             soft_tet_neohookean=soft_tet_neohookean,
+            deformable_families=deformable_families,
             has_joints=has_joints,
             skip_joint_pgs=skip_joint_pgs,
             has_mass_splitting=False,
@@ -1664,6 +1681,7 @@ def _make_fast_tail_relax_kernel(
     has_soft_contact_pd: bool = False,
     cloth_support: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     enable_column_timers: bool = False,
     patch_friction: bool = False,
     fixed_tpw: int = 0,
@@ -1695,6 +1713,7 @@ def _make_fast_tail_relax_kernel(
             cloth_support=cloth_support,
             enable_column_timers=enable_column_timers,
             soft_tet_neohookean=soft_tet_neohookean,
+            deformable_families=deformable_families,
             has_joints=has_joints,
             skip_joint_pgs=skip_joint_pgs,
             has_mass_splitting=False,
@@ -2399,6 +2418,7 @@ def get_fast_tail_kernel(
     has_soft_contact_pd: bool = False,
     cloth_support: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     cached_prepare: bool = False,
     enable_column_timers: bool = False,
     serialize_overflow: bool = False,
@@ -2425,6 +2445,7 @@ def get_fast_tail_kernel(
             has_soft_contact_pd=has_soft_contact_pd,
             cloth_support=cloth_support,
             soft_tet_neohookean=soft_tet_neohookean,
+            deformable_families=deformable_families,
             cached_prepare=cached_prepare,
             enable_column_timers=enable_column_timers,
             serialize_overflow=serialize_overflow,
@@ -2445,6 +2466,7 @@ def get_fast_tail_kernel(
             has_soft_contact_pd=has_soft_contact_pd,
             cloth_support=cloth_support,
             soft_tet_neohookean=soft_tet_neohookean,
+            deformable_families=deformable_families,
             enable_column_timers=enable_column_timers,
             serialize_overflow=serialize_overflow,
             patch_friction=patch_friction,
@@ -3739,6 +3761,7 @@ def _make_singleworld_dispatch_func(
     *,
     cloth_support: bool,
     soft_tet_neohookean: bool,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     enable_column_timers: bool,
     has_joints: bool,
     skip_joint_pgs: bool,
@@ -3781,6 +3804,10 @@ def _make_singleworld_dispatch_func(
     )
 
     _joint_pgs_enabled = _make_joint_pgs_enabled_func(skip_frozen=has_sleeping, prepare=is_prepare or is_cached_prepare)
+    has_triangles = bool(deformable_families & DEFORMABLE_FAMILY_CLOTH_TRIANGLES)
+    has_bending = bool(deformable_families & DEFORMABLE_FAMILY_CLOTH_BENDING)
+    has_tets = bool(deformable_families & DEFORMABLE_FAMILY_SOFT_TETRAHEDRA)
+    has_hexes = bool(deformable_families & DEFORMABLE_FAMILY_SOFT_HEXAHEDRA)
 
     @wp.func
     def _dispatch_one_cid(
@@ -3915,6 +3942,8 @@ def _make_singleworld_dispatch_func(
         if not dispatched:
             if wp.static(cloth_support):
                 if cid < cloth_tri_end:
+                    if wp.static(not has_triangles):
+                        return
                     if wp.static(is_prepare):
                         cloth_triangle_prepare_for_iteration_at(
                             constraints, cid, bodies, particles, copy_state, num_bodies, parallel_id, idt
@@ -3932,25 +3961,26 @@ def _make_singleworld_dispatch_func(
                             sor_boost,
                         )
                     # Hinges merged into this triangle's row, solved after it.
-                    for k in range(3):
-                        hinge = cloth_triangle_hinge(constraints, cid, wp.int32(k))
-                        if hinge >= wp.int32(0):
-                            if wp.static(is_prepare):
-                                cloth_bending_prepare_for_iteration_at(
-                                    constraints, hinge, bodies, particles, copy_state, num_bodies, parallel_id, idt
-                                )
-                            else:
-                                cloth_bending_iterate_at(
-                                    constraints,
-                                    hinge,
-                                    bodies,
-                                    particles,
-                                    copy_state,
-                                    num_bodies,
-                                    parallel_id,
-                                    idt,
-                                    sor_boost,
-                                )
+                    if wp.static(has_bending):
+                        for k in range(3):
+                            hinge = cloth_triangle_hinge(constraints, cid, wp.int32(k))
+                            if hinge >= wp.int32(0):
+                                if wp.static(is_prepare):
+                                    cloth_bending_prepare_for_iteration_at(
+                                        constraints, hinge, bodies, particles, copy_state, num_bodies, parallel_id, idt
+                                    )
+                                else:
+                                    cloth_bending_iterate_at(
+                                        constraints,
+                                        hinge,
+                                        bodies,
+                                        particles,
+                                        copy_state,
+                                        num_bodies,
+                                        parallel_id,
+                                        idt,
+                                        sor_boost,
+                                    )
                     if wp.static(enable_column_timers):
                         constraint_accumulate_time_us(
                             constraints,
@@ -3959,6 +3989,8 @@ def _make_singleworld_dispatch_func(
                             elapsed_us(t0, read_global_timer_ns()),
                         )
                 elif cid < cloth_bend_end:
+                    if wp.static(not has_bending):
+                        return
                     if cloth_bending_is_owned(constraints, cid):
                         pass  # solved inside its triangle's row
                     elif wp.static(is_prepare):
@@ -3985,6 +4017,8 @@ def _make_singleworld_dispatch_func(
                             elapsed_us(t0, read_global_timer_ns()),
                         )
                 elif cid < soft_tet_end:
+                    if wp.static(not has_tets):
+                        return
                     if wp.static(soft_tet_neohookean):
                         if wp.static(is_prepare):
                             soft_tet_neohookean_prepare_for_iteration_at(
@@ -4031,6 +4065,8 @@ def _make_singleworld_dispatch_func(
                                 constraints, SOFT_TET_TIME_US_OFFSET, cid, elapsed_us(t0, read_global_timer_ns())
                             )
                 else:
+                    if wp.static(not has_hexes):
+                        return
                     if wp.static(is_prepare):
                         soft_hexahedron_prepare_for_iteration_at(
                             constraints, cid, bodies, particles, copy_state, num_bodies, parallel_id, idt
@@ -4443,6 +4479,7 @@ def _make_singleworld_head_color_func(
     cloth_support: bool,
     enable_column_timers: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -4474,6 +4511,7 @@ def _make_singleworld_head_color_func(
         cloth_support=cloth_support,
         enable_column_timers=enable_column_timers,
         soft_tet_neohookean=soft_tet_neohookean,
+        deformable_families=deformable_families,
         has_joints=has_joints,
         skip_joint_pgs=skip_joint_pgs,
         has_mass_splitting=has_mass_splitting,
@@ -4671,6 +4709,7 @@ def _make_singleworld_tail_color_func(
     cloth_support: bool,
     enable_column_timers: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -4701,6 +4740,7 @@ def _make_singleworld_tail_color_func(
         cloth_support=cloth_support,
         enable_column_timers=enable_column_timers,
         soft_tet_neohookean=soft_tet_neohookean,
+        deformable_families=deformable_families,
         has_joints=has_joints,
         skip_joint_pgs=skip_joint_pgs,
         has_mass_splitting=has_mass_splitting,
@@ -4850,6 +4890,7 @@ def _make_singleworld_persistent_kernel(
     cloth_support: bool,
     enable_column_timers: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -4883,6 +4924,7 @@ def _make_singleworld_persistent_kernel(
         cloth_support=cloth_support,
         enable_column_timers=enable_column_timers,
         soft_tet_neohookean=soft_tet_neohookean,
+        deformable_families=deformable_families,
         has_joints=has_joints,
         has_contacts=has_contacts,
         skip_joint_pgs=skip_joint_pgs,
@@ -5001,6 +5043,7 @@ def _make_singleworld_fused_kernel(
     cloth_support: bool,
     enable_column_timers: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -5025,6 +5068,7 @@ def _make_singleworld_fused_kernel(
         cloth_support=cloth_support,
         enable_column_timers=enable_column_timers,
         soft_tet_neohookean=soft_tet_neohookean,
+        deformable_families=deformable_families,
         has_joints=has_joints,
         has_contacts=has_contacts,
         skip_joint_pgs=skip_joint_pgs,
@@ -5127,6 +5171,7 @@ def get_singleworld_kernel(
     cloth_support: bool,
     enable_column_timers: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -5170,6 +5215,7 @@ def get_singleworld_kernel(
         "cloth_support": cloth_support,
         "enable_column_timers": enable_column_timers,
         "soft_tet_neohookean": soft_tet_neohookean,
+        "deformable_families": deformable_families,
         "has_joints": has_joints,
         "has_contacts": has_contacts,
         "skip_joint_pgs": skip_joint_pgs,
@@ -5433,6 +5479,7 @@ def get_multiworld_mass_splitting_kernel(
     cloth_support: bool,
     enable_column_timers: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -5463,6 +5510,7 @@ def get_multiworld_mass_splitting_kernel(
         cloth_support=cloth_support,
         enable_column_timers=enable_column_timers,
         soft_tet_neohookean=soft_tet_neohookean,
+        deformable_families=deformable_families,
         has_joints=has_joints,
         skip_joint_pgs=skip_joint_pgs,
         has_mass_splitting=True,
@@ -5676,6 +5724,7 @@ def get_multiworld_mass_splitting_overflow_kernel(
     cloth_support: bool,
     enable_column_timers: bool = False,
     soft_tet_neohookean: bool = False,
+    deformable_families: int = DEFORMABLE_FAMILIES_ALL,
     has_joints: bool = True,
     has_contacts: bool = True,
     skip_joint_pgs: bool = False,
@@ -5692,6 +5741,7 @@ def get_multiworld_mass_splitting_overflow_kernel(
         cloth_support=cloth_support,
         enable_column_timers=enable_column_timers,
         soft_tet_neohookean=soft_tet_neohookean,
+        deformable_families=deformable_families,
         has_joints=has_joints,
         skip_joint_pgs=skip_joint_pgs,
         has_mass_splitting=True,

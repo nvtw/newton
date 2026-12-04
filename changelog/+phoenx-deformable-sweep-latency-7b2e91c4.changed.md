@@ -1,0 +1,1 @@
+Speed up PhoenX cloth and soft-body solves by compiling only the deformable row types a scene uses and by loading each row's particle state in one memory round trip (11-20% faster per frame on the measured cloth grids and tet block). No configuration changes are required.

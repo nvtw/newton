@@ -224,6 +224,10 @@ from newton._src.solvers.phoenx.simulation_kernels import (
     _PER_WORLD_COLORING_BLOCK_DIM,
     _PER_WORLD_FAST_FAMILIES,
     _STRAGGLER_BLOCK_DIM,
+    DEFORMABLE_FAMILY_CLOTH_BENDING,
+    DEFORMABLE_FAMILY_CLOTH_TRIANGLES,
+    DEFORMABLE_FAMILY_SOFT_HEXAHEDRA,
+    DEFORMABLE_FAMILY_SOFT_TETRAHEDRA,
     ONE_LAUNCH_BLOCK_DIM,
     _add_scan_block_offsets_kernel,
     _collapse_direct_equality_elements_kernel,
@@ -6731,9 +6735,16 @@ class PhoenXWorld:
             or self.num_cloth_bending > 0
             or self.num_soft_hexahedra > 0
         )
+        families = (
+            (DEFORMABLE_FAMILY_CLOTH_TRIANGLES if self.num_cloth_triangles > 0 else 0)
+            | (DEFORMABLE_FAMILY_CLOTH_BENDING if self.num_cloth_bending > 0 else 0)
+            | (DEFORMABLE_FAMILY_SOFT_TETRAHEDRA if self.num_soft_tetrahedra > 0 else 0)
+            | (DEFORMABLE_FAMILY_SOFT_HEXAHEDRA if self.num_soft_hexahedra > 0 else 0)
+        )
         return {
             "cloth_support": cloth_on,
             "soft_tet_neohookean": bool(self._soft_tet_uses_neohookean),
+            "deformable_families": families,
             "enable_column_timers": self.enable_column_timers,
             "has_joints": self.num_joints > 0,
             "skip_joint_pgs": self._skip_all_joint_pgs(),
