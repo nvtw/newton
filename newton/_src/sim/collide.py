@@ -1317,6 +1317,7 @@ def _estimate_triangle_pair_details(
     planar_sdf_mask: np.ndarray,
     hydroelastic: bool,
     variant_row_mask: np.ndarray | None = None,
+    dynamic_rows: np.ndarray | None = None,
 ) -> _TrianglePairCountEstimate:
     """Estimate the triangle-pair and global contact-reducer capacity from the model.
 
@@ -1349,6 +1350,7 @@ def _estimate_triangle_pair_details(
         planar_sdf_mask: Routed shapes with SDF edge data.
         hydroelastic: Whether hydroelastic-hydroelastic pairs use their own reducer.
         variant_row_mask: Variant rows, whose current type does not limit the pairs they can route.
+        dynamic_rows: Rows reserved for runtime shapes, which count as shapes on bodies.
 
     Returns:
         The estimated capacity, never below ``_TRIANGLE_PAIRS_MIN_CAPACITY``, and its inputs.
@@ -1369,9 +1371,13 @@ def _estimate_triangle_pair_details(
         )
         source = "shape pairs"
     else:
+        shape_body = model.shape_body.numpy()
+        if dynamic_rows is not None:
+            # Reserved rows have no body until a solver spawns one, but then move.
+            shape_body = np.where(dynamic_rows, np.maximum(shape_body, 0), shape_body)
         pairs_per_bucket, participants_per_bucket = _count_routed_pairs_from_masks(
             shape_world,
-            model.shape_body.numpy(),
+            shape_body,
             collide_mask,
             mesh_like_mask,
             planar_sdf_mask,
@@ -2966,6 +2972,7 @@ class CollisionPipeline:
                         planar_sdf_capacity,
                         hydroelastic=hydroelastic_sdf is not None,
                         variant_row_mask=None if variant_options is None else variant_options.row_mask,
+                        dynamic_rows=dynamic_rows,
                     )
                     max_triangle_pairs = _resolve_auto_triangle_pairs(
                         triangle_pair_estimate,

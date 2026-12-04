@@ -77,6 +77,7 @@ from ..geometry.flags import ShapeFlags
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_cached_sampling import SDFCachedSampling
 from ..geometry.sdf_contact import (
+    MESH_FLAT_EDGE_CAPACITY,
     MESH_SDF_BLOCK_DIM,
     MeshEdgeTree,
     compute_block_counts_from_weights,
@@ -3586,6 +3587,11 @@ class NarrowPhase:
             self._flat_mesh_blocks = wp.empty(
                 self.num_mesh_mesh_blocks if self._flat_mesh_kernels else 0, dtype=int, device=device
             )
+            self._flat_mesh_edges = wp.empty(
+                self.num_mesh_mesh_blocks * MESH_FLAT_EDGE_CAPACITY if self._flat_mesh_kernels else 0,
+                dtype=wp.vec3i,
+                device=device,
+            )
             self.mesh_mesh_target_blocks = target_blocks
             mesh_mesh_scan_size = self.max_mesh_mesh_pairs + 1
             self.mesh_mesh_block_offsets = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
@@ -4540,6 +4546,7 @@ class NarrowPhase:
                         self._edge_cluster_scratch,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,
+                        self._flat_mesh_edges,
                         reducer_data,
                         self.num_mesh_mesh_blocks,
                     ]

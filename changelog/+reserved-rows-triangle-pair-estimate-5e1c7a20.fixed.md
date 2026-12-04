@@ -1,0 +1,1 @@
+Fix the automatic `max_triangle_pairs` of `CollisionPipeline` for models with rows reserved for runtime mesh shapes; it counted them as static and fell to its minimum, so mesh contact candidates overflowed and were dropped.

@@ -3424,6 +3424,29 @@ class TestShapePairsMaxScaling(unittest.TestCase):
         self.assertTrue(has_generic_convex_pairs)
         self.assertEqual(estimate, 2)
 
+    def test_triangle_pair_estimate_counts_reserved_mesh_rows(self):
+        """Budget mesh-reduction candidates for reserved rows that runtime mesh bodies will fill."""
+
+        def estimate(reserved):
+            builder = newton.ModelBuilder()
+            builder.add_shape_mesh(-1, mesh=newton.Mesh.create_box(5.0, 5.0, 0.1))
+            prototype = builder.add_shape_mesh(
+                -1,
+                xform=wp.transform((0.0, 0.0, -50.0), wp.quat_identity()),
+                mesh=newton.Mesh.create_box(0.1, 0.1, 0.1),
+            )
+            builder.reserve_dynamic_capacity(bodies=reserved, shapes=reserved, prototype_shapes=[prototype])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                pipeline = newton.CollisionPipeline(builder.finalize(), broad_phase="sap")
+            return pipeline.narrow_phase.max_triangle_pairs
+
+        small, large = estimate(4000), estimate(8000)
+        # Three neighbor pairs per runtime shape at 128 candidates each, above the 1M floor.
+        self.assertGreaterEqual(small, 128 * 3 * 4000)
+        self.assertGreaterEqual(large, 128 * 3 * 8000)
+        self.assertLess(large, 128 * 3 * 8100)
+
     def test_mesh_work_buffers_use_category_bounds(self):
         """Size mesh work buffers from exact routed shape categories."""
         builder = newton.ModelBuilder()

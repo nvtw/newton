@@ -334,17 +334,15 @@ class Example:
         self.model = builder.finalize()
         self.body_start = self.model._dynamic_capacity.body_start
         # Deep piles of concave bodies touch many neighbors, so size pairs and contacts per monkey.
-        # TODO: Return to the solver's default pipeline once its capacity estimates count runtime
-        # (reserved) mesh shapes; the default broad-phase pair, contact, and mesh-reduction
-        # candidate budgets overflow here (local_studies/ultimate_physics_engine/ENGINE_RESEARCH.md).
+        # TODO: Return to the solver's default pipeline once its pair and contact estimates count
+        # runtime (reserved) mesh shapes, as the mesh-reduction candidate estimate does; their
+        # defaults overflow here (local_studies/ultimate_physics_engine/ENGINE_RESEARCH.md).
         self.pipeline = newton.CollisionPipeline(
             self.model,
             broad_phase="sap",
             contact_matching="sticky",
             shape_pairs_max=args.pairs_per_body * capacity,
             rigid_contact_max=args.contacts_per_body * capacity,
-            # Mesh contact candidates before reduction; deterministic reduction caps this at 2**22 - 1.
-            max_triangle_pairs=min(args.contacts_per_body * capacity, (1 << 22) - 1),
         )
         self.solver = SolverPhoenX(
             self.model,

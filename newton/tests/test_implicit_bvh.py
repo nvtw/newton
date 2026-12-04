@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 import warp as wp
 
+from newton._src.geometry.implicit_bvh import implicit_bvh_query_aabb_next_in_subtree
 from newton.geometry import (
     ImplicitBvh,
     ImplicitBvhData,
@@ -41,6 +42,24 @@ def _aabb_hits(
         n += 1
         q = implicit_bvh_query_aabb_next(tree, q)
     counts[i] = n
+
+
+@wp.kernel
+def _aabb_subtree_hits(
+    tree: ImplicitBvhData,
+    qlo: wp.array[wp.vec3],
+    qhi: wp.array[wp.vec3],
+    first_root: int,
+    seen: wp.array2d[wp.int32],
+):
+    i, j = wp.tid()
+    q = implicit_bvh_query_aabb(tree, qlo[i], qhi[i])
+    root = first_root + j
+    q.node = wp.where(tree.item_count > 0, root, 0)
+    q = implicit_bvh_query_aabb_next_in_subtree(tree, q, root)
+    while q.item >= 0:
+        wp.atomic_add(seen, i, q.item, 1)
+        q = implicit_bvh_query_aabb_next_in_subtree(tree, q, root)
 
 
 @wp.struct
@@ -265,6 +284,38 @@ class TestImplicitBvh(unittest.TestCase):
         )
         np.testing.assert_array_equal(tree.leaf_item.numpy()[slots[:n]], np.arange(n))
         self._check_all(tree, lo2_np, hi2_np, n, rng)
+
+    def test_subtree_walks_partition_aabb_hits(self):
+        """Walks restricted to the subtrees of one tree level report every hit exactly once."""
+        device = self.device
+        rng = np.random.default_rng(19)
+        for n in (1, 3, 300, 2000):
+            lo_np, hi_np = _random_boxes(rng, n)
+            tree = ImplicitBvh(n, device=device)
+            tree.build(wp.array(lo_np, dtype=wp.vec3, device=device), wp.array(hi_np, dtype=wp.vec3, device=device))
+            nq = 64
+            qlo_np, qhi_np = _random_boxes(rng, nq)
+            overlap = (qlo_np[:, None] <= hi_np[None, :n]).all(-1) & (lo_np[None, :n] <= qhi_np[:, None]).all(-1)
+            # Every complete level from the root down, the deepest one holding leaves for small trees.
+            depth = 0
+            while (1 << depth) <= max(tree.deep_start // 2, 1):
+                with self.subTest(n=n, depth=depth):
+                    seen = wp.zeros((nq, n), dtype=wp.int32, device=device)
+                    level = 1 << depth
+                    wp.launch(
+                        _aabb_subtree_hits,
+                        dim=(nq, level),
+                        inputs=[
+                            tree.data,
+                            wp.array(qlo_np, dtype=wp.vec3, device=device),
+                            wp.array(qhi_np, dtype=wp.vec3, device=device),
+                            level,
+                            seen,
+                        ],
+                        device=device,
+                    )
+                    np.testing.assert_array_equal(seen.numpy(), overlap.astype(np.int32))
+                depth += 1
 
     def test_slack_and_clustered(self):
         """Spare leaf slots and clustered boxes stay exact."""

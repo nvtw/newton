@@ -1703,6 +1703,122 @@ Measured and not kept:
 | Sleepers keep their mass in the solve | ghost velocity woke them each step |
 | Wake only when the contact point moves toward the sleeper | 4k: 67.3%, 13.74 ms; 24k: 53.3%, 50.41 ms; but a support sliding or falling away leaves its sleeping load floating (regression test: load moves 0.0 mm) |
 
+Collision-only time (`collide()` alone, graph replay, median of 20)
+after the cluster cull: 6.9 ms at 4,000 monkeys, 61.7 ms at 24,000
+(1.90M rows, 700k mesh-mesh pairs, 99% awake). Breakdown at 24k by
+disabling stages at run time: pair setup + cluster and edge cull 34.0
+ms, edge search 5.0, contact geometry 5.4, reduction and export 9.0,
+flat pass ~8. At 4k the cull tests 67M edges per frame in 2.1M
+surviving clusters (of 5.3M tested) and accepts 5.4M (8%).
+
+Kept: flat-sample edge list. The ordinary mesh-mesh pass flagged a block
+when any of its samples had a flat SDF gradient, and the flat pass
+replayed all edges of that block. A block grid-strides over ~230 pairs
+at 24k, so one flagged block was a long serial tail. The ordinary pass
+now lists up to `MESH_FLAT_EDGE_CAPACITY` = 256 (combo, mode, edge)
+entries per block and the flat pass revisits only those; a block that
+overflows replays as before. Contacts are bitwise those of the replay
+(test). Collide 24k: 61.7 -> 53.4 ms; 4k: 6.97 -> 6.90 (no flat blocks
+there). Nut and bolt has no flat blocks either; its A/B against the
+cluster commit is 37.2 / 37.4 vs 37.6 ms (second pair; the first new run
+read 40.7 under a concurrent test job). Toybox, bucket, ring toss
+unchanged in time and contacts.
+
+Kept: parallel edge-tree walk. Disabling stage by stage at 24k showed
+that the pairs of monkeys with Sponza's tree-backed edge set (24k of 700k
+pairs) cost ~11.5 ms. Every lane stepped through all hits of the
+pair's tree query in the same order and kept every 128th, which makes the
+traversal a serial chain of dependent node loads per block. Now the block
+expands the query's overlapping nodes breadth-first (deterministic order
+by a block scan, so all blocks of a pair agree on the frontier) until the
+frontier would outgrow the block, the pair's blocks take turns over its
+entries, and each lane walks the subtree of one entry
+(`implicit_bvh_query_aabb_next_in_subtree`). Hits and contacts are
+unchanged: tree vs walk tests for both mesh-mesh kernels, a BVH test
+that the subtree walks of a level partition the hits, and the 1,500-monkey
+flood is bitwise identical to the previous commit over 600 frames
+(body_q and contact hashes every 100 frames). A first version that
+pushed the frontier with atomics gave each block of a pair a different
+frontier, so edges were walked twice or never; the hash check caught it.
+
+| scene | before | after |
+|-------|--------|-------|
+| flood 4k collide | 6.90 ms | 5.51 ms |
+| flood 4k physics | 14.5 ms/frame | 12.9 |
+| flood 24k collide | 53.4 ms | 48.9 |
+| PhoenX nut and bolt | 37.62 / 37.50 | 23.39 / 23.36 |
+| mesh toybox | 2.664 / 2.660 | 2.663 / 2.669 |
+| monkey bucket | 7.371 / 7.379 | 7.404 / 7.405 |
+| ring toss | 3.039 / 3.033 | 3.057 / 3.049 |
+
+Contacts unchanged in toybox, bucket, ring toss; nut and bolt varies
+run to run in both columns.
+
+Measured and not kept (cull):
+
+| idea | result |
+|------|--------|
+| Min pyramid of the stored samples per coarse cell, rejecting a cluster when the bound over its box exceeds the contact threshold (rigorous for every sampler) | no cluster is rejected: Suzanne's SDF has 7x7x7 coarse cells and Sponza's ~0.6 m cells, so every cell a cluster near a monkey touches holds surface samples. 24k collide 54.6 vs 54.7 ms |
+| Upper estimate for any finer bound: reject a cluster when the SDF at its center exceeds radius + threshold (not rigorous) | 4k collide 7.16 -> 7.02 ms (-2%) and 5 contacts differ; the clusters that pass the box gate really lie near the other surface, so a finer pyramid cannot pay for itself |
+
+Reducer overflow at 24k. The example sized the mesh-reduction candidate
+buffer at 128 per monkey (3.07M); 24k needs 3.20M, so ~540k candidates a
+frame were dropped (reported by the overflow warning): 1.92M instead of
+2.02M rows, and the run was nondeterministic. Kept: the automatic
+`max_triangle_pairs` estimate now counts rows reserved for runtime shapes
+as shapes on bodies; it treated them as static (no body yet) and fell to
+its 1M floor. The flood now uses the estimate (9.2M, clipped with a
+warning to the deterministic packing limit 2^22 - 1 = 4.19M) instead of
+its own constant: 276 MiB of triangle-pair and reducer buffers against
+~220 MiB before. At 4k nothing overflowed and the run is bitwise
+unchanged over 900 frames; its budget grows from 512k to 1.54M, and the
+4x larger reduction hashtable that comes with it cuts 4k collide from
+5.28 to 4.74 ms. 24k: 0 overflows (3.20M candidates), 2.02M rows,
+collide 46.5 ms, and two 4,200-frame runs hash identically. The 24k
+hashtable (2^20 entries for 840k keys) still warns that it is over 80%
+full.
+
+Rejected: block-local pre-reduction of reducer candidates. Every reducer
+slot (12 normal bins x 6 spatial directions + depth, 100 voxel depth
+slots) is an atomic max over (priority, score, fingerprint, id), and the
+fingerprint is unique per pair key, so a slot's winner is the maximum
+over its candidates and also over the candidates of its own block.
+Dropping contacts that hold no block maximum (shared-memory atomic max
+over the block's 184 slots) is therefore exact: rows bitwise identical
+at 4k over 900 frames, and a test failed when voxel holders were
+ignored. It does not pay, because the global reducer already pre-prunes
+by reading the slots: 4k sends 446k candidates for 255k rows, so at most
+the excess can go, and survivors still pay the hashtable probe.
+
+| variant (collide ms, candidates) | 4k | 24k, enough candidate room |
+|------|------|------|
+| base | 5.28, 446k | 46.5, 3.20M |
+| per drain round, two barriers per round | 5.88, 350k | - |
+| running maximum per (pair, block) combo, no barrier per round | 5.61, 365k | 49.0, 2.87M |
+
+Also rejected: a combo -> pair table replacing the global kernel's binary
+search over block offsets: bitwise identical, 4k collide 5.35 -> 5.30 ms,
+24k within noise.
+
+Fewer rows per pair. Reducer state at 4k: 14.5k touching pairs, 255k
+rows (17.6 per pair), 64.3k normal-bin entries and 46.2k voxel entries;
+4.43 normal bins per pair (p50 5, p90 7, max 12) and 3.32 distinct
+winners per bin (1..7 winners: 12.2k, 10.5k, 11.4k, 13.4k, 10.4k, 4.6k,
+1.9k bins). Exporting no spatial slot of any normal bin (deepest and
+voxel slots only) bounds what a manifold rule can save: 255k -> 90k rows
+and 12.2 -> 9.8 ms/frame. A curved Suzanne patch spreads its normals over
+~5 bins of ~3 points each, so the rows come from bins per pair, not from
+crowded bins. Measured and not kept (4k flood, ms/frame of the run, same
+script; base 12.2-13.0 ms across sessions):
+
+| idea | result |
+|------|--------|
+| 4-point manifold per normal bin (deepest, farthest, largest triangle, largest added area; voxel slots kept) | rows -8% (235k), physics 12.17 -> 12.55 ms, collide +0.3 ms, awake 0.870 -> 0.891 |
+| Per-pair patches: the deepest winner seeds a patch of winners within an angle of its normal, 4 points per patch, normal of the seed | 10 deg: rows -0.3%, 13.03 -> 14.49 ms; 20 deg: -12%, 13.40 ms, awake 0.838; 30 deg: -13%, 13.23 ms, awake 0.923 and median speeds +17%. The thread-per-pair selection costs 0.8-1.6 ms of collide |
+| Reduction hashtable factor 0.25 -> 0.5 | 24k collide 46.46 -> 45.47 ms (-2%), 4k within noise, +71 MiB |
+| Pair pre-test with the kernel's own cluster and tree-root box gates, per pair before the mesh kernel | keeps 48.7k of 57.8k pairs at 4k and 533k of 687k at 24k (touching: 14.5k and ~110k); box gates on 32-edge cluster spheres are far looser than the SDF, so at most ~2 ms of the 24k per-combo setup could go. Not built |
+| Direct-mapped reducer slots per pair instead of the hashtable | not built: 184 slots (1,472 B) per pair, 785 MB for the 533k pre-tested pairs at 24k against 71 MiB of hashtable, and probing is not the cost (a 2x table saves 2%) |
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
