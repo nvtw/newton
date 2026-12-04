@@ -1,0 +1,1 @@
+Speed up contacts between mesh triangles and convex hulls on CUDA: a hull whose support scans all its vertices now samples the five contact-manifold directions in one pass, and the mesh-triangle contact kernel keeps more warps resident. No API or configuration changes are required.

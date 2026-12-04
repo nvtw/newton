@@ -3266,7 +3266,18 @@ def create_export_marked_contacts_kernel(writer_func: Any):
     return export_marked_contacts_kernel
 
 
-@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
+# Register cap of the mesh-triangle contact kernel. Uncapped it takes 255
+# registers, eight one-warp blocks per SM; each lane runs a long, latency-bound
+# GJK/MPR query, so half again as many resident warps finish sooner despite spills.
+_MESH_TRIANGLE_MAX_REGISTERS = 168
+
+
+@wp.kernel(
+    enable_backward=False,
+    module="unique",
+    module_options=WARP_DETERMINISM_OFF,
+    cuda_max_registers=_MESH_TRIANGLE_MAX_REGISTERS,
+)
 def mesh_triangle_contacts_to_reducer_kernel(
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],

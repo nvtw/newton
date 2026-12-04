@@ -19,7 +19,16 @@ from typing import Any
 
 import warp as wp
 
-from newton._src.geometry.support_function import GeoTypeEx, _has_verified_hull
+from newton._src.geometry.support_function import (
+    GeoTypeEx,
+    _has_verified_hull,
+    convex_support_is_accelerated,
+    support_map,
+    support_map_accelerated,
+    support_map_lean,
+    support_map_lean_accelerated,
+    unpack_mesh_ptr,
+)
 from newton._src.math import orthonormal_basis
 
 from .contact_data import ContactData, contact_separation
@@ -46,6 +55,54 @@ COS_WIDE_TILT_ANGLE = wp.static(math.cos(WIDE_TILT_ANGLE_RAD))
 # Sampled support points of one shape (one row per sample) and their contact distances.
 _SamplePoints = wp.types.matrix(shape=(5, 3), dtype=wp.float32)
 _SampleDistances = wp.types.vector(length=5, dtype=wp.float32)
+_SampleIndices = wp.types.vector(length=5, dtype=wp.int32)
+
+
+@wp.func
+def _pentagon_angle(e: int) -> wp.vec2:
+    """Return the cosine and sine of the ``e``-th of five evenly spaced angles around the normal."""
+    c = float(1.0)
+    s = float(0.0)
+    if e == 1:
+        c = wp.static(math.cos(2.0 * math.pi / 5.0))
+        s = wp.static(math.sin(2.0 * math.pi / 5.0))
+    elif e == 2:
+        c = wp.static(math.cos(4.0 * math.pi / 5.0))
+        s = wp.static(math.sin(4.0 * math.pi / 5.0))
+    elif e == 3:
+        c = wp.static(math.cos(6.0 * math.pi / 5.0))
+        s = wp.static(math.sin(6.0 * math.pi / 5.0))
+    elif e == 4:
+        c = wp.static(math.cos(8.0 * math.pi / 5.0))
+        s = wp.static(math.sin(8.0 * math.pi / 5.0))
+    return wp.vec2(c, s)
+
+
+@wp.func
+def scan_convex_mesh_supports(geom: Any, directions: _SamplePoints) -> _SamplePoints:
+    """Return the convex-mesh support of each row of ``directions`` from one pass over the vertices.
+
+    Each row equals the support of a full vertex scan: the first vertex with the
+    largest dot product with the scaled direction.
+    """
+    mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
+    scaled = _SamplePoints()
+    best_dot = _SampleDistances()
+    best_index = _SampleIndices()
+    for row in range(5):
+        scaled[row] = wp.cw_mul(directions[row], geom.scale)
+        best_dot[row] = -1.0e10
+    for i in range(mesh.points.shape[0]):
+        point = mesh.points[i]
+        for row in range(5):
+            value = wp.dot(point, scaled[row])
+            if value > best_dot[row]:
+                best_dot[row] = value
+                best_index[row] = i
+    supports = _SamplePoints()
+    for row in range(5):
+        supports[row] = wp.cw_mul(mesh.points[best_index[row]], geom.scale)
+    return supports
 
 
 @wp.func
@@ -831,6 +888,10 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             direction = wp.quat_rotate_inv(relative_orientation_b, direction)
         return contact_plane_is_supporting(geom, direction, plane_d, provider)
 
+    # Support maps whose convex-mesh support scans every vertex, always or without acceleration data.
+    always_scans = support_func in (support_map, support_map_lean)
+    scans_unaccelerated = support_func in (support_map_accelerated, support_map_lean_accelerated)
+
     if _support_funcs is not None:
         _support_map_b = _support_funcs[0]
     else:
@@ -1191,18 +1252,6 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             Number of valid contact points written (0-5).
         """
 
-        # Precomputed cos/sin for 5 evenly spaced pentagonal angles (0, 72, 144, 216, 288 deg).
-        PENT_COS_0 = float(1.0)
-        PENT_SIN_0 = float(0.0)
-        PENT_COS_1 = wp.static(math.cos(2.0 * math.pi / 5.0))
-        PENT_SIN_1 = wp.static(math.sin(2.0 * math.pi / 5.0))
-        PENT_COS_2 = wp.static(math.cos(4.0 * math.pi / 5.0))
-        PENT_SIN_2 = wp.static(math.sin(4.0 * math.pi / 5.0))
-        PENT_COS_3 = wp.static(math.cos(6.0 * math.pi / 5.0))
-        PENT_SIN_3 = wp.static(math.sin(6.0 * math.pi / 5.0))
-        PENT_COS_4 = wp.static(math.cos(8.0 * math.pi / 5.0))
-        PENT_SIN_4 = wp.static(math.sin(8.0 * math.pi / 5.0))
-
         a_count = int(0)
         b_count = int(0)
 
@@ -1250,25 +1299,30 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         local_ta_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_a)
         local_tb_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_b)
 
+        # Sample B first. A convex mesh whose support scans all vertices is sampled
+        # in all five directions in one pass over them.
+        scan_b = False
+        if wp.static(always_scans or scans_unaccelerated):
+            scan_b = geom_b.shape_type == int(GeoType.CONVEX_MESH)
+            if wp.static(scans_unaccelerated):
+                scan_b = scan_b and not convex_support_is_accelerated(geom_b, data_provider)
+        samples_b = _SamplePoints()
         for e in range(5):
-            c = PENT_COS_0
-            s = PENT_SIN_0
-            if e == 1:
-                c = PENT_COS_1
-                s = PENT_SIN_1
-            elif e == 2:
-                c = PENT_COS_2
-                s = PENT_SIN_2
-            elif e == 3:
-                c = PENT_COS_3
-                s = PENT_SIN_3
-            elif e == 4:
-                c = PENT_COS_4
-                s = PENT_SIN_4
+            angle = _pentagon_angle(e)
+            c_sin = angle[0] * SIN_TILT_ANGLE
+            s_sin = angle[1] * SIN_TILT_ANGLE
+            samples_b[e] = local_normal_b * COS_TILT_ANGLE + c_sin * local_ta_b + s_sin * local_tb_b
+        if scan_b:
+            samples_b = scan_convex_mesh_supports(geom_b, samples_b)
+        else:
+            for e in range(5):
+                samples_b[e] = support_contact_feature(geom_b, samples_b[e], local_feature_normal_b, data_provider)
 
+        for e in range(5):
+            angle = _pentagon_angle(e)
             cos_tilt = COS_TILT_ANGLE
-            c_sin = c * SIN_TILT_ANGLE
-            s_sin = s * SIN_TILT_ANGLE
+            c_sin = angle[0] * SIN_TILT_ANGLE
+            s_sin = angle[1] * SIN_TILT_ANGLE
 
             # Shape A: direction and result both in A-local frame, zero quaternion ops.
             dir_a = normal * cos_tilt + c_sin * tangent_a + s_sin * tangent_b
@@ -1280,10 +1334,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 points_a[a_count - 1] = pt_a_3d
                 plane_tracker_a = update_incremental_plane_tracker(plane_tracker_a, pt_a_3d, a_count - 1, planar_a)
 
-            # Shape B: direction in B-local, result transformed to A-local.
-            local_dir_b = local_normal_b * cos_tilt + c_sin * local_ta_b + s_sin * local_tb_b
-            pt_b_local = support_contact_feature(geom_b, local_dir_b, local_feature_normal_b, data_provider)
-            pt_b_3d = wp.quat_rotate(relative_orientation_b, pt_b_local) + relative_position_b
+            # Shape B: the B-local sample transformed to A-local.
+            pt_b_3d = wp.quat_rotate(relative_orientation_b, samples_b[e]) + relative_position_b
             projected_b = pt_b_3d - center
             pt_b_2d = wp.vec2(wp.dot(tangent_a, projected_b), wp.dot(tangent_b, projected_b))
             b_count, was_added_b = add_contact_feature_point(b_buffer, points_b, b_count, pt_b_2d, pt_b_3d, EPS)
