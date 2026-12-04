@@ -1495,10 +1495,44 @@ Measured and not kept:
 | Four lanes per column load the next four rows at once, one row each, then solve them in order with velocity shuffles (lean unpacked sweeps, iterate and relax) | tower grid 102.7 -> 96.6 ms, box grid 12.3 -> 14.5 ms (4x fewer columns in flight), and not bitwise: identical code with one lane per group already differs at 3e-8 m/s after three frames |
 | Cached warm start: a column's rows load four at a time (unrolled, sums in row order) | bitwise; tower grid 98.4 -> 97.4, box grid 12.51 -> 12.43, bed 46.5 -> 47.1 ms (noise) |
 
-The remaining lever for the thread-per-column sweeps is the L1 footprint of
-a row (one sector per field per row): a layout whose iterate fields of a row
-share lines, or vector loads of a row's fields, without making the
-color-packed (lane-per-row) Kapla sweep less coalesced.
+The remaining lever for the thread-per-column sweeps was the L1 footprint of
+a row (one sector per field per row); see the next section.
+
+## Contact row groups (2026-12-04)
+
+Contact tiles now store fields in groups of four dwords,
+`[tile, group, k % 16, field % 4]`, with the derived fields ordered so that
+a rigid row solve reads six 16-byte groups: frame (normal, tangent1 x;
+tangent1 y z, anchors), `(eff_n, eff_t1, eff_t2, bias)`, `(bias_t1,
+bias_t2, mobility_nt1, mobility_nt2)`, `(mobility_t1t2, r0)` and `(r1,
+pd_eff_soft)`. Prepare, rebase, ingest and the row copies store whole
+groups; storing single fields 16 bytes apart made them 1.3-2x slower
+under Kapla until they did. A warp whose lanes take consecutive rows still
+reads whole lines. Layout only: every state hash is unchanged.
+
+Captured ms/frame on the laptop GPU, best of three, interleaved:
+
+| scene | before | after |
+|-------|--------|-------|
+| tower grid | 94.39 | 66.72 |
+| box grid | 12.31 | 10.89 |
+| bottle bed | 46.05 | 43.06 |
+| Kapla | 91.70 | 91.15 |
+| bike | 96.17 | 95.90 |
+| mixed playground | 220.13 | 216.12 |
+
+Geometric mean 1.10x. Nsight Compute on one tower-grid iterate launch:
+global load sectors 11.46M -> 6.41M, requests 479k -> 266k, DRAM read
+266 -> 93 MB, L1 hit 34 -> 51%, L2 hit 33 -> 52%, still 190 registers.
+Kapla under locked clocks: frame 101.4 -> 100.9 ms, its cooperative iterate
+unchanged (61.44 -> 61.56 ms).
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Load the next row's six groups while the current row solves | bitwise; tower 67.3 -> 66.3 ms, box unchanged (1.5%) |
+| Tiles of 1, 2, 4 or 8 contacts instead of 16 | bitwise; tower 67.1 -> 63.5 / 64.3 / 65.3 / 67.2 ms and box 10.85 -> 10.9 / 10.64 / 10.7 / 10.85 ms, but Kapla 91.3 -> 93.0 (1) and 92.7 (2) ms, mostly in the lane-per-row rebase kernel (+0.8 ms per frame at width 2); the bed is unchanged. A width per container (wide for packed rows, narrow for island sweeps) would need runtime tile shifts in every accessor for about 1% geometric mean |
 
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
