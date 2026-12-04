@@ -1,0 +1,1 @@
+Speed up mesh-versus-texture-SDF contacts in piles of meshes: a one-warp pass first drops the pair directions whose edge search accepts no edge, so pairs whose bounds overlap but whose surfaces stay apart no longer occupy a contact block; contacts are unchanged.

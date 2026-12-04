@@ -1555,6 +1555,7 @@ def compute_mesh_mesh_edge_counts(
     shape_sdf_index: wp.array[wp.int32],
     texture_sdf_table: wp.array[TextureSDFData],
     mesh_edge_trees: wp.array[MeshEdgeTree],
+    edge_modes: wp.array[wp.int32],
     minimum_edges_per_block: wp.array[wp.int32],
     edge_counts: wp.array[wp.int32],
     total_edge_count: wp.array[wp.int32],
@@ -1568,9 +1569,18 @@ def compute_mesh_mesh_edge_counts(
     :class:`MeshEdgeTree` facing a texture SDF small enough for its tree
     (:func:`mesh_edge_set_coverage_bound`) only visits the edges near that SDF,
     so it counts as one block's worth of edges at most.
+
+    With ``edge_modes`` from :func:`mark_mesh_mesh_edge_modes` (empty to skip), a pair
+    without a marked mode gets no work: a zero budget per block, which
+    :func:`compute_block_counts_from_weights` turns into no block.
     """
     pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
     for i in range(wp.tid(), pair_count, total_num_threads):
+        if edge_modes.shape[0] > 0:
+            if edge_modes[2 * i] == 0 and edge_modes[2 * i + 1] == 0:
+                minimum_edges_per_block[i] = 0
+                edge_counts[i] = 0
+                continue
         pair_encoded = shape_pairs_mesh_mesh[i]
         has_hfield = (pair_encoded[0] & SHAPE_PAIR_HFIELD_BIT) != 0
         pair = wp.vec2i(pair_encoded[0] & SHAPE_PAIR_INDEX_MASK, pair_encoded[1])
@@ -1619,6 +1629,211 @@ def compute_mesh_mesh_edge_counts(
         wp.atomic_add(total_edge_count, 0, pair_edges)
 
 
+@wp.func
+def mesh_edge_may_pass_texture_cull(
+    mesh_edge_centers: wp.array[wp.vec4],
+    cluster_items: wp.array[wp.int32],
+    edge_start: int,
+    position: int,
+    num_edges: int,
+    mesh_scale: wp.vec3,
+    X_mesh_to_sdf: wp.transform,
+    inv_sdf_scale: wp.vec3,
+    edge_radius_scale: float,
+    threshold: float,
+    texture_sdf: TextureSDFData,
+) -> bool:
+    """Return whether the edge at clustered ``position`` may pass the texture-SDF edge cull.
+
+    The test is the cull of the mesh-SDF contact kernels on a precomputed edge sphere, with
+    the acceptance radius widened by a relative margin that covers their different rounding.
+    A position at or past ``num_edges`` passes nothing.
+    """
+    if position >= num_edges:
+        return False
+    center_radius = mesh_edge_centers[edge_start + cluster_items[edge_start + position]]
+    center_local = wp.cw_mul(wp.vec3(center_radius[0], center_radius[1], center_radius[2]), mesh_scale)
+    center = wp.cw_mul(wp.transform_point(X_mesh_to_sdf, center_local), inv_sdf_scale)
+    radius = center_radius[3] * edge_radius_scale + threshold
+    radius += 1.0e-4 * (wp.max(wp.max(wp.abs(center[0]), wp.abs(center[1])), wp.abs(center[2])) + radius)
+    clamped = wp.min(wp.max(center, texture_sdf.sdf_box_lower), texture_sdf.sdf_box_upper)
+    aabb_dist_sq = wp.length_sq(center - clamped)
+    if aabb_dist_sq > radius * radius:
+        return False
+    diff_mag = float(0.0)
+    if aabb_dist_sq > 0.0:
+        diff_mag = wp.sqrt(aabb_dist_sq)
+    return _texture_sample_sdf_hw_clamped(texture_sdf, clamped, diff_mag) <= radius
+
+
+MESH_MODE_CULL_BLOCK_DIM = 32
+"""Threads per block of :func:`mark_mesh_mesh_edge_modes`: one warp per (pair, mode)."""
+
+
+@wp.kernel(enable_backward=False)
+def mark_mesh_mesh_edge_modes(
+    shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+    shape_pairs_mesh_mesh_count: wp.array[int],
+    shape_data: wp.array[wp.vec4],
+    shape_transform: wp.array[wp.transform],
+    shape_source: wp.array[wp.uint64],
+    shape_gap: wp.array[float],
+    texture_sdf_table: wp.array[TextureSDFData],
+    shape_sdf_index: wp.array[wp.int32],
+    mesh_edge_centers: wp.array[wp.vec4],
+    shape_edge_range: wp.array[wp.vec2i],
+    mesh_edge_trees: wp.array[MeshEdgeTree],
+    edge_modes: wp.array[wp.int32],
+    min_pair_count: int,
+    total_num_blocks: int,
+):
+    """Mark the (pair, mode) combinations of mesh-mesh pairs whose edge search may accept an edge.
+
+    ``edge_modes[2 * pair + mode]`` becomes 0 when the edge search of ``mode`` (the edges of
+    shape ``pair[mode]`` against the SDF of the other shape) provably accepts no edge,
+    and 1 otherwise. The global-reduce mesh-SDF kernel skips the unmarked modes and the
+    load balancer gives a pair without any marked mode no block, so a pair of meshes whose
+    boxes overlap but whose surfaces stay apart costs one warp here instead of a block's
+    setup, cluster pass and edge cull there.
+
+    Only the cluster walk over precomputed edges against a texture SDF is tested; every
+    other search (edge tree, full walk, heightfields, mesh BVH SDFs) stays marked. A warp
+    runs the same cluster gate and edge cull as the contact kernel, with the edge cull
+    widened by a relative margin that covers their different rounding, and stops at the
+    first accepted edge. Contacts are therefore unchanged.
+
+    The test only pays when the contact kernel's blocks each take more than one pair in
+    turn; with at most ``min_pair_count`` pairs (its block count) they run side by side,
+    so every mode stays marked without a test.
+    """
+    block_id, lane = wp.tid()
+    pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
+    if pair_count <= min_pair_count:
+        if lane == 0:
+            for task in range(block_id, 2 * pair_count, total_num_blocks):
+                edge_modes[task] = 1
+        return
+    survivors = wp.tile_zeros(shape=MESH_MODE_CULL_BLOCK_DIM, dtype=int, storage="shared")
+    for task in range(block_id, 2 * pair_count, total_num_blocks):
+        pair_idx = task >> 1
+        mode = task & 1
+        pair_encoded = shape_pairs_mesh_mesh[pair_idx]
+        marked = int(1)
+        if (pair_encoded[0] & SHAPE_PAIR_HFIELD_BIT) == 0:
+            shape_a = pair_encoded[0]
+            shape_b = pair_encoded[1]
+            tri_shape = shape_a if mode == 0 else shape_b
+            sdf_shape = shape_b if mode == 0 else shape_a
+            sdf_idx = shape_sdf_index[sdf_shape]
+            cluster_set = int(-1)
+            num_edges = int(0)
+            if shape_source[tri_shape] != wp.uint64(0) and sdf_idx >= 0 and sdf_idx < texture_sdf_table.shape[0]:
+                if texture_sdf_table[sdf_idx].coarse_texture.width > 0:
+                    edge_range_tri = shape_edge_range[tri_shape]
+                    num_edges = edge_range_tri[1]
+                    if num_edges > MESH_SDF_BLOCK_DIM:
+                        cluster_set = find_mesh_edge_tree(mesh_edge_trees, edge_range_tri[0])
+            if cluster_set >= 0:
+                texture_sdf = texture_sdf_table[sdf_idx]
+                scale_data_tri = shape_data[tri_shape]
+                scale_data_sdf = shape_data[sdf_shape]
+                mesh_scale_tri = wp.vec3(scale_data_tri[0], scale_data_tri[1], scale_data_tri[2])
+                sdf_scale = wp.vec3(scale_data_sdf[0], scale_data_sdf[1], scale_data_sdf[2])
+                if texture_sdf.scale_baked:
+                    sdf_scale = wp.vec3(1.0, 1.0, 1.0)
+                X_mesh_to_sdf = wp.transform_multiply(
+                    wp.transform_inverse(shape_transform[sdf_shape]), shape_transform[tri_shape]
+                )
+                inv_sdf_scale, min_sdf_scale = safe_sdf_scale_inverse(sdf_scale)
+                edge_radius_scale = wp.max(
+                    wp.max(wp.abs(inv_sdf_scale[0]), wp.abs(inv_sdf_scale[1])), wp.abs(inv_sdf_scale[2])
+                ) * wp.max(wp.max(wp.abs(mesh_scale_tri[0]), wp.abs(mesh_scale_tri[1])), wp.abs(mesh_scale_tri[2]))
+                contact_threshold = mesh_search_envelope(
+                    shape_gap[shape_a] + shape_gap[shape_b], scale_data_tri[3] + scale_data_sdf[3]
+                )
+                threshold_unscaled = contact_threshold / min_sdf_scale
+                sdf_lower = texture_sdf.sdf_box_lower
+                sdf_upper = texture_sdf.sdf_box_upper
+                tree_idx, cluster_set, _query = start_mesh_edge_tree_query(
+                    mesh_edge_trees,
+                    edge_range_tri,
+                    sdf_lower,
+                    sdf_upper,
+                    threshold_unscaled,
+                    inv_sdf_scale,
+                    X_mesh_to_sdf,
+                    mesh_scale_tri,
+                    edge_radius_scale,
+                )
+                if tree_idx < 0 and cluster_set >= 0:
+                    marked = int(0)
+                    cluster_items = mesh_edge_trees[cluster_set].cluster_items
+                    cluster_bounds = mesh_edge_trees[cluster_set].cluster_bounds
+                    edge_start = edge_range_tri[0]
+                    num_clusters = (num_edges + wp.static(MESH_EDGE_CLUSTER_SIZE - 1)) >> MESH_EDGE_CLUSTER_SHIFT
+                    cluster_window = int(0)
+                    while cluster_window < num_clusters and marked == 0:
+                        cluster = cluster_window + lane
+                        survives = False
+                        if cluster < num_clusters:
+                            survives = mesh_edge_cluster_near_sdf_box(
+                                cluster_bounds[edge_start + (cluster << MESH_EDGE_CLUSTER_SHIFT)],
+                                mesh_scale_tri,
+                                X_mesh_to_sdf,
+                                inv_sdf_scale,
+                                edge_radius_scale,
+                                sdf_lower,
+                                sdf_upper,
+                                threshold_unscaled,
+                            )
+                        flags = wp.tile(wp.where(survives, 1, 0))
+                        slot = wp.tile_extract(wp.tile_scan_exclusive(flags), lane)
+                        survivor_count = wp.tile_extract(wp.tile_sum(flags), 0)
+                        wp.tile_scatter_masked(survivors, slot, cluster, survives)
+                        s = int(0)
+                        while s < survivor_count:
+                            # Lane ``i`` tests edge ``i`` of two survivors at a time (32 edges per
+                            # cluster), so their dependent loads overlap.
+                            position = (wp.tile_extract(survivors, s) << MESH_EDGE_CLUSTER_SHIFT) + lane
+                            position_next = num_edges
+                            if s + 1 < survivor_count:
+                                position_next = (wp.tile_extract(survivors, s + 1) << MESH_EDGE_CLUSTER_SHIFT) + lane
+                            accept_first = mesh_edge_may_pass_texture_cull(
+                                mesh_edge_centers,
+                                cluster_items,
+                                edge_start,
+                                position,
+                                num_edges,
+                                mesh_scale_tri,
+                                X_mesh_to_sdf,
+                                inv_sdf_scale,
+                                edge_radius_scale,
+                                threshold_unscaled,
+                                texture_sdf,
+                            )
+                            accept_next = mesh_edge_may_pass_texture_cull(
+                                mesh_edge_centers,
+                                cluster_items,
+                                edge_start,
+                                position_next,
+                                num_edges,
+                                mesh_scale_tri,
+                                X_mesh_to_sdf,
+                                inv_sdf_scale,
+                                edge_radius_scale,
+                                threshold_unscaled,
+                                texture_sdf,
+                            )
+                            accept = accept_first or accept_next
+                            if wp.tile_extract(wp.tile_max(wp.tile(wp.where(accept, 1, 0))), 0) > 0:
+                                marked = int(1)
+                                s = survivor_count
+                            s += 2
+                        cluster_window += MESH_MODE_CULL_BLOCK_DIM
+        if lane == 0:
+            edge_modes[task] = marked
+
+
 @wp.kernel(enable_backward=False)
 def compute_block_counts_from_weights(
     total_weight_arr: wp.array[wp.int32],
@@ -1634,7 +1849,8 @@ def compute_block_counts_from_weights(
 
     Reads the scalar total weight to compute the adaptive
     ``weight_per_block`` threshold, then assigns each active pair a block
-    count proportional to its weight.
+    count proportional to its weight. A pair with a zero minimum budget per
+    block gets no block.
     """
     pair_count = wp.min(pair_count_arr[0], max_pairs)
     for i in range(wp.tid(), pair_count, total_num_threads):
@@ -1644,7 +1860,9 @@ def compute_block_counts_from_weights(
             weight_per_block = wp.max(minimum_edges_per_block[i], total_weight // target_blocks)
 
         w = int(weights[i])
-        if weight_per_block > 0:
+        if minimum_edges_per_block[i] <= 0:
+            blocks = 0
+        elif weight_per_block > 0:
             blocks = wp.max(1, (w + weight_per_block - 1) // weight_per_block)
         else:
             blocks = 1
@@ -1700,6 +1918,7 @@ def compute_mesh_mesh_block_offsets_scan(
     shape_sdf_index: wp.array[wp.int32],
     texture_sdf_table: wp.array[TextureSDFData],
     mesh_edge_trees: wp.array[MeshEdgeTree],
+    edge_modes: wp.array[wp.int32],
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
@@ -1714,7 +1933,9 @@ def compute_mesh_mesh_block_offsets_scan(
 
     Runs a three-stage parallel pipeline: per-pair edge counts and scalar
     accumulation, adaptive block counts, then an exclusive scan into
-    ``block_offsets`` (see :func:`scan_block_counts`).
+    ``block_offsets`` (see :func:`scan_block_counts`). Pairs without a marked
+    mode in ``edge_modes`` (see :func:`mark_mesh_mesh_edge_modes`; empty marks
+    every mode) get no block.
     """
     n = block_counts.shape[0]
     launch_threads = min(n, total_num_threads)
@@ -1732,6 +1953,7 @@ def compute_mesh_mesh_block_offsets_scan(
             shape_sdf_index,
             texture_sdf_table,
             mesh_edge_trees,
+            edge_modes,
             block_offsets,  # temporary per-pair work budgets until the final scan
             block_counts,  # reuse as temp storage for edge counts
             total_edge_count,
@@ -2513,6 +2735,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         mesh_edge_halves: wp.array[wp.vec4],
         shape_edge_range: wp.array[wp.vec2i],
         mesh_edge_trees: wp.array[MeshEdgeTree],
+        edge_modes: wp.array[wp.int32],
         edge_cluster_scratch: wp.array[wp.int32],
         block_offsets: wp.array[wp.int32],
         flat_blocks: wp.array[int],
@@ -2584,6 +2807,11 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
             base_gap_sum = shape_base_gap[shape_a] + shape_base_gap[shape_b]
 
             for mode in range(2):
+                # A mode whose edge search provably accepts nothing (see
+                # ``mark_mesh_mesh_edge_modes``) is skipped by the whole block.
+                if edge_modes.shape[0] > 0:
+                    if edge_modes[2 * pair_idx + mode] == 0:
+                        continue
                 tri_shape = shape_a if mode == 0 else shape_b
                 sdf_shape = shape_b if mode == 0 else shape_a
 
