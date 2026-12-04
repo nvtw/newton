@@ -471,6 +471,15 @@ def _octahedral_support_seed(direction: wp.vec3, resolution: int, lut_start: int
 
 
 @wp.func
+def convex_support_is_accelerated(geom: GenericShapeData, data_provider: Any) -> bool:
+    """Return whether the accelerated convex-mesh support walks ``geom`` instead of scanning all its vertices."""
+    if geom.shape_index < 0 or data_provider.shape_support_data.shape[0] <= geom.shape_index:
+        return False
+    packed = data_provider.shape_support_data[geom.shape_index][3]
+    return packed > 0 and (packed & _CONVEX_SUPPORT_RESOLUTION_MASK) > 0
+
+
+@wp.func
 def _support_map_convex_mesh(
     geom: GenericShapeData, direction: wp.vec3, data_provider: AcceleratedSupportMapDataProvider
 ) -> wp.vec3:

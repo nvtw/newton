@@ -12,6 +12,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.multicontact import _SamplePoints, scan_convex_mesh_supports
 from newton._src.geometry.support_function import (
     AcceleratedSupportMapDataProvider,
     GenericShapeData,
@@ -53,6 +54,30 @@ def _accelerated_support_kernel(
     provider.support_vertex_offsets = support_vertex_offsets
     provider.support_neighbors = support_neighbors
     result[tid] = support_map_accelerated(shape, directions[tid], provider)
+
+
+@wp.kernel
+def _scanned_supports_kernel(
+    mesh_id: wp.uint64,
+    scale: wp.vec3,
+    directions: wp.array2d[wp.vec3],
+    batched: wp.array2d[wp.vec3],
+    single: wp.array2d[wp.vec3],
+):
+    tid = wp.tid()
+    shape = GenericShapeData()
+    shape.shape_type = newton.GeoType.CONVEX_MESH
+    shape.scale = scale
+    shape.auxiliary = pack_mesh_ptr(mesh_id)
+    shape.shape_index = -1
+    provider = AcceleratedSupportMapDataProvider()
+    rows = _SamplePoints()
+    for row in range(5):
+        rows[row] = directions[tid, row]
+        single[tid, row] = support_map_accelerated(shape, directions[tid, row], provider)
+    rows = scan_convex_mesh_supports(shape, rows)
+    for row in range(5):
+        batched[tid, row] = rows[row]
 
 
 @wp.kernel
@@ -170,6 +195,30 @@ class TestConvexSupportAcceleration(unittest.TestCase):
         expected_dot = np.max(directions @ vertices.T, axis=1)
         actual_dot = np.einsum("ij,ij->i", result.numpy(), directions)
         np.testing.assert_allclose(actual_dot, expected_dot, rtol=2.0e-6, atol=2.0e-6)
+
+    def test_batched_scan_matches_scanned_support(self):
+        """Return exactly the vertex a full-scan support picks, ties included, for each of five directions."""
+        # A coarse cylinder has exact support ties on its caps and along its sides.
+        mesh = _deduplicate_convex_collision_mesh(
+            newton.Mesh.create_cylinder(
+                0.3, 0.5, segments=12, compute_normals=False, compute_uvs=False, compute_inertia=False
+            )
+        )
+        rng = np.random.default_rng(7)
+        directions = rng.normal(size=(4096, 5, 3)).astype(np.float32)
+        directions[:256] = np.round(directions[:256])
+        device = wp.get_device()
+        mesh_id = mesh.finalize(device=device)
+        batched = wp.empty(directions.shape[:2], dtype=wp.vec3, device=device)
+        single = wp.empty(directions.shape[:2], dtype=wp.vec3, device=device)
+        wp.launch(
+            _scanned_supports_kernel,
+            dim=len(directions),
+            inputs=[mesh_id, wp.vec3(1.5, 0.5, -2.0), wp.array(directions, dtype=wp.vec3, device=device)],
+            outputs=[batched, single],
+            device=device,
+        )
+        np.testing.assert_array_equal(batched.numpy(), single.numpy())
 
     def test_nonconvex_topology_falls_back(self):
         """Reject acceleration data for unsupported nonconvex topology."""
