@@ -1668,6 +1668,34 @@ Measured and not kept:
 | Voxel-depth slots off | 262k -> 223k rows, 18.1 -> 13.4 ms, but settling worse (median speed 1.0 -> 2.2 cm/s, 96% awake), and the slots keep deep contacts for a bolt tipping onto the ground |
 | Pack edges in cluster (Morton) order, dropping the index indirection | nut and bolt still +2.4%; reordering edges changes corner ownership and reducer ties: toybox 1771 -> 1898 contacts and +7% time, bucket 7498 -> 7890 |
 
+Collision-only time (`collide()` alone, graph replay, median of 20)
+after the cluster cull: 6.9 ms at 4,000 monkeys, 61.7 ms at 24,000
+(1.90M rows, 700k mesh-mesh pairs, 99% awake). Breakdown at 24k by
+disabling stages at run time: pair setup + cluster and edge cull 34.0
+ms, edge search 5.0, contact geometry 5.4, reduction and export 9.0,
+flat pass ~8. At 4k the cull tests 67M edges per frame in 2.1M
+surviving clusters (of 5.3M tested) and accepts 5.4M (8%).
+
+Kept: flat-sample edge list. The ordinary mesh-mesh pass flagged a block
+when any of its samples had a flat SDF gradient, and the flat pass
+replayed all edges of that block. A block grid-strides over ~230 pairs
+at 24k, so one flagged block was a long serial tail. The ordinary pass
+now lists up to `MESH_FLAT_EDGE_CAPACITY` = 256 (combo, mode, edge)
+entries per block and the flat pass revisits only those; a block that
+overflows replays as before. Contacts are bitwise those of the replay
+(test). Collide 24k: 61.7 -> 53.4 ms; 4k: 6.97 -> 6.90 (no flat blocks
+there). Nut and bolt has no flat blocks either; its A/B against the
+cluster commit is 37.2 / 37.4 vs 37.6 ms (second pair; the first new run
+read 40.7 under a concurrent test job). Toybox, bucket, ring toss
+unchanged in time and contacts.
+
+Measured and not kept (cull):
+
+| idea | result |
+|------|--------|
+| Min pyramid of the stored samples per coarse cell, rejecting a cluster when the bound over its box exceeds the contact threshold (rigorous for every sampler) | no cluster is rejected: Suzanne's SDF has 7x7x7 coarse cells and Sponza's ~0.6 m cells, so every cell a cluster near a monkey touches holds surface samples. 24k collide 54.6 vs 54.7 ms |
+| Upper estimate for any finer bound: reject a cluster when the SDF at its center exceeds radius + threshold (not rigorous) | 4k collide 7.16 -> 7.02 ms (-2%) and 5 contacts differ; the clusters that pass the box gate really lie near the other surface, so a finer pyramid cannot pay for itself |
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
