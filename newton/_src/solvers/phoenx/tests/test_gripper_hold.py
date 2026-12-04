@@ -322,6 +322,26 @@ class TestGripperHold(unittest.TestCase):
                 _scene, lift_slip, hold_slip, heights = self._hold(cases, joint_mode=joint_mode, drive=drive)
                 self._assert_held(cases, lift_slip, hold_slip, heights)
 
+    def test_reduced_grip_with_sleeping_holds_still(self):
+        """A payload held by a reduced articulation stays awake with it and does not creep.
+
+        The fingers are reduced-articulation links, which never sleep. A payload that fell
+        asleep in their grip would freeze and drop its weight from the links, which then
+        move against it, and its friction would restart cold on waking: it crept by up to
+        0.18 mm per sleep.
+        """
+        cases = [("box", 2.0, 0.8, 3.0), ("hull", 0.5, 0.8, 3.0), ("cylinder", 0.5, 0.5, 1.2)]
+        scene = _GripperScene(cases, joint_mode="reduced", sleeping_velocity_threshold=0.01)
+        scene.grip_and_lift()
+        lifted = scene.slip()[:, 2]
+        largest = np.zeros(len(cases))
+        for _ in range(90):
+            scene.advance(2.0 / _FPS)
+            largest = np.maximum(largest, np.abs(scene.slip()[:, 2] - lifted))
+        for world, case in enumerate(cases):
+            with self.subTest(case=case):
+                self.assertLess(largest[world], _HOLD_CREEP)
+
     def test_loosened_grip_slips_at_the_kinetic_rate(self):
         """Loosen a firm grip: below the slip threshold the payload slides down at ``g (1 - s)``, above it holds."""
         margins = (0.5, 0.8, 1.2)
