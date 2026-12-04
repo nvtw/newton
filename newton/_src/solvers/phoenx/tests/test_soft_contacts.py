@@ -257,13 +257,18 @@ class TestSoftContactAnalyticalDepth(unittest.TestCase):
     RADIUS = 0.1
 
     def test_authored_shape_spring_and_contact_override(self):
-        """The mean shape stiffness supports mg/k, and a contact override takes precedence."""
-        for override, expected_stiffness in ((False, 300_000.0), (True, 1200.0)):
+        """The mean shape stiffness supports mg/k, and a contact override takes precedence.
+
+        The authored springs stay within what one substep of four sweeps keeps
+        stable (omega * dt = 0.91 at damping ratio 0.27 for the mean shape
+        spring); PhoenX softens stiffer authored springs to the stable limit.
+        """
+        for override, expected_stiffness in ((False, 3000.0), (True, 1200.0)):
             with self.subTest(override=override):
                 builder = newton.ModelBuilder()
                 body = _add_sphere_on_ground(builder, radius=self.RADIUS, mass=1.0)
-                builder.shape_material_ke[:] = [200_000.0, 400_000.0]
-                builder.shape_material_kd[:] = [200.0, 400.0]
+                builder.shape_material_ke[:] = [2000.0, 4000.0]
+                builder.shape_material_kd[:] = [20.0, 40.0]
                 model, state, target, contacts, solver = _finalize_phoenx(
                     builder, per_contact_shape_properties=override, substeps=1, solver_iterations=4
                 )
