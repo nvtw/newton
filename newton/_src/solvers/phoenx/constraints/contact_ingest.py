@@ -157,7 +157,8 @@ class IngestScratch:
         # the boundary scan emits one column per body pair instead of per shape
         # pair (collapses a 2x2 compound's 4 colours to 1). int64 radix sort
         # needs 2*N ping-pong buffers.
-        # Allocate the optional velocity stream only when contacts carry it.
+        # Allocate the optional velocity stream only when contacts carry it,
+        # see :meth:`reserve_surface_velocity`.
         self.surface_velocity_sentinel = wp.empty(0, dtype=wp.vec3f, device=device)
         self.sorted_surface_velocity = self.surface_velocity_sentinel
         if enable_body_pair_grouping:
@@ -199,6 +200,17 @@ class IngestScratch:
             self.sorted_stiffness = None
             self.sorted_damping = None
             self.sorted_friction = None
+
+    def reserve_surface_velocity(self) -> None:
+        """Allocate the sorted surface-velocity stream for contacts that carry one.
+
+        Call before the first step is captured. :func:`ingest_contacts` would
+        otherwise allocate it inside the first CUDA graph capture; that memory
+        belongs to the first graph and exists only once that graph is launched,
+        so a step captured again before then writes unbacked memory.
+        """
+        if self.body_pair_keys is not None and self.sorted_surface_velocity.shape[0] < self.rigid_contact_max:
+            self.sorted_surface_velocity = wp.empty(self.rigid_contact_max, dtype=wp.vec3f, device=self._device)
 
 
 # Step 1: mark per-contact run boundaries directly from adjacency
