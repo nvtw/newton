@@ -872,6 +872,12 @@ def _iterate_reduced_loops_kernel(
         DEFAULT_DAMPING_RATIO,
         wp.float32(1.0) / idt,
     )
+    if not use_bias:
+        # The relax phase solves the rows rigidly: their softness only scales the
+        # position correction, so applied here it would leave a velocity that the
+        # pose never integrates.
+        mass_coeff = wp.float32(1.0)
+        impulse_coeff = wp.float32(0.0)
     delta = _vec6(0.0)
     for row in range(_MAX_ROWS):
         if wp.int32(row) < count:
