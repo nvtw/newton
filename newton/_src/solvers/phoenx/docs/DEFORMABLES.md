@@ -316,6 +316,12 @@ Tried and rejected:
 - **Mass splitting** (12 colours plus a Jacobi overflow holding 45% of the
   rows): 67 -> 59 ms/frame on the cloth, a modest gain that converges more
   slowly; not a default.
+- **Triangle row with its hinges on register-held positions** (all loads
+  of the triangle and its up to three hinges issued up front, positions
+  kept in registers between the sub-rows, one write-back). Same results,
+  but slower once the contact rows stopped spilling: cloth 64 x 64 35.5
+  -> 39.0 ms/frame, 128 x 128 51.0 -> 52.5 (three interleaved repeats).
+  Its earlier host crash was the colouring heap corruption, not the row.
 - **Parking the owned hinges' no-op rows outside the colouring** (the warm
   start seed tags empty rows with a reserved colour that is never emitted):
   no gain (64 x 64 cloth 43.7 -> 43.7 ms/frame, 128 x 128 60.2 -> 59.6) and
@@ -340,6 +346,16 @@ native colouring writes out of bounds on them ("The node_idx -1 is out of
 range!") and corrupts the heap; the process then crashed at a random later
 point. Row incidences are now de-duplicated before the edges are built;
 `test_deformable_coloring.py` checks the graph handed to the colouring.
+
+Collapsing-cloth test after the fix
+(`test_collapsing_cloth_does_not_pass_through_itself`, bound: at most 2
+intersecting triangle pairs after 60 frames). Final pair counts over ten
+runs: 1, 2, 3, 1, 0, 0, 1, 1, 8, 0, so it fails 2 of 10. The 8 is a real
+pass-through that appears at frame 40 and stays. Before the fix 3 of 8
+runs crashed in the colouring and the other five ended at 0, 0, 0, 1, 0.
+The valid colouring changes the sweep order, and the self-contact
+handling is marginal under that change; the bound was not loosened, since
+a stuck pass-through is what the test exists to catch.
 
 ## Collision notes (for the collision study)
 
