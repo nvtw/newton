@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.tri_mesh_collision import TriMeshCollisionDetector
 from newton._src.solvers.phoenx.constraints.constraint_cloth_triangle import (
     cloth_lame_from_youngs_poisson_plane_stress,
 )
@@ -133,6 +134,43 @@ class TestOfficialDeformableContacts(unittest.TestCase):
 
         self.assertLess(deepest, 0.005)
         self.assertGreater(float(state_0.particle_q.numpy()[:, 2].mean()), 0.3)
+
+    def test_collapsing_cloth_does_not_pass_through_itself(self):
+        # A cloth collapsing onto itself crosses the 1 cm self-contact band
+        # within one frame, so self-contacts must be detected every substep.
+        device = wp.get_preferred_device()
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        builder.add_ground_plane()
+        tri_ka, tri_ke = cloth_lame_from_youngs_poisson_plane_stress(5.0e7, 0.3)
+        res = 12
+        builder.add_cloth_grid(
+            pos=wp.vec3(-0.5, 0.0, 0.05),
+            rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * wp.pi - 0.15),
+            vel=wp.vec3(),
+            dim_x=res,
+            dim_y=res,
+            cell_x=1.0 / res,
+            cell_y=1.0 / res,
+            mass=0.1 / (res + 1) ** 2,
+            tri_ke=tri_ke,
+            tri_ka=tri_ka,
+            edge_ke=1.0e-3,
+            particle_radius=0.005,
+        )
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverPhoenX(model, step_layout="single_world", substeps=4, solver_iterations=8)
+        contacts = solver._collision_pipeline.contacts()
+        state_0, state_1 = model.state(), model.state()
+        for _ in range(60):
+            solver.collide(state_0, contacts)
+            solver.step(state_0, state_1, None, contacts, 1.0 / 60.0)
+            state_0, state_1 = state_1, state_0
+
+        detector = TriMeshCollisionDetector(model, vertex_positions=state_0.particle_q)
+        detector.rebuild(state_0.particle_q)
+        detector.triangle_triangle_intersection_detection()
+        intersecting_pairs = int(detector.triangle_intersecting_triangles_count.numpy().sum()) // 2
+        self.assertLessEqual(intersecting_pairs, 2)
 
     def test_coarse_cloth_hangs_on_rod_between_vertices(self):
         # A rod thinner than the cloth cells passes between particles, so only

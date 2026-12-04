@@ -329,6 +329,11 @@ DEFAULT_SHAPE_GAP: float = 0.05
 
 
 @wp.kernel(enable_backward=False)
+def _tag_refresh_generation_kernel(substep: wp.int32, contact_generation: wp.array[wp.int32]):
+    contact_generation[0] = contact_generation[0] ^ (wp.int32(0x40000000) | substep)
+
+
+@wp.kernel(enable_backward=False)
 def _update_contact_generation_reuse_kernel(
     contact_generation: wp.array[wp.int32],
     reuse_contact_indices: wp.array[wp.int32],
@@ -741,6 +746,10 @@ class PhoenXWorld:
         self._official_soft_capacity: int = 0
         self._official_self_vertex_capacity: int = 0
         self._official_self_edge_capacity: int = 0
+        # Self-contacts are re-detected before every substep after the first;
+        # nonzero while such a refresh repacks the contacts.
+        self._self_contact_refresh: bool = False
+        self._refresh_substep: int = 0
         self._official_bary0 = None
         self._official_bary1 = None
 
@@ -2669,6 +2678,7 @@ class PhoenXWorld:
         self._official_soft_capacity = soft_capacity
         self._official_self_vertex_capacity = vertex_capacity
         self._official_self_edge_capacity = edge_capacity
+        self._self_contact_refresh = detector is not None
         self._official_bary0 = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
         self._official_bary1 = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
         self._normalized_contacts = Contacts(
@@ -2726,6 +2736,16 @@ class PhoenXWorld:
             return contacts
 
         wp.copy(normalized.contact_generation, contacts.contact_generation, count=1)
+        refresh = wp.int32(self._refresh_substep)
+        if self._refresh_substep > 0:
+            # A refresh changes the self-contact records, so ingest must not
+            # reuse the previous contact indices wholesale.
+            wp.launch(
+                _tag_refresh_generation_kernel,
+                dim=1,
+                inputs=[refresh, normalized.contact_generation],
+                device=self.device,
+            )
         wp.launch(
             pack_rigid_contact_prefix_kernel,
             dim=max(1, int(contacts.rigid_contact_max)),
@@ -2739,6 +2759,7 @@ class PhoenXWorld:
                 contacts.rigid_contact_match_index,
                 contacts.rigid_contact_margin0,
                 contacts.rigid_contact_margin1,
+                refresh,
             ],
             outputs=[
                 normalized.rigid_contact_point0,
@@ -2769,6 +2790,7 @@ class PhoenXWorld:
                 wp.int32(model.shape_count),
                 wp.int32(self.num_bodies),
                 wp.int32(self.rigid_contact_max),
+                refresh,
             ],
             outputs=[
                 normalized.rigid_contact_count,
@@ -3657,64 +3679,7 @@ class PhoenXWorld:
         dormant = self._dormant_contacts_allowed and self.parallel_contact_prepare
         self._dormant_contact_dt = float(dt) if dormant else 0.0
         if not reuse_partition:
-            self._contact_ingest_count += 1
-            self._ingest_and_warmstart_contacts(contacts, shape_body, shape_type)
-            if self._colored_singleton_contact_lanes:
-                # Soft-contact PD uses the existing contact iteration path.
-                self._partitioner.set_regular_contact_count_sort(not self._has_soft_contact_pd, self.num_bodies)
-            if (
-                self._contact_input_active_this_step
-                and self._direct_contact_schedule is not None
-                and self._ingest_scratch is not None
-            ):
-                self._direct_contact_schedule.build(
-                    self._contact_cols,
-                    self._ingest_scratch.num_contact_columns,
-                    reset_owner=True,
-                )
-                # Later schedules rewrite ownership and static-contact lists read it.
-                direct_schedule_pending = (
-                    self._maximal_contact_schedule is None
-                    and not self._reduced_contacts_active_this_step
-                    and not self._separate_static_contacts
-                )
-                if not direct_schedule_pending:
-                    self._direct_contact_schedule.join()
-            if self._maximal_contact_schedule is not None and self._ingest_scratch is not None:
-                self._maximal_contact_schedule.build(
-                    self._contact_cols,
-                    self.bodies,
-                    self._ingest_scratch.num_contact_columns,
-                    reset_owner=self._direct_contact_schedule is None,
-                )
-            if (
-                self._reduced_contacts_active_this_step
-                and self._ingest_scratch is not None
-                and self.max_contact_columns > 0
-            ):
-                self._reduced_articulation.contact_block_system.build_schedule(
-                    self._contact_cols,
-                    self.bodies,
-                    self._ingest_scratch.pair_source_idx,
-                    self._ingest_scratch.num_contact_columns,
-                    self._num_active_constraints,
-                    self._contact_offset,
-                    partition_ownership=self._shape_endpoints is not None or self._free_rigid_contacts_classic,
-                    free_rigid_classic=self._shape_endpoints is None and self._free_rigid_contacts_classic,
-                )
-                # Column ownership is now stable-partitioned: classic deformable
-                # contacts form the prefix consumed by regular PGS; reduced rigid
-                # contacts form the suffix consumed by the articulation scheduler.
-                if self._shape_endpoints is not None or self._free_rigid_contacts_classic:
-                    stamp_forward_contact_map(
-                        cid_base=self._contact_offset,
-                        scratch=self._ingest_scratch,
-                        cid_of_contact=self._cid_of_contact_cur,
-                        device=self.device,
-                    )
-            needs_island_joint_edges = self._island_builder is not None and self.num_joints > 0
-            if self._partition_active_this_step or needs_island_joint_edges:
-                self._rebuild_elements()
+            direct_schedule_pending = self._build_contact_graph(contacts, shape_body, shape_type)
         elif self._island_builder is not None and self.num_joints > 0:
             # The previous island pass collapsed direct-only joint edges after
             # island construction. Restore them even when the PGS partition is
@@ -3763,37 +3728,7 @@ class PhoenXWorld:
             direct.wait_factor()
         if direct_schedule_pending:
             self._direct_contact_schedule.join()
-        if self._constraint_capacity > 0 and self._partition_active_this_step:
-            if not reuse_partition:
-                if self._conditional_world_coloring and self._reuse_rigid_coloring:
-                    wp.capture_if(
-                        self._topology_rebuild,
-                        on_true=self._rebuild_rigid_partition_conditional,
-                        on_false=None,
-                    )
-                else:
-                    self._rebuild_partition()
-
-        # Keep complete contact solve state in color order across every
-        # substep. Prepare maps immutable Newton inputs through the canonical
-        # range stored in each packed column and updates packed state in place.
-        self._gather_colored_contact_rows()
-        if self._temporal_contact_body_entries is not None:
-            self._temporal_contact_body_entries.build(
-                self._contact_cols,
-                *self._colored_elements,
-                self._contact_offset,
-                self._contact_cols.articulation_owner,
-                packed_columns=False,
-            )
-        if self._use_gathered_warm_start():
-            self._contact_body_entries.build(
-                self._contact_cols_packed,
-                self._partitioner.element_ids_by_color,
-                self._num_active_constraints,
-                self._contact_offset,
-                self._contact_cols.articulation_owner,
-            )
+        self._color_contact_graph(reuse_partition)
 
         # Substep order: bias-on solve -> integrate -> bias-off relax. Reversing
         # would discard the positional bias's penetration recovery.
@@ -3804,8 +3739,15 @@ class PhoenXWorld:
         if record_impulses:
             self._contact_impulse_sum.zero_()
             self._contact_moment_sum.zero_()
+        # Cloth crosses the self-contact band within one step, so self-contacts
+        # are re-detected for every substep. Sleeping decisions are per step.
+        refresh_self_contacts = (
+            self._self_contact_refresh and contacts is not None and not reuse_partition and not self._sleeping_enabled
+        )
         for k in range(self.substeps):
             self._current_substep_index = k
+            if refresh_self_contacts and k > 0:
+                self._refresh_self_contacts(contacts, shape_body, shape_type, k)
             if picking is not None:
                 picking.apply_force()
             # A fused substep that solves contacts with free rigid bodies runs after the
@@ -3949,6 +3891,131 @@ class PhoenXWorld:
         # final persistent state once after every substep has completed.
         self._scatter_colored_contact_rows()
         self._update_inertia_and_clear_forces()
+
+    def _build_contact_graph(
+        self,
+        contacts: Contacts | None,
+        shape_body: wp.array[wp.int32] | None,
+        shape_type: wp.array[wp.int32] | None,
+    ) -> bool:
+        """Ingest ``contacts`` into columns and rebuild the constraint elements.
+
+        Returns whether the direct contact schedule still has to be joined.
+        """
+        direct_schedule_pending = False
+        self._contact_ingest_count += 1
+        self._ingest_and_warmstart_contacts(contacts, shape_body, shape_type)
+        if self._colored_singleton_contact_lanes:
+            # Soft-contact PD uses the existing contact iteration path.
+            self._partitioner.set_regular_contact_count_sort(not self._has_soft_contact_pd, self.num_bodies)
+        if (
+            self._contact_input_active_this_step
+            and self._direct_contact_schedule is not None
+            and self._ingest_scratch is not None
+        ):
+            self._direct_contact_schedule.build(
+                self._contact_cols,
+                self._ingest_scratch.num_contact_columns,
+                reset_owner=True,
+            )
+            # Later schedules rewrite ownership and static-contact lists read it.
+            direct_schedule_pending = (
+                self._maximal_contact_schedule is None
+                and not self._reduced_contacts_active_this_step
+                and not self._separate_static_contacts
+            )
+            if not direct_schedule_pending:
+                self._direct_contact_schedule.join()
+        if self._maximal_contact_schedule is not None and self._ingest_scratch is not None:
+            self._maximal_contact_schedule.build(
+                self._contact_cols,
+                self.bodies,
+                self._ingest_scratch.num_contact_columns,
+                reset_owner=self._direct_contact_schedule is None,
+            )
+        if (
+            self._reduced_contacts_active_this_step
+            and self._ingest_scratch is not None
+            and self.max_contact_columns > 0
+        ):
+            self._reduced_articulation.contact_block_system.build_schedule(
+                self._contact_cols,
+                self.bodies,
+                self._ingest_scratch.pair_source_idx,
+                self._ingest_scratch.num_contact_columns,
+                self._num_active_constraints,
+                self._contact_offset,
+                partition_ownership=self._shape_endpoints is not None or self._free_rigid_contacts_classic,
+                free_rigid_classic=self._shape_endpoints is None and self._free_rigid_contacts_classic,
+            )
+            # Column ownership is now stable-partitioned: classic deformable
+            # contacts form the prefix consumed by regular PGS; reduced rigid
+            # contacts form the suffix consumed by the articulation scheduler.
+            if self._shape_endpoints is not None or self._free_rigid_contacts_classic:
+                stamp_forward_contact_map(
+                    cid_base=self._contact_offset,
+                    scratch=self._ingest_scratch,
+                    cid_of_contact=self._cid_of_contact_cur,
+                    device=self.device,
+                )
+        needs_island_joint_edges = self._island_builder is not None and self.num_joints > 0
+        if self._partition_active_this_step or needs_island_joint_edges:
+            self._rebuild_elements()
+        return direct_schedule_pending
+
+    def _refresh_self_contacts(
+        self,
+        contacts: Contacts,
+        shape_body: wp.array[wp.int32] | None,
+        shape_type: wp.array[wp.int32] | None,
+        substep: int,
+    ) -> None:
+        """Re-detect self-contacts at the current particle positions and rebuild the
+        contact graph. Rigid and rigid-soft records keep their rows and impulses."""
+        self._scatter_colored_contact_rows()
+        self._collision_pipeline._detect_soft_self_contact(self.particles.position, contacts)
+        self._refresh_substep = substep
+        direct_schedule_pending = self._build_contact_graph(contacts, shape_body, shape_type)
+        self._refresh_substep = 0
+        if self._island_builder is not None and self._constraint_capacity > 0:
+            self._build_contact_islands()
+        if direct_schedule_pending:
+            self._direct_contact_schedule.join()
+        self._color_contact_graph(reuse_partition=False)
+
+    def _color_contact_graph(self, reuse_partition: bool) -> None:
+        """Colour the constraint graph and gather the contact rows in colour order."""
+        if self._constraint_capacity > 0 and self._partition_active_this_step:
+            if not reuse_partition:
+                if self._conditional_world_coloring and self._reuse_rigid_coloring:
+                    wp.capture_if(
+                        self._topology_rebuild,
+                        on_true=self._rebuild_rigid_partition_conditional,
+                        on_false=None,
+                    )
+                else:
+                    self._rebuild_partition()
+
+        # Keep complete contact solve state in color order across every
+        # substep. Prepare maps immutable Newton inputs through the canonical
+        # range stored in each packed column and updates packed state in place.
+        self._gather_colored_contact_rows()
+        if self._temporal_contact_body_entries is not None:
+            self._temporal_contact_body_entries.build(
+                self._contact_cols,
+                *self._colored_elements,
+                self._contact_offset,
+                self._contact_cols.articulation_owner,
+                packed_columns=False,
+            )
+        if self._use_gathered_warm_start():
+            self._contact_body_entries.build(
+                self._contact_cols_packed,
+                self._partitioner.element_ids_by_color,
+                self._num_active_constraints,
+                self._contact_offset,
+                self._contact_cols.articulation_owner,
+            )
 
     def _ingest_and_warmstart_contacts(
         self,

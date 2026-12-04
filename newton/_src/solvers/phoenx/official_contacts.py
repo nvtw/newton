@@ -69,6 +69,7 @@ def pack_rigid_contact_prefix_kernel(
     source_match: wp.array[wp.int32],
     source_margin0: wp.array[wp.float32],
     source_margin1: wp.array[wp.float32],
+    same_records: wp.int32,
     destination_point0: wp.array[wp.vec3f],
     destination_point1: wp.array[wp.vec3f],
     destination_normal: wp.array[wp.vec3f],
@@ -87,7 +88,11 @@ def pack_rigid_contact_prefix_kernel(
     destination_normal[k] = source_normal[k]
     destination_shape0[k] = source_shape0[k]
     destination_shape1[k] = source_shape1[k]
-    destination_match[k] = source_match[k]
+    # A substep refresh repacks the same records: each matches itself.
+    if same_records != wp.int32(0):
+        destination_match[k] = k
+    else:
+        destination_match[k] = source_match[k]
     destination_margin0[k] = source_margin0[k]
     destination_margin1[k] = source_margin1[k]
 
@@ -107,6 +112,7 @@ def pack_soft_contact_suffix_kernel(
     shape_count: wp.int32,
     num_bodies: wp.int32,
     destination_capacity: wp.int32,
+    same_records: wp.int32,
     destination_count: wp.array[wp.int32],
     destination_point0: wp.array[wp.vec3f],
     destination_point1: wp.array[wp.vec3f],
@@ -163,6 +169,8 @@ def pack_soft_contact_suffix_kernel(
     destination_shape0[k] = shape
     destination_shape1[k] = pseudo_shape
     destination_match[k] = wp.int32(-1)
+    if same_records != wp.int32(0):
+        destination_match[k] = k
     destination_margin0[k] = shape_margin[shape]
     destination_margin1[k] = radius
     destination_stiffness[k] = wp.float32(0.0)
