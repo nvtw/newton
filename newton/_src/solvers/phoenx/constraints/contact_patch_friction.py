@@ -26,13 +26,6 @@ class ContactPatchFriction:
     r1: wp.array[wp.vec3]
     effective_mass: wp.array[wp.mat22]
     bias: wp.array[wp.vec2]
-    # Torsion about the patch normal: accumulated moment impulse, its previous-frame copy,
-    # the row's effective mass, its anchor-drift spin bias, and the patch's mean lever arm.
-    torsion: wp.array[wp.float32]
-    prev_torsion: wp.array[wp.float32]
-    torsion_mass: wp.array[wp.float32]
-    torsion_bias: wp.array[wp.float32]
-    torsion_arm: wp.array[wp.float32]
 
 
 @wp.func
@@ -94,29 +87,6 @@ def contact_patch_project_velocity_update(
         friction_static * normal_load,
         friction_kinetic * normal_load,
     )
-
-
-@wp.func
-def contact_patch_project_torsion(
-    torsion_old: wp.float32,
-    spin_rate: wp.float32,
-    torsion_mass: wp.float32,
-    torsion_limit: wp.float32,
-    friction_static: wp.float32,
-    friction_kinetic: wp.float32,
-) -> wp.float32:
-    """Solve the torsion row about a patch normal and project it onto its Coulomb bound.
-
-    ``torsion_limit`` is the patch's static moment bound divided by ``friction_static``:
-    the normal load times the mean lever arm of its points. A sticking row stops the
-    relative spin; a row that would exceed the static bound slides at the kinetic one.
-    """
-    torsion = torsion_old - torsion_mass * spin_rate
-    static_bound = friction_static * torsion_limit
-    if wp.abs(torsion) > static_bound:
-        kinetic_bound = friction_kinetic * torsion_limit
-        torsion = wp.where(torsion > wp.float32(0.0), kinetic_bound, -kinetic_bound)
-    return torsion
 
 
 @wp.func
@@ -195,26 +165,18 @@ def _gather_contact_patch_warmstart_kernel(
     patch.eligible[column] = eligible
 
     impulse = wp.vec3f(0.0, 0.0, 0.0)
-    torsion = wp.float32(0.0)
-    if carry_impulses != wp.int32(0):
-        # A fresh collision pass names each contact's previous index through
-        # its match; a reused contact buffer keeps every contact at its index.
-        reuse = reuse_contact_indices[0] != wp.int32(0)
+    if carry_impulses != wp.int32(0) and reuse_contact_indices[0] != wp.int32(0):
         first = pair_first[pair]
         count = pair_count[pair]
         for i in range(count):
             match = rigid_contact_match_index[first + i]
-            if reuse:
-                match = first + i
             if match >= wp.int32(0):
                 previous_cid = prev_cid_of_contact[match]
                 previous_column = previous_cid - previous_cid_base
                 if previous_column >= wp.int32(0) and previous_column < patch.prev_impulse_world.shape[0]:
                     impulse = patch.prev_impulse_world[previous_column]
-                    torsion = patch.prev_torsion[previous_column]
                     break
     patch.impulse_world[column] = impulse
-    patch.torsion[column] = torsion
 
 
 @wp.kernel(enable_backward=False)
@@ -225,7 +187,6 @@ def _copy_contact_patch_impulses_kernel(
     column = wp.tid()
     if column < num_contact_columns[0]:
         patch.prev_impulse_world[column] = patch.impulse_world[column]
-        patch.prev_torsion[column] = patch.torsion[column]
 
 
 def contact_patch_friction_zeros(
@@ -244,11 +205,6 @@ def contact_patch_friction_zeros(
     patch.r1 = wp.zeros(capacity, dtype=wp.vec3, device=device)
     patch.effective_mass = wp.zeros(capacity, dtype=wp.mat22, device=device)
     patch.bias = wp.zeros(capacity, dtype=wp.vec2, device=device)
-    patch.torsion = wp.zeros(capacity, dtype=wp.float32, device=device)
-    patch.prev_torsion = wp.zeros(capacity, dtype=wp.float32, device=device)
-    patch.torsion_mass = wp.zeros(capacity, dtype=wp.float32, device=device)
-    patch.torsion_bias = wp.zeros(capacity, dtype=wp.float32, device=device)
-    patch.torsion_arm = wp.zeros(capacity, dtype=wp.float32, device=device)
     return patch
 
 

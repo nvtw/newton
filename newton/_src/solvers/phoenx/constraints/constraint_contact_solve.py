@@ -119,7 +119,6 @@ from newton._src.solvers.phoenx.constraints.contact_endpoint import (
 )
 from newton._src.solvers.phoenx.constraints.contact_patch_friction import (
     contact_patch_effective_mass,
-    contact_patch_project_torsion,
     contact_patch_project_velocity_update,
 )
 from newton._src.solvers.phoenx.constraints.contact_projection import (
@@ -1121,48 +1120,6 @@ def _make_contact_prepare_for_iteration_at(
                 total_lin_imp_on_b2 += warm_impulse
                 total_ang_imp_on_b1 += wp.cross(patch_r0, warm_impulse)
                 total_ang_imp_on_b2 += wp.cross(patch_r1, warm_impulse)
-
-                # Torsion about the patch normal. The point rows a patch replaces resist a
-                # relative spin with up to mu * N_i at each point's lever |rho_i| from the patch
-                # point, a moment bound of mu * sum(N_i |rho_i|). The row keeps the load-weighted
-                # mean lever and recovers the spin that the points' material anchors drifted.
-                lever_load = wp.float32(0.0)
-                lever_sum = wp.float32(0.0)
-                lever_sq_sum = wp.float32(0.0)
-                spin_bias_sum = wp.float32(0.0)
-                for i in range(contact_count):
-                    k = contact_first + i
-                    lever = cc_get_r0(cc, k) - patch_r0
-                    lever = lever - wp.dot(lever, patch_normal) * patch_normal
-                    lever_length = wp.length(lever)
-                    lever_load += wp.max(cc_get_normal_lambda(cc, k), wp.float32(0.0)) * lever_length
-                    lever_sum += lever_length
-                    lever_sq_sum += lever_length * lever_length
-                    point_tangent1 = cc_get_tangent1(cc, k)
-                    point_tangent2 = wp.cross(cc_get_normal(cc, k), point_tangent1)
-                    point_bias = cc_get_bias_t1(cc, k) * point_tangent1 + cc_get_bias_t2(cc, k) * point_tangent2
-                    spin_bias_sum += wp.dot(wp.cross(lever, point_bias), patch_normal)
-                torsion_arm = lever_sum * inv_count
-                if patch_normal_load > wp.float32(0.0):
-                    torsion_arm = lever_load / patch_normal_load
-                torsion_bias = wp.float32(0.0)
-                if lever_sq_sum > wp.float32(1.0e-12) * cc.length_scale * cc.length_scale:
-                    torsion_bias = spin_bias_sum / lever_sq_sum
-                spin_response = wp.dot(patch_normal, (inv_inertia1 + inv_inertia2) * patch_normal)
-                torsion_mass = wp.float32(0.0)
-                if spin_response > wp.float32(1.0e-12):
-                    torsion_mass = wp.float32(1.0) / spin_response
-                warm_torsion = wp.clamp(
-                    constraints.patch.torsion[cid],
-                    -mu_s_col * patch_normal_load * torsion_arm,
-                    mu_s_col * patch_normal_load * torsion_arm,
-                )
-                constraints.patch.torsion[cid] = warm_torsion
-                constraints.patch.torsion_mass[cid] = torsion_mass
-                constraints.patch.torsion_bias[cid] = torsion_bias
-                constraints.patch.torsion_arm[cid] = torsion_arm
-                total_ang_imp_on_b1 += warm_torsion * patch_normal
-                total_ang_imp_on_b2 += warm_torsion * patch_normal
 
         if constraints.articulation_owner[cid] >= wp.int32(0):
             return
@@ -2319,22 +2276,6 @@ def _make_contact_iterate_at(
                 constraints.patch.impulse_world[cid] = (
                     patch_update.lambda_new[0] * patch_tangent1 + patch_update.lambda_new[1] * patch_tangent2
                 )
-                spin_rate = wp.dot(w2 - w1, patch_normal)
-                if wp.static(use_bias):
-                    spin_rate += constraints.patch.torsion_bias[cid]
-                torsion_old = constraints.patch.torsion[cid]
-                torsion_new = contact_patch_project_torsion(
-                    torsion_old,
-                    spin_rate,
-                    constraints.patch.torsion_mass[cid],
-                    patch_normal_load * constraints.patch.torsion_arm[cid],
-                    mu_s,
-                    mu_k,
-                )
-                torsion_delta = (torsion_new - torsion_old) * patch_normal
-                w1 = w1 - inv_inertia1 * torsion_delta
-                w2 = w2 + inv_inertia2 * torsion_delta
-                constraints.patch.torsion[cid] = torsion_new
 
         if wp.static(not cloth_support and cooperative_lanes == 1):
             if constraints.angular_impulse.shape[0] > cid:

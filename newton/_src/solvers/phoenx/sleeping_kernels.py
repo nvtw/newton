@@ -138,7 +138,6 @@ def _phoenx_clear_quiet_contact_warmstart_kernel(
             bodies, contact_get_body2(columns, index)
         ):
             columns.patch.impulse_world[index] = wp.vec3(0.0)
-            columns.patch.torsion[index] = wp.float32(0.0)
 
 
 # ---------------------------------------------------------------------------
