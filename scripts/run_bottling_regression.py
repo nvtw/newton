@@ -65,6 +65,7 @@ TESTS = [
     ("pressed neck", _PLANT + "test_wet_end_tables_carry_packed_beds"),
     ("outfeed single file", _PLANT + "test_outfeed_conveyor_carries_plant_bottles"),
     ("outfeed single file", _SUITE + "test_pasteuriser_infeed_spin_is_bounded"),
+    ("queued single file", _SUITE + "test_queued_single_file_stays_on_its_deck"),
     ("belt transfers", _PLANT + "test_abutting_belt_pieces_slide_as_one_surface"),
     ("belt transfers", _PLANT + "test_filling_line_delivers_rated_output"),
     (
