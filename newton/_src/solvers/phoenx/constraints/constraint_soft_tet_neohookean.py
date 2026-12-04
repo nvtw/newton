@@ -42,9 +42,9 @@ from newton._src.solvers.phoenx.constraints.soft_body_math import (
 )
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.mass_splitting.access import (
-    read_position_with_slot,
-    set_access_mode_with_slot,
-    write_position_unified,
+    read_particle_position_with_slot,
+    set_particle_access_mode_with_slot,
+    write_particle_position_with_slot,
 )
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
 from newton._src.solvers.phoenx.particle import ParticleContainer
@@ -113,7 +113,7 @@ class SoftTetNeoHookeanData:
     Two compliance / multiplier rows -- one for the hydrostatic constraint
     ``C^H = det(F) - gamma`` and one for the deviatoric constraint
     ``C^D = sqrt(tr(F^T F))``. ``gamma`` is the rest-pose offset
-    ``1 + mu / lambda`` that makes the combined energy gradient vanish
+    ``1 + mu / lambda_nh`` that makes the combined energy gradient vanish
     on ``F = I``.
     """
 
@@ -126,9 +126,9 @@ class SoftTetNeoHookeanData:
     inv_rest: wp.mat33f
     rest_volume: wp.float32
 
-    #: ``1 + mu / lambda`` -- stable Neo-Hookean offset.
+    #: ``1 + mu / lambda_nh`` -- stable Neo-Hookean offset (``lambda_nh = lambda + mu``).
     gamma: wp.float32
-    #: ``1 / (lambda * V_rest)`` -- hydrostatic compliance.
+    #: ``1 / (lambda_nh * V_rest)`` -- hydrostatic compliance.
     alpha_h: wp.float32
     #: ``1 / (mu * V_rest)`` -- deviatoric compliance.
     alpha_d: wp.float32
@@ -323,18 +323,10 @@ def soft_tet_neohookean_prepare_for_iteration_at(
     inv_factor_c = constraints.count_cache[cid, 2]
     inv_factor_d = constraints.count_cache[cid, 3]
 
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_d, slot_d, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     write_float(constraints, _OFF_INV_MASS_A, cid, particles.inverse_mass[p_a] * wp.float32(inv_factor_a))
     write_float(constraints, _OFF_INV_MASS_B, cid, particles.inverse_mass[p_b] * wp.float32(inv_factor_b))
@@ -395,18 +387,10 @@ def soft_tet_neohookean_iterate_at(
     slot_c = constraints.slot_cache[cid, 2]
     slot_d = constraints.slot_cache[cid, 3]
 
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_a, slot_a, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_b, slot_b, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_c, slot_c, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
-    set_access_mode_with_slot(
-        bodies, particles, copy_state, body_d, slot_d, num_bodies, _ACCESS_MODE_POSITION_LEVEL, idt
-    )
+    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
 
     inv_mass_a = read_float(constraints, _OFF_INV_MASS_A, cid)
     inv_mass_b = read_float(constraints, _OFF_INV_MASS_B, cid)
@@ -421,10 +405,10 @@ def soft_tet_neohookean_iterate_at(
     lambda_h = _read_lambda_sum_h(constraints, cid)
     lambda_d = _read_lambda_sum_d(constraints, cid)
 
-    x_a = read_position_with_slot(bodies, particles, copy_state, body_a, slot_a, num_bodies)
-    x_b = read_position_with_slot(bodies, particles, copy_state, body_b, slot_b, num_bodies)
-    x_c = read_position_with_slot(bodies, particles, copy_state, body_c, slot_c, num_bodies)
-    x_d = read_position_with_slot(bodies, particles, copy_state, body_d, slot_d, num_bodies)
+    x_a = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+    x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+    x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
+    x_d = read_particle_position_with_slot(particles, copy_state, p_d, slot_d)
 
     dx_a = x_a - particles.position_prev_substep[p_a]
     dx_b = x_b - particles.position_prev_substep[p_b]
@@ -503,10 +487,10 @@ def soft_tet_neohookean_iterate_at(
     x_c = x_c + block_position_delta_2(inv_mass_c, update.delta, g_hc, g_dc)
     x_d = x_d + block_position_delta_2(inv_mass_d, update.delta, g_hd, g_dd)
 
-    write_position_unified(bodies, particles, copy_state, body_a, slot_a, num_bodies, x_a)
-    write_position_unified(bodies, particles, copy_state, body_b, slot_b, num_bodies, x_b)
-    write_position_unified(bodies, particles, copy_state, body_c, slot_c, num_bodies, x_c)
-    write_position_unified(bodies, particles, copy_state, body_d, slot_d, num_bodies, x_d)
+    write_particle_position_with_slot(particles, copy_state, p_a, slot_a, x_a)
+    write_particle_position_with_slot(particles, copy_state, p_b, slot_b, x_b)
+    write_particle_position_with_slot(particles, copy_state, p_c, slot_c, x_c)
+    write_particle_position_with_slot(particles, copy_state, p_d, slot_d, x_d)
 
     _write_lambda_sum_h(constraints, cid, lambda_h)
     _write_lambda_sum_d(constraints, cid, lambda_d)
@@ -534,9 +518,13 @@ def soft_tet_neohookean_init_rows_kernel(
     Mirrors :func:`soft_tet_init_rows_kernel` for the ARAP variant but
     computes the stable Neo-Hookean offsets/compliances instead::
 
-        gamma   = 1 + mu / lambda
-        alpha^H = 1 / (lambda * V_rest)
+        lambda_nh = lambda + mu
+        gamma   = 1 + mu / lambda_nh
+        alpha^H = 1 / (lambda_nh * V_rest)
         alpha^D = 1 / (mu * V_rest)
+
+    ``lambda_nh`` makes the small-strain response match linear
+    elasticity with the Lame parameters ``(lambda, mu)``.
     """
     t = wp.tid()
     cid = cid_offset + t
@@ -579,8 +567,12 @@ def soft_tet_neohookean_init_rows_kernel(
     if v_eff < _PHOENX_NEOHOOKEAN_STIFFNESS_FLOOR:
         v_eff = _PHOENX_NEOHOOKEAN_STIFFNESS_FLOOR
 
-    gamma_offset = wp.float32(1.0) + k_mu / k_lambda
-    alpha_h = wp.float32(1.0) / (k_lambda * v_eff)
+    # Stable Neo-Hookean linearizes to Lame ``(lambda_nh - mu, mu)``;
+    # remap so it reproduces the requested Lame parameters (Smith et
+    # al. 2018, Sec. 3.4; same convention as SolverVBD).
+    lambda_nh = k_lambda + k_mu
+    gamma_offset = wp.float32(1.0) + k_mu / lambda_nh
+    alpha_h = wp.float32(1.0) / (lambda_nh * v_eff)
     alpha_d = wp.float32(1.0) / (k_mu * v_eff)
 
     soft_tet_neohookean_set_gamma(constraints, cid, gamma_offset)

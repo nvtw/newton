@@ -47,7 +47,7 @@ class Example:
         cloth_z: float = 3.0,
         particle_mass: float = 0.05,
         drop_height: float = 6.0,
-        youngs_modulus: float = 5.0e7,
+        youngs_modulus: float = 1.0e6,
         poisson_ratio: float = 0.3,
         cloth_thickness: float = 0.01,
         cloth_gap: float = 0.02,

@@ -117,8 +117,8 @@ class SoftTetrahedronData:
     inv_rest: wp.mat33f
     rest_volume: wp.float32
 
-    alpha_lambda: wp.float32  # 1 / Lame lambda (volume compliance)
-    alpha_mu: wp.float32  # 1 / Lame mu (shear compliance)
+    alpha_lambda: wp.float32  # V / Lame lambda (volume compliance)
+    alpha_mu: wp.float32  # V / (2 Lame mu) (shear compliance)
 
     # Macklin XPBD damping coefficients. ``gamma = beta * dt`` enters
     # the lambda numerator as ``gamma * grad . (x - position_prev_substep)``
@@ -509,12 +509,8 @@ def soft_tetrahedron_iterate_at(
     R = wp.quat_to_matrix(rotation)
 
     # ARAP residual: ``S = F - R``, ``c_norm = sqrt(||S||_F^2 + eps)``.
-    # The constraint and gradient include the rest volume so the
-    # XPBD compliance interpretation matches the prior PhoenX /
-    # Jitter2 convention: ``C = V * ||F - R||_F`` with
-    # ``alpha_mu = 1 / k_mu``. This keeps Young's-modulus
-    # calibration of existing scenes (e.g. ``example_soft_body_drop``)
-    # behaviourally consistent across the refactor.
+    # Rows carry the rest volume, ``C = V * ||F - R||_F``; the init
+    # kernel scales the compliance by ``V`` to match.
     S = F - R
     s00 = S[0, 0]
     s01 = S[0, 1]
@@ -639,7 +635,8 @@ def soft_tet_init_rows_kernel(
     ``tet_materials[t, 0]`` is ``k_mu`` (shear modulus, Pa);
     ``tet_materials[t, 1]`` is ``k_lambda`` (volumetric Lame parameter,
     Pa); ``tet_materials[t, 2]`` is ``k_damp`` (currently unused).
-    XPBD compliance ``alpha = 1 / k`` mirrors cloth-triangle init.
+    The compliances carry the rest volume so the response does not
+    depend on the mesh resolution.
     """
     t = wp.tid()
     cid = cid_offset + t
@@ -679,8 +676,13 @@ def soft_tet_init_rows_kernel(
     k_lambda = tet_materials[t, 1]
     if k_lambda < _PHOENX_SOFT_TET_STIFFNESS_FLOOR:
         k_lambda = _PHOENX_SOFT_TET_STIFFNESS_FLOOR
-    soft_tetrahedron_set_alpha_lambda(constraints, cid, wp.float32(1.0) / k_lambda)
-    soft_tetrahedron_set_alpha_mu(constraints, cid, wp.float32(1.0) / k_mu)
+    # The rows are ``C = V (det F - 1)`` and ``C = V ||F - R||``, so the
+    # XPBD energy ``C^2 / (2 alpha)`` equals the corotated energy
+    # ``V (lambda / 2 (det F - 1)^2 + mu ||F - R||^2)`` -- linear
+    # elasticity with Lame parameters ``(lambda, mu)`` -- when
+    # ``alpha = V / lambda`` and ``alpha = V / (2 mu)``.
+    soft_tetrahedron_set_alpha_lambda(constraints, cid, rest_volume / k_lambda)
+    soft_tetrahedron_set_alpha_mu(constraints, cid, rest_volume / (wp.float32(2.0) * k_mu))
     soft_tetrahedron_set_beta_lambda(constraints, cid, default_beta_lambda)
     soft_tetrahedron_set_beta_mu(constraints, cid, default_beta_mu)
 

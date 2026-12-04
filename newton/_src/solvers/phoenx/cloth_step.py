@@ -133,10 +133,11 @@ def cloth_init_triangle_rows_kernel(
     graph-coloring partitioner reads the body fields verbatim and sees
     one element with three unified-index members per cloth triangle.
 
-    ``tri_materials[t, 0]`` is ``tri_ke`` (shear modulus mu, Pa);
+    ``tri_materials[t, 0]`` is ``tri_ke`` (shear modulus mu, N/m);
     ``tri_materials[t, 1]`` is ``tri_ka`` (area Lame parameter lambda,
-    Pa). XPBD compliance ``alpha = 1 / k`` (FemTriPBD.cs:60-61); area
-    enters via the row gradients.
+    N/m); both are per unit rest area, matching Newton's other cloth
+    solvers. The compliances carry the rest area so the response does
+    not depend on the mesh resolution.
     """
     t = wp.tid()
     cid = cid_offset + t
@@ -156,6 +157,7 @@ def cloth_init_triangle_rows_kernel(
     ab = xb - xa
     ac = xc - xa
     normal = wp.cross(ab, ac)
+    area = wp.float32(0.0)
     ab_len = wp.sqrt(wp.dot(ab, ab))
     if ab_len < wp.float32(1.0e-12):
         cloth_triangle_set_inv_rest(
@@ -192,8 +194,8 @@ def cloth_init_triangle_rows_kernel(
                     ab_x * inv_det,
                 )
                 cloth_triangle_set_inv_rest(constraints, cid, inv_rest_m)
-                rest_area = wp.float32(0.5) * wp.sqrt(wp.dot(normal, normal))
-                cloth_triangle_set_rest_area(constraints, cid, rest_area)
+                area = wp.float32(0.5) * wp.sqrt(wp.dot(normal, normal))
+                cloth_triangle_set_rest_area(constraints, cid, area)
 
     k_mu = tri_materials[t, 0]
     if k_mu < _PHOENX_CLOTH_STIFFNESS_FLOOR:
@@ -201,7 +203,12 @@ def cloth_init_triangle_rows_kernel(
     k_lambda = tri_materials[t, 1]
     if k_lambda < _PHOENX_CLOTH_STIFFNESS_FLOOR:
         k_lambda = _PHOENX_CLOTH_STIFFNESS_FLOOR
-    cloth_triangle_set_alpha_lambda(constraints, cid, wp.float32(1.0) / k_lambda)
-    cloth_triangle_set_alpha_mu(constraints, cid, wp.float32(1.0) / k_mu)
+    # The rows are ``C = A (det F - 1)`` and ``C = A ||F - R||``, so the
+    # XPBD energy ``C^2 / (2 alpha)`` equals the membrane energy
+    # ``A (lambda / 2 (det F - 1)^2 + mu ||F - R||^2)`` -- linear
+    # elasticity with Lame parameters ``(lambda, mu)`` per unit area --
+    # when ``alpha = A / lambda`` and ``alpha = A / (2 mu)``.
+    cloth_triangle_set_alpha_lambda(constraints, cid, area / k_lambda)
+    cloth_triangle_set_alpha_mu(constraints, cid, area / (wp.float32(2.0) * k_mu))
     cloth_triangle_set_beta_lambda(constraints, cid, default_beta_lambda)
     cloth_triangle_set_beta_mu(constraints, cid, default_beta_mu)

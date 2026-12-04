@@ -68,7 +68,7 @@ class Example:
         args=None,
         drop_height: float = 1.5,
         scale: float = 1.0,
-        youngs_modulus: float = 5.0e7,
+        youngs_modulus: float = 1.0e4,
         poisson_ratio: float = 0.3,
         density: float = 500.0,
         soft_body_thickness: float = 0.005,
@@ -298,7 +298,7 @@ if __name__ == "__main__":
     parser = newton.examples.create_parser()
     parser.add_argument("--drop-height", type=float, default=1.5)
     parser.add_argument("--scale", type=float, default=1.0)
-    parser.add_argument("--youngs-modulus", type=float, default=5.0e12)
+    parser.add_argument("--youngs-modulus", type=float, default=1.0e9)
     parser.add_argument("--poisson-ratio", type=float, default=0.3)
     parser.add_argument("--density", type=float, default=500.0)
     parser.add_argument("--soft-body-thickness", type=float, default=0.005)

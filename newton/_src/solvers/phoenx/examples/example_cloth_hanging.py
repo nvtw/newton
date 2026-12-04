@@ -62,7 +62,7 @@ class Example:
         args=None,
         width: int = 32,
         height: int = 16,
-        youngs_modulus: float = 5.0e8,
+        youngs_modulus: float = 2.5e6,
         poisson_ratio: float = 0.3,
         cube_size: float = 0.4,
         cube_drop_height: float = 5.0,
@@ -356,7 +356,7 @@ if __name__ == "__main__":
     parser = newton.examples.create_parser()
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--height", type=int, default=16)
-    parser.add_argument("--youngs-modulus", type=float, default=5.0e8)
+    parser.add_argument("--youngs-modulus", type=float, default=2.5e6)
     parser.add_argument("--poisson-ratio", type=float, default=0.3)
     parser.add_argument("--cube-size", type=float, default=0.4)
     parser.add_argument("--cube-drop-height", type=float, default=5.0)

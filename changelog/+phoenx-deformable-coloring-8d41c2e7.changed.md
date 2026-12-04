@@ -1,0 +1,1 @@
+Speed up PhoenX cloth and soft-body solves by colouring the static deformable rows once instead of every step, which needs about 20% fewer colours (12-18% faster per frame on the measured scenes). No configuration changes are required.

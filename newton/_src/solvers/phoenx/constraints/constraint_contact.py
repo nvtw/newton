@@ -40,8 +40,6 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     CC_IMPULSE_DWORDS_PER_CONTACT,
     CC_RIGID_DWORDS_PER_CONTACT,
     ContactContainer,
-    _read_contact_tile,
-    _write_contact_tile,
     cc_get_bias,
     cc_get_bias_t1,
     cc_get_bias_t2,
@@ -64,6 +62,8 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_set_r1,
     cc_set_start_gap,
     cc_soft_coefficients,
+    contact_tile_copy,
+    contact_tile_copy_anchors,
 )
 from newton._src.solvers.phoenx.constraints.contact_patch_friction import (
     ContactPatchFriction,
@@ -506,10 +506,8 @@ def _contact_gather_colored_rows_kernel(
         packed_headers.data[_OFF_CONTACT_FIRST, slot] = reinterpret_int_as_float(destination_k)
     for row in range(CC_IMPULSE_DWORDS_PER_CONTACT):
         destination.impulses[row, destination_k] = source.impulses[row, source_k]
-    for row in range(CC_DWORDS_PER_CONTACT):
-        _write_contact_tile(destination.lambdas, row, destination_k, _read_contact_tile(source.lambdas, row, source_k))
-    for row in range(CC_DERIVED_DWORDS_PER_CONTACT):
-        _write_contact_tile(destination.derived, row, destination_k, _read_contact_tile(source.derived, row, source_k))
+    contact_tile_copy(source.lambdas, source_k, destination.lambdas, destination_k, CC_DWORDS_PER_CONTACT)
+    contact_tile_copy(source.derived, source_k, destination.derived, destination_k, CC_DERIVED_DWORDS_PER_CONTACT)
 
 
 @wp.kernel(enable_backward=False)
@@ -532,8 +530,7 @@ def _contact_gather_colored_rigid_rows_kernel(
         packed_headers.data[_OFF_CONTACT_FIRST, slot] = reinterpret_int_as_float(destination_k)
     for row in range(CC_IMPULSE_DWORDS_PER_CONTACT):
         destination.impulses[row, destination_k] = source.impulses[row, source_k]
-    for row in range(CC_RIGID_DWORDS_PER_CONTACT):
-        _write_contact_tile(destination.lambdas, row, destination_k, _read_contact_tile(source.lambdas, row, source_k))
+    contact_tile_copy(source.lambdas, source_k, destination.lambdas, destination_k, CC_RIGID_DWORDS_PER_CONTACT)
     cc_set_start_gap(destination, destination_k, cc_get_start_gap(source, source_k))
 
 
@@ -560,8 +557,7 @@ def _contact_scatter_colored_rows_kernel(
         destination.impulses[row, destination_k] = source.impulses[row, source_k]
     # Prepare may reset material anchors while rows are in solve order.
     # Publish those references before the next matched-history snapshot.
-    for row in range(6, 12):
-        _write_contact_tile(destination.lambdas, row, destination_k, _read_contact_tile(source.lambdas, row, source_k))
+    contact_tile_copy_anchors(source.lambdas, source_k, destination.lambdas, destination_k)
 
 
 def contact_pack_colored_headers(

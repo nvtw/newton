@@ -32,7 +32,9 @@ import warp as wp
 __all__ = [
     "read1d_i32",
     "read2d_f32",
+    "read2d_vec4f",
     "write2d_f32",
+    "write2d_vec4f",
 ]
 
 
@@ -44,6 +46,17 @@ _READ1D_I32_SNIPPET = """
 _READ2D_F32_SNIPPET = """
     const float* __restrict__ p = (const float*)arr.data;
     return p[i * arr.shape.dims[1] + j];
+"""
+
+_READ2D_VEC4F_SNIPPET = """
+#if defined(__CUDA_ARCH__)
+    const float4* __restrict__ p = (const float4*)((const float*)arr.data + i * arr.shape.dims[1] + j);
+    const float4 v = *p;
+    return wp::vec4(v.x, v.y, v.z, v.w);
+#else
+    const float* p = (const float*)arr.data + i * arr.shape.dims[1] + j;
+    return wp::vec4(p[0], p[1], p[2], p[3]);
+#endif
 """
 
 _WRITE2D_F32_SNIPPET = """
@@ -67,11 +80,42 @@ def read2d_f32(arr: wp.array2d[wp.float32], i: wp.int32, j: wp.int32) -> wp.floa
     ...
 
 
+@wp.func_native(_READ2D_VEC4F_SNIPPET)
+def read2d_vec4f(arr: wp.array2d[wp.float32], i: wp.int32, j: wp.int32) -> wp.vec4f:
+    """Bounds-check-free single 16-byte read of ``arr[i, j:j + 4]`` for a
+    contiguous 2D ``float32`` array. The caller keeps the four elements
+    in range and the element offset ``i * arr.shape[1] + j`` a multiple
+    of four."""
+    ...
+
+
 @wp.func_native(_WRITE2D_F32_SNIPPET)
 def write2d_f32(arr: wp.array2d[wp.float32], i: wp.int32, j: wp.int32, v: wp.float32):
     """Bounds-check-free write of ``v`` to ``arr[i, j]`` for a
     contiguous 2D ``float32`` array. Caller is responsible for keeping
     ``(i, j)`` in-range."""
+    ...
+
+
+_WRITE2D_VEC4F_SNIPPET = """
+#if defined(__CUDA_ARCH__)
+    float4* __restrict__ p = (float4*)((float*)arr.data + i * arr.shape.dims[1] + j);
+    *p = make_float4(v[0], v[1], v[2], v[3]);
+#else
+    float* p = (float*)arr.data + i * arr.shape.dims[1] + j;
+    p[0] = v[0];
+    p[1] = v[1];
+    p[2] = v[2];
+    p[3] = v[3];
+#endif
+"""
+
+
+@wp.func_native(_WRITE2D_VEC4F_SNIPPET)
+def write2d_vec4f(arr: wp.array2d[wp.float32], i: wp.int32, j: wp.int32, v: wp.vec4f):
+    """Bounds-check-free single 16-byte write of ``v`` to ``arr[i, j:j + 4]``
+    for a contiguous 2D ``float32`` array, with the alignment contract of
+    :func:`read2d_vec4f`."""
     ...
 
 

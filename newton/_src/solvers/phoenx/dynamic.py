@@ -1854,7 +1854,12 @@ def _scatter_lists_kernel(
         pool.active_list[active_prefix[slot]] = slot
     if free[slot] != 0:
         # A ranked pool flags free rows instead of slots, so the free list pops the lowest rows first.
-        pool.free_list[free_prefix[slot]] = wp.where(free_slot.shape[0] > 0, free_slot[slot], slot)
+        # Branch instead of wp.where: it evaluates both operands, and an unranked pool's free_slot
+        # is empty, so reading free_slot[slot] would dereference a null pointer.
+        entry = slot
+        if free_slot.shape[0] > 0:
+            entry = free_slot[slot]
+        pool.free_list[free_prefix[slot]] = entry
     last = pool.state.shape[0] - 1
     if slot == last:
         pool.counts[0] = active_prefix[last] + active[last]

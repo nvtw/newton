@@ -1203,6 +1203,62 @@ Refuted or hazardous on this toolchain (Warp 1.20.0.dev20261117, CUDA 13.4):
   of `A + g D` 1e-10 of its largest), so pivots below 1e-5 of their row's
   diagonal now keep a zero impulse, as the loop blocks' own factors do.
 
+### Rigid loop rows and loop-projected contacts (2026-12-03)
+
+Root cause of reduced DR Legs falling: the direct tree loop solve kept the
+softness of the block sweeps it replaced, `(A + g D) delta = -(v + b + g D
+lambda)` with `g = 0.062` (the Nyquist-clamped `DEFAULT_HERTZ_LINEAR`). That
+is a spring, not a joint: under the stance load it stretched the loops by
+0.3-0.7 mm (`maximal_direct`: 0.00 mm). In DR Legs' ankles, whose links
+weigh 6-25 g, that let the passive `j4`/`j5` ankle joints of the stance leg
+drift 0.04-0.36 rad from `maximal_direct` (first at 0.75 s, the left
+stance), the stance foot tilted 0.2-0.7 deg and slid, and the robot sat on
+its pelvis (0.05 m) by 2-3 s. Evidence: 16 substeps (a 16x stiffer spring)
+matched `maximal_direct` to the millimetre; rigid rows at 4 substeps match
+it as well (pelvis 0.240/0.225/0.244/0.222 m at 1-4 s against
+0.240/0.225/0.244/0.221 m).
+
+Fix: the direct solve is exact, so the rows need no softness and solve
+`A delta = -(v + b)`; dependent rows still keep a zero impulse. The contacts
+then must answer through the closed chain: each contact row's tree response
+`R = M^-1 J^T` becomes `R - Y A^-1 Y^T J^T` (`Y` the loop columns' joint
+responses the assembly already holds, `A` the factor the loop solve left),
+with the point rows' effective masses from it. Rigid rows without the
+projection blew DR Legs up within 2 s: each contact sweep pushed the open
+tree and the next loop solve took the push back. With the projection the
+second loop solve after the contacts is unnecessary and is gone.
+
+`drlegs_check.py phoenx reduced` (8 worlds, walking): pelvis 0.221-0.245 m
+over 10 s, loop gap at most 0.03 mm.
+
+Cost, DR Legs reduced, 1024 worlds, RTX 3080 Laptop (same-session A/B):
+49-59 ms/frame before, 55-57 ms/frame after. Each contact prepare forms the
+tree's projector `K = Y A^-1 Y^T` once (one thread per DOF solves a column of
+`A^-1 Y^T`, 0.24 ms; one per entry of `K`, 0.59 ms) and then updates every
+row DOF by DOF as `R - K J^T` (0.63 ms) and its effective mass (0.18 ms);
+dropping the second loop solve saves its 0.84 ms. With one thread per row
+the `K J^T` product took 3.4 ms per call (63-70 ms/frame with triangular
+solves per row instead of `K`); one thread per row DOF lets a warp share
+each Jacobian load. G1 29-DOF, G1 with hands and
+H1 reduced keep their state hashes (no loops, no projector).
+
+Refuted on the way (each measured over 4-10 s, 1 or 8 worlds):
+
+- Loop-projected contacts alone, with soft loops: falls 0.5 s later.
+- K extra contact-and-loop alternations per solve: same fall.
+- Velocity-product step before the solve (`split_dynamics=False`): falls
+  at 3.5 s instead of 2.5 s; the midpoint step never triggers in DR Legs
+  (bit-identical with it disabled).
+- 32 iterations: falls at 3 s.
+- The contact push-out scaled by the articulated over the free link's
+  mobility (0.04-0.14 for the feet) is soft, but with rigid loops and
+  projected rows keeping or dropping it gives the same walk; it stays.
+- Soft loops with a diagonal-only softness, or a pivot tolerance of
+  1e-4/1e-3: still fall. With soft loops and projected rows a row
+  near-dependent within its own loop block (pivot^2 / diagonal 1e-4) made
+  the factor indefinite and launched the robot at 4.1 s; rigid rows did
+  not reach that state in 10 s.
+
 ## Full-coordinate robots on a laptop GPU (2026-11-29)
 
 RTX 3080 Laptop, `maximal_direct`, 1024 worlds, 4 substeps x 8 iterations,
@@ -1483,6 +1539,87 @@ keeps them awake. A per-island bound gains nothing (the bottles form one
 connected island moving at conveyor speed), and a relative-velocity bound
 stays as loose because bottles slide along static guide rails at conveyor
 speed.
+
+## Contact-scene column sweeps on a laptop GPU (2026-12-03)
+
+RTX 3080 Laptop (power-braked, about 360-383 MHz SM clock), captured frames.
+Eager per-kernel sums: the tower grid spends 69% of its GPU time in
+`phoenx_iterate_islands` (2.0 ms per launch, 32 per frame), 8% in relax and
+7% in cached prepare; Kapla 61% in `phoenx_singleworld_iterate` (800 color
+launches of about 81 us per frame).
+
+The tower grid is one merged island of 91k columns in 7 colors (21k, 20k,
+20k, 18k, 10k, 1.3k, 10 columns), so each of the 6,144 merged threads (48
+blocks of four merged warps, 190 registers) sweeps about 3.4 columns per
+color step; the box grid has 36k columns in 3 colors. Temporary `clock64`
+probes in the rigid column sweep (cycles; tower grid, iterate / relax):
+
+| phase | iterate | relax |
+|-------|---------|-------|
+| column header | 564 per column | 531 |
+| body velocities, masses, inertia | 3.2k per column | 2.9k |
+| row loads and projection | 5.5k per row | 5.2k |
+| row impulse application | 0.84k per row | 0.65k |
+| between rows | 1.1k per row | 1.3k |
+| merged thread per color step | 84k solving + 17k barrier | 61k + 21k |
+
+Nsight Compute on one tower-grid iterate launch (single-pass metrics work;
+multi-pass replay of `phoenx_singleworld_iterate` under Kapla hung): L1TEX
+throughput 82% of peak, L1 hit rate 34%, L2 hit rate 28%, 254 MB read from
+DRAM per launch (about 700 B per row), 4 of 32 bytes used per sector, one
+active warp per scheduler, long-scoreboard stalls 51% of issue gaps. A row
+loads about 28 fields, each its own 64-byte stretch of a contact tile, after
+the previous row stored its impulses; the 128 merged threads of an SM touch
+far more lines than L1 holds, so later rows of a column miss again although
+they share sectors with the first. Kapla's cooperative sweep (four lanes per
+column, 3.45 rows per column) measures 3.0k cycles per row project and 1.6k
+per column for the body loads.
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Four lanes per column load the next four rows at once, one row each, then solve them in order with velocity shuffles (lean unpacked sweeps, iterate and relax) | tower grid 102.7 -> 96.6 ms, box grid 12.3 -> 14.5 ms (4x fewer columns in flight), and not bitwise: identical code with one lane per group already differs at 3e-8 m/s after three frames |
+| Cached warm start: a column's rows load four at a time (unrolled, sums in row order) | bitwise; tower grid 98.4 -> 97.4, box grid 12.51 -> 12.43, bed 46.5 -> 47.1 ms (noise) |
+
+The remaining lever for the thread-per-column sweeps was the L1 footprint of
+a row (one sector per field per row); see the next section.
+
+## Contact row groups (2026-12-04)
+
+Contact tiles now store fields in groups of four dwords,
+`[tile, group, k % 16, field % 4]`, with the derived fields ordered so that
+a rigid row solve reads six 16-byte groups: frame (normal, tangent1 x;
+tangent1 y z, anchors), `(eff_n, eff_t1, eff_t2, bias)`, `(bias_t1,
+bias_t2, mobility_nt1, mobility_nt2)`, `(mobility_t1t2, r0)` and `(r1,
+pd_eff_soft)`. Prepare, rebase, ingest and the row copies store whole
+groups; storing single fields 16 bytes apart made them 1.3-2x slower
+under Kapla until they did. A warp whose lanes take consecutive rows still
+reads whole lines. Layout only: every state hash is unchanged.
+
+Captured ms/frame on the laptop GPU, best of three, interleaved:
+
+| scene | before | after |
+|-------|--------|-------|
+| tower grid | 94.39 | 66.72 |
+| box grid | 12.31 | 10.89 |
+| bottle bed | 46.05 | 43.06 |
+| Kapla | 91.70 | 91.15 |
+| bike | 96.17 | 95.90 |
+| mixed playground | 220.13 | 216.12 |
+
+Geometric mean 1.10x. Nsight Compute on one tower-grid iterate launch:
+global load sectors 11.46M -> 6.41M, requests 479k -> 266k, DRAM read
+266 -> 93 MB, L1 hit 34 -> 51%, L2 hit 33 -> 52%, still 190 registers.
+Kapla under locked clocks: frame 101.4 -> 100.9 ms, its cooperative iterate
+unchanged (61.44 -> 61.56 ms).
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Load the next row's six groups while the current row solves | bitwise; tower 67.3 -> 66.3 ms, box unchanged (1.5%) |
+| Tiles of 1, 2, 4 or 8 contacts instead of 16 | bitwise; tower 67.1 -> 63.5 / 64.3 / 65.3 / 67.2 ms and box 10.85 -> 10.9 / 10.64 / 10.7 / 10.85 ms, but Kapla 91.3 -> 93.0 (1) and 92.7 (2) ms, mostly in the lane-per-row rebase kernel (+0.8 ms per frame at width 2); the bed is unchanged. A width per container (wide for packed rows, narrow for island sweeps) would need runtime tile shifts in every accessor for about 1% geometric mean |
 
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 

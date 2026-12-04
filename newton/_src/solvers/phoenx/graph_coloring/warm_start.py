@@ -156,6 +156,8 @@ def seed_warm_start_kernel(
     skip_color_start_plus_one: wp.array[wp.int32],
     skip_color_end_plus_one: wp.array[wp.int32],
     body_bits: wp.int32,
+    cold_begin: wp.int32,
+    cold_end: wp.int32,
 ):
     """Seed ``color_tags[tid]`` from the cache via body-pair key
     lookup. Empty cache (``cache_num_entries[0] == 0``) is a no-op
@@ -165,10 +167,15 @@ def seed_warm_start_kernel(
     encoded-colour range to skip this frame (forces those constraints
     to re-MIS). Empty range (start > end) disables skipping. Mirrors
     the colour into ``partition_data_concat`` for the greedy kernel.
+    Elements in ``[cold_begin, cold_end)`` are never seeded: their body-pair
+    keys are not unique (static deformable rows share node pairs), and
+    their fixed priorities already give a good colouring.
     """
     tid = wp.tid()
     if tid >= num_elements[0]:
         return
+    if tid >= cold_begin and tid < cold_end:
+        return  # cold range: coloured from its fixed priorities every build
     n = cache_num_entries[0]
     if n == wp.int32(0):
         # Empty cache: leave color_tags / partition_data_concat as-is

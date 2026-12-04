@@ -4890,6 +4890,9 @@ class ReducedPhoenXArticulation:
                 or self.coupling_system is not None
             )
             self.contact_block_system.dense_rows = dense
+        if self.loop_system.contact_space:
+            # The contacts of a tree with loops answer through the closed chain.
+            self.contact_block_system.row_projector = self.loop_system.project_contact_rows
         # Fused substep of dense trees with private contacts, installed by the solver. A relax
         # step leaves its factor for the next biased step at the same pose.
         self.fused_substep = None
@@ -5499,7 +5502,6 @@ class ReducedPhoenXArticulation:
             use_bias=not relax,
             prepare=prepare,
         )
-        self.loop_system.resolve(self.model, self.bodies, idt, use_bias=not relax)
 
     def export_step(self, state: State) -> None:
         """Export authoritative generalized coordinates to common Newton state."""

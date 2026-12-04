@@ -3801,6 +3801,10 @@ class ReducedContactBlockSystem:
         self.row_tile_width = int(row_tile_width)
         self.max_depth = int(max_depth)
         self.fuse_apply = bool(self.device.is_cuda)
+        #: Called as ``row_projector(system, bodies, cc, prepare)`` after a page's rows are
+        #: built, to project them onto constraints the rows leave out, such as the loop joints
+        #: of a reduced tree; ``None`` keeps the rows as built.
+        self.row_projector = None
         self._skip_fallback_coloring = False
         self._schedule_already_grouped = False
         self._body_pair_grouping = False
@@ -4616,6 +4620,8 @@ class ReducedContactBlockSystem:
             if build_rows and self.dense_rows is not None:
                 # Dense trees overwrite the articulated-body rows of a mixed fleet.
                 self.dense_rows.build_contact_rows(self, bodies, cc, prepare)
+            if build_rows and self.row_projector is not None:
+                self.row_projector(self, bodies, cc, prepare)
             if self.patch_rows:
                 wp.launch_tiled(
                     self.solve_kernel[build_rows],

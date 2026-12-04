@@ -63,25 +63,22 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
     constraint_bodies_make,
 )
 from newton._src.solvers.phoenx.constraints.contact_container import (
+    CC_GROUP_LEVER0,
+    CC_GROUP_LEVER1,
+    CC_GROUP_MASSES,
+    CC_GROUP_TANGENT_TERMS,
     ContactContainer,
     cc_get_bias,
-    cc_get_bias_t1,
-    cc_get_bias_t2,
-    cc_get_eff_n,
-    cc_get_eff_t1,
-    cc_get_eff_t2,
-    cc_get_friction_anchor0,
-    cc_get_friction_anchor1,
-    cc_get_mobility_nt1,
-    cc_get_mobility_nt2,
-    cc_get_mobility_t1t2,
+    cc_get_derived_group,
+    cc_get_frame,
+    cc_get_friction_anchors,
     cc_get_normal,
     cc_get_normal_lambda,
     cc_get_pd_bias,
-    cc_get_pd_eff_soft,
     cc_get_pd_gamma,
     cc_get_r0,
     cc_get_r1,
+    cc_get_row_solve,
     cc_get_side0_bary,
     cc_get_side1_bary,
     cc_get_surface_target,
@@ -92,14 +89,12 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_set_bias,
     cc_set_bias_t1,
     cc_set_bias_t2,
+    cc_set_derived_group,
     cc_set_eff_n,
     cc_set_eff_t1,
     cc_set_eff_t2,
     cc_set_friction_anchor0,
     cc_set_friction_anchor1,
-    cc_set_mobility_nt1,
-    cc_set_mobility_nt2,
-    cc_set_mobility_t1t2,
     cc_set_normal_lambda,
     cc_set_pd_bias,
     cc_set_pd_eff_soft,
@@ -398,15 +393,16 @@ def _rebase_contact_rows(
     point_shift = -(weight1 * shift1 + (wp.float32(1.0) - weight1) * shift2)
     # Rebase rows independently; no impulse or body velocity is modified.
     for k in range(first + lane, first + count, rows_per_column):
-        r1 = cc_get_r0(cc, k) + shift1 + point_shift
-        r2 = cc_get_r1(cc, k) + shift2 + point_shift
-        cc_set_r0(cc, k, r1)
-        cc_set_r1(cc, k, r2)
-        normal = cc_get_normal(cc, k)
-        tangent1 = cc_get_tangent1(cc, k)
+        # The row's groups load and store whole; the biases keep their values.
+        masses = cc_get_derived_group(cc, CC_GROUP_MASSES, k)
+        tangent_terms = cc_get_derived_group(cc, CC_GROUP_TANGENT_TERMS, k)
+        lever0 = cc_get_derived_group(cc, CC_GROUP_LEVER0, k)
+        lever1 = cc_get_derived_group(cc, CC_GROUP_LEVER1, k)
+        r1 = wp.vec3f(lever0[1], lever0[2], lever0[3]) + shift1 + point_shift
+        r2 = wp.vec3f(lever1[0], lever1[1], lever1[2]) + shift2 + point_shift
+        normal, tangent1 = cc_get_frame(cc, k)
         tangent2 = wp.cross(normal, tangent1)
         eff_n = effective_mass_scalar(normal, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2)
-        cc_set_eff_n(cc, k, eff_n)
         tangent_response1 = contact_mobility_scalar(
             tangent1, r1, r2, inverse_mass1, inverse_mass2, inverse_inertia1, inverse_inertia2
         )
@@ -418,8 +414,7 @@ def _rebase_contact_rows(
             # reciprocal effective masses; packed rigid PGS uses mobility.
             tangent_response1 = wp.float32(1.0) / tangent_response1 if tangent_response1 > 0.0 else 0.0
             tangent_response2 = wp.float32(1.0) / tangent_response2 if tangent_response2 > 0.0 else 0.0
-        cc_set_eff_t1(cc, k, tangent_response1)
-        cc_set_eff_t2(cc, k, tangent_response2)
+        cc_set_derived_group(cc, CC_GROUP_MASSES, k, wp.vec4f(eff_n, tangent_response1, tangent_response2, masses[3]))
         rn1 = wp.cross(r1, normal)
         rn2 = wp.cross(r2, normal)
         rt11 = wp.cross(r1, tangent1)
@@ -430,11 +425,17 @@ def _rebase_contact_rows(
         response_t12 = inverse_inertia2 * rt12
         response_t21 = inverse_inertia1 * rt21
         response_t22 = inverse_inertia2 * rt22
-        cc_set_mobility_nt1(cc, k, wp.dot(rn1, response_t11) + wp.dot(rn2, response_t12))
-        cc_set_mobility_nt2(cc, k, wp.dot(rn1, response_t21) + wp.dot(rn2, response_t22))
-        cc_set_mobility_t1t2(cc, k, wp.dot(rt11, response_t21) + wp.dot(rt12, response_t22))
-        if cc_get_pd_eff_soft(cc, k) > wp.float32(0.0) and eff_n > wp.float32(0.0):
-            cc_set_pd_eff_soft(cc, k, wp.float32(1.0) / (wp.float32(1.0) / eff_n + cc_get_pd_gamma(cc, k)))
+        mobility_nt1 = wp.dot(rn1, response_t11) + wp.dot(rn2, response_t12)
+        mobility_nt2 = wp.dot(rn1, response_t21) + wp.dot(rn2, response_t22)
+        mobility_t1t2 = wp.dot(rt11, response_t21) + wp.dot(rt12, response_t22)
+        cc_set_derived_group(
+            cc, CC_GROUP_TANGENT_TERMS, k, wp.vec4f(tangent_terms[0], tangent_terms[1], mobility_nt1, mobility_nt2)
+        )
+        cc_set_derived_group(cc, CC_GROUP_LEVER0, k, wp.vec4f(mobility_t1t2, r1[0], r1[1], r1[2]))
+        pd_eff_soft = lever1[3]
+        if pd_eff_soft > wp.float32(0.0) and eff_n > wp.float32(0.0):
+            pd_eff_soft = wp.float32(1.0) / (wp.float32(1.0) / eff_n + cc_get_pd_gamma(cc, k))
+        cc_set_derived_group(cc, CC_GROUP_LEVER1, k, wp.vec4f(r2[0], r2[1], r2[2], pd_eff_soft))
 
 
 @wp.kernel(enable_backward=False)
@@ -664,8 +665,7 @@ def _make_contact_prepare_for_iteration_at(
                     cc_set_tangent1_lambda(cc, k, wp.float32(0.0))
                     cc_set_tangent2_lambda(cc, k, wp.float32(0.0))
 
-            n = cc_get_normal(cc, k)
-            t1_dir = cc_get_tangent1(cc, k)
+            n, t1_dir = cc_get_frame(cc, k)
             t2_dir = wp.cross(n, t1_dir)
             margin0 = contacts.rigid_contact_margin0[source_k]
             margin1 = contacts.rigid_contact_margin1[source_k]
@@ -863,8 +863,9 @@ def _make_contact_prepare_for_iteration_at(
                 cc.gap[k] = effective_gap
 
             if wp.static(not cloth_support):
-                friction_r0 = wp.quat_rotate(orientation1, cc_get_friction_anchor0(cc, k) - body_com1)
-                friction_r1 = wp.quat_rotate(orientation2, cc_get_friction_anchor1(cc, k) - body_com2)
+                friction_anchor0, friction_anchor1 = cc_get_friction_anchors(cc, k)
+                friction_r0 = wp.quat_rotate(orientation1, friction_anchor0 - body_com1)
+                friction_r1 = wp.quat_rotate(orientation2, friction_anchor1 - body_com2)
                 p_diff = (position2 - position1) + (friction_r1 - friction_r0)
 
             drift_t1_raw = wp.dot(p_diff, t1_dir)
@@ -937,9 +938,10 @@ def _make_contact_prepare_for_iteration_at(
                     eff_t1 = effective_mass_scalar(t1_dir, r1, r2, inv_mass1, inv_mass2, inv_inertia1, inv_inertia2)
                     eff_t2 = effective_mass_scalar(t2_dir, r1, r2, inv_mass1, inv_mass2, inv_inertia1, inv_inertia2)
 
-            cc_set_eff_n(cc, k, eff_n)
-            cc_set_eff_t1(cc, k, eff_t1)
-            cc_set_eff_t2(cc, k, eff_t2)
+            # Rigid point rows store their prepared terms as whole groups
+            # once the soft-contact terms below have settled the normal bias.
+            row_bias = bias_val
+            row_pd_eff_soft = wp.float32(0.0)
             if wp.static(not cloth_support and not patch_friction):
                 rn1 = wp.cross(r1, n)
                 rn2 = wp.cross(r2, n)
@@ -951,15 +953,22 @@ def _make_contact_prepare_for_iteration_at(
                 response_t12 = inv_inertia2 * rt12
                 response_t21 = inv_inertia1 * rt21
                 response_t22 = inv_inertia2 * rt22
-                cc_set_mobility_nt1(cc, k, wp.dot(rn1, response_t11) + wp.dot(rn2, response_t12))
-                cc_set_mobility_nt2(cc, k, wp.dot(rn1, response_t21) + wp.dot(rn2, response_t22))
-                cc_set_mobility_t1t2(cc, k, wp.dot(rt11, response_t21) + wp.dot(rt12, response_t22))
-            cc_set_bias(cc, k, bias_val)
-            cc_set_bias_t1(cc, k, bias_t1_val)
-            cc_set_bias_t2(cc, k, bias_t2_val)
-            if wp.static(not cloth_support):
-                cc_set_r0(cc, k, r1)
-                cc_set_r1(cc, k, r2)
+                mobility_nt1 = wp.dot(rn1, response_t11) + wp.dot(rn2, response_t12)
+                mobility_nt2 = wp.dot(rn1, response_t21) + wp.dot(rn2, response_t22)
+                mobility_t1t2 = wp.dot(rt11, response_t21) + wp.dot(rt12, response_t22)
+                cc_set_derived_group(
+                    cc, CC_GROUP_TANGENT_TERMS, k, wp.vec4f(bias_t1_val, bias_t2_val, mobility_nt1, mobility_nt2)
+                )
+                cc_set_derived_group(cc, CC_GROUP_LEVER0, k, wp.vec4f(mobility_t1t2, r1[0], r1[1], r1[2]))
+            else:
+                cc_set_eff_n(cc, k, eff_n)
+                cc_set_eff_t1(cc, k, eff_t1)
+                cc_set_eff_t2(cc, k, eff_t2)
+                cc_set_bias_t1(cc, k, bias_t1_val)
+                cc_set_bias_t2(cc, k, bias_t2_val)
+                if wp.static(not cloth_support):
+                    cc_set_r0(cc, k, r1)
+                    cc_set_r1(cc, k, r2)
 
             if wp.static(patch_friction):
                 if use_patch:
@@ -984,21 +993,24 @@ def _make_contact_prepare_for_iteration_at(
                         )
                         cc_set_pd_gamma(cc, k, pd_gamma_n)
                         cc_set_pd_bias(cc, k, pd_bias_n)
-                        cc_set_pd_eff_soft(cc, k, pd_eff_soft_n)
-                    else:
-                        cc_set_pd_eff_soft(cc, k, wp.float32(0.0))
-                else:
-                    cc_set_pd_eff_soft(cc, k, wp.float32(0.0))
+                        row_pd_eff_soft = pd_eff_soft_n
                 if contacts.restitution_target.shape[0] > 0:
                     impact = contacts.restitution_target[source_k]
                     if impact[0] > 0.0 or impact[1] != 0.0:
                         # By the end of this substep the swept witnesses have met.
-                        cc_set_bias(cc, k, 0.0)
+                        row_bias = wp.float32(0.0)
                     if impact[0] != 0.0 or impact[1] != 0.0:
                         # Impact imposes an outgoing speed independent of the resting contact spring.
                         cc_set_pd_gamma(cc, k, wp.float32(0.0))
                         cc_set_pd_bias(cc, k, impact[0])
-                        cc_set_pd_eff_soft(cc, k, eff_n)
+                        row_pd_eff_soft = eff_n
+            if wp.static(not cloth_support and not patch_friction):
+                cc_set_derived_group(cc, CC_GROUP_MASSES, k, wp.vec4f(eff_n, eff_t1, eff_t2, row_bias))
+                cc_set_derived_group(cc, CC_GROUP_LEVER1, k, wp.vec4f(r2[0], r2[1], r2[2], row_pd_eff_soft))
+            else:
+                cc_set_bias(cc, k, row_bias)
+                if wp.static(has_soft_contact_pd):
+                    cc_set_pd_eff_soft(cc, k, row_pd_eff_soft)
 
             if wp.static(pointwise_geometry):
                 # No velocity reads precede this return. The colored cached
@@ -1718,7 +1730,11 @@ def _make_contact_iterate_at(
                         separated = cc_get_bias(cc, k) > wp.float32(0.0)
                     if separated:
                         continue
-                n = cc_get_normal(cc, k)
+                # The row's frame and prepared terms load as six 16-byte groups.
+                n, row_tangent1 = cc_get_frame(cc, k)
+                row_masses, row_tangent_terms, row_r0, row_r1, row_mobility_t1t2, row_pd_eff_soft = cc_get_row_solve(
+                    cc, k
+                )
                 normal_only = False
                 if wp.static(frictionless_fast_path and not cloth_support):
                     if not use_patch and mu_s == wp.float32(0.0) and mu_k == wp.float32(0.0):
@@ -1730,7 +1746,7 @@ def _make_contact_iterate_at(
                 t1_dir = wp.vec3f(0.0)
                 t2_dir = wp.vec3f(0.0)
                 if not normal_only:
-                    t1_dir = cc_get_tangent1(cc, k)
+                    t1_dir = row_tangent1
                     t2_dir = wp.cross(n, t1_dir)
 
                 if wp.static(cloth_support):
@@ -1792,8 +1808,8 @@ def _make_contact_iterate_at(
                     )
                     vel_rel = v1_at_p - v0_at_p
                 else:
-                    r1 = cc_get_r0(cc, k)
-                    r2 = cc_get_r1(cc, k)
+                    r1 = row_r0
+                    r2 = row_r1
                     vel_rel = v2 + wp.cross(w2, r2) - v1 - wp.cross(w1, r1)
 
                 jv_n = wp.dot(vel_rel, n)
@@ -1807,13 +1823,13 @@ def _make_contact_iterate_at(
                     if wp.static(not patch_friction):
                         jv_t1 = wp.dot(vel_rel, t1_dir)
                         jv_t2 = wp.dot(vel_rel, t2_dir)
-                        eff_t1 = cc_get_eff_t1(cc, k)
-                        eff_t2 = cc_get_eff_t2(cc, k)
+                        eff_t1 = row_masses[1]
+                        eff_t2 = row_masses[2]
                     elif not use_patch:
                         jv_t1 = wp.dot(vel_rel, t1_dir)
                         jv_t2 = wp.dot(vel_rel, t2_dir)
-                        eff_t1 = cc_get_eff_t1(cc, k)
-                        eff_t2 = cc_get_eff_t2(cc, k)
+                        eff_t1 = row_masses[1]
+                        eff_t2 = row_masses[2]
                     # Moving meshes are nonconvex and use point rows even in
                     # patch mode. Preserve their per-contact velocity field.
                     if wp.static(has_surface_target):
@@ -1822,8 +1838,8 @@ def _make_contact_iterate_at(
                             jv_t1 += target[0]
                             jv_t2 += target[1]
 
-                eff_n = cc_get_eff_n(cc, k)
-                bias_val = cc_get_bias(cc, k)
+                eff_n = row_masses[0]
+                bias_val = row_masses[3]
                 speculative_bias = bias_val
                 friction_in_range = speculative_bias <= idt * _FRICTION_GAP * cc.length_scale
                 if cc.gap.shape[0] > 0:
@@ -1832,12 +1848,12 @@ def _make_contact_iterate_at(
                 bias_t2_val = wp.float32(0.0)
                 if not normal_only:
                     if wp.static(use_bias and not patch_friction):
-                        bias_t1_val = cc_get_bias_t1(cc, k)
-                        bias_t2_val = cc_get_bias_t2(cc, k)
+                        bias_t1_val = row_tangent_terms[0]
+                        bias_t2_val = row_tangent_terms[1]
                     elif wp.static(use_bias):
                         if not use_patch:
-                            bias_t1_val = cc_get_bias_t1(cc, k)
-                            bias_t2_val = cc_get_bias_t2(cc, k)
+                            bias_t1_val = row_tangent_terms[0]
+                            bias_t2_val = row_tangent_terms[1]
                 is_speculative = speculative_bias > wp.float32(0.0)
                 if wp.static(not use_bias):
                     bias_val = wp.float32(0.0)
@@ -1848,7 +1864,7 @@ def _make_contact_iterate_at(
                 pd_gamma_n = wp.float32(0.0)
                 pd_bias_n = wp.float32(0.0)
                 if wp.static(has_soft_contact_pd):
-                    pd_eff_soft_n = cc_get_pd_eff_soft(cc, k)
+                    pd_eff_soft_n = row_pd_eff_soft
                     if pd_eff_soft_n > wp.float32(0.0):
                         pd_gamma_n = cc_get_pd_gamma(cc, k)
                         pd_bias_n = cc_get_pd_bias(cc, k)
@@ -1968,9 +1984,9 @@ def _make_contact_iterate_at(
                                     cc_set_tangent1_lambda(cc, k, wp.float32(0.0))
                                     cc_set_tangent2_lambda(cc, k, wp.float32(0.0))
                                 else:
-                                    mobility_nt1 = cc_get_mobility_nt1(cc, k)
-                                    mobility_nt2 = cc_get_mobility_nt2(cc, k)
-                                    mobility_t1t2 = cc_get_mobility_t1t2(cc, k)
+                                    mobility_nt1 = row_tangent_terms[2]
+                                    mobility_nt2 = row_tangent_terms[3]
+                                    mobility_t1t2 = row_mobility_t1t2
                                     tangent_delta = contact_project_tangent_delta(
                                         cc,
                                         k,
@@ -1991,9 +2007,9 @@ def _make_contact_iterate_at(
                                     )
                                 imp = normal_delta * n + tangent_delta[0] * t1_dir + tangent_delta[1] * t2_dir
                             else:
-                                mobility_nt1 = cc_get_mobility_nt1(cc, k)
-                                mobility_nt2 = cc_get_mobility_nt2(cc, k)
-                                mobility_t1t2 = cc_get_mobility_t1t2(cc, k)
+                                mobility_nt1 = row_tangent_terms[2]
+                                mobility_nt2 = row_tangent_terms[3]
+                                mobility_t1t2 = row_mobility_t1t2
                                 imp = coupled_project(
                                     cc,
                                     k,
