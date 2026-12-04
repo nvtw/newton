@@ -731,8 +731,13 @@ class PhoenXWorld:
         # Length-1 sentinel :class:`ParticleContainer` for rigid-only
         # scenes -- kernels that take a particle parameter (cloth
         # element-emission, type-tag dispatch) need a non-empty SoA to
-        # bind to even when the cloth branch is dead-eliminated.
-        self._particle_sentinel: ParticleContainer | None = None
+        # bind to even when the cloth branch is dead-eliminated. Allocated
+        # here, not on first use: an array first allocated while a step is
+        # captured belongs to that graph, so a later capture would bind
+        # memory that exists only once the first graph has been launched.
+        self._particle_sentinel: ParticleContainer | None = (
+            particle_container_zeros(1, device=self.device) if self.particles is None else None
+        )
         # Cloth-aware collision pipeline (constructed by
         # :meth:`setup_official_deformable_contacts`). ``None`` means the
         # world is rigid-only or cloth-only-with-no-contacts; in either
@@ -2196,8 +2201,6 @@ class PhoenXWorld:
         have something to bind."""
         if self.particles is not None:
             return self.particles
-        if self._particle_sentinel is None:
-            self._particle_sentinel = particle_container_zeros(1, device=self.device)
         return self._particle_sentinel
 
     def _copy_particle_world_ids_from_model(self, model: Model) -> None:
@@ -5225,6 +5228,8 @@ class PhoenXWorld:
         surface-velocity terms.
         """
         cc = self._contact_container
+        if self._ingest_scratch is not None:
+            self._ingest_scratch.reserve_surface_velocity()
         if self.max_contact_columns > 0 and cc.surface_target.shape[0] == 0:
             cc.surface_target = wp.zeros(max(1, int(self.rigid_contact_max)), dtype=wp.vec3f, device=self.device)
             if (

@@ -105,6 +105,45 @@ class TestConveyorSurface(unittest.TestCase):
         solver.step(state_0, state_1, None, material_contacts, 1.0 / 60.0)
         self.assertIsNot(solver.world._singleworld_kernels()[2], conveyor_head)
 
+    def test_step_captured_twice_before_replay(self):
+        """Replay a grouped belt step captured again before the first graph ever ran.
+
+        Arrays first allocated during a capture exist only once that graph is
+        launched, so the solver must allocate every step buffer beforehand.
+        """
+        vertices = np.array([[-3.0, -3.0, 0.0], [3.0, -3.0, 0.0], [3.0, 3.0, 0.0], [-3.0, 3.0, 0.0]], dtype=np.float32)
+        belt = newton.Mesh(
+            vertices, np.array([0, 1, 2, 0, 2, 3], dtype=np.int32), compute_inertia=False, enable_surface_velocity=True
+        )
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.8)
+        builder = newton.ModelBuilder()
+        builder.add_shape_mesh(body=-1, mesh=belt, cfg=cfg)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+        model = builder.finalize()
+        # Body-pair grouping sorts the contacts' surface velocities into solver scratch.
+        solver = newton.solvers.SolverPhoenX(
+            model, step_layout="single_world", substeps=4, enable_body_pair_grouping=True
+        )
+        state = model.state()
+        contacts = model._collision_pipeline.contacts()
+        belt.mesh.velocities.fill_(wp.vec3(1.0, 0.0, 0.0))
+
+        def capture_step():
+            with wp.ScopedCapture() as capture:
+                solver.collide(state, contacts)
+                solver.step(state, state, None, contacts, 1.0 / 60.0)
+            return capture.graph
+
+        first = capture_step()
+        second = capture_step()
+        del first
+        for _ in range(60):
+            wp.capture_launch(second)
+        qd = state.body_qd.numpy()[body]
+        np.testing.assert_allclose(qd[:3], (1.0, 0.0, 0.0), atol=2.0e-2)
+        self.assertAlmostEqual(float(state.body_q.numpy()[body][2]), 0.1, delta=3.0e-3)
+
 
 @unittest.skipUnless(wp.is_cuda_available(), "conveyor tests use CUDA graph capture")
 class TestConveyorContactModes(unittest.TestCase):
