@@ -832,6 +832,32 @@ a main-stream conditional would add graph nodes); computing the weld
 union or joint commit lists once per frame (the two weld unions differ,
 `local` versus not, and controllers edit joints between passes).
 
+### Mesh triangle pairs (2026-12-04)
+
+At frame 600, a pass holds 74.0k mesh-triangle pairs: 97% bottle hulls
+(84 vertices, gap 2 mm) against decks (1 mm), 77% on the pasteuriser
+deck. Only 44.7k (60.5%) write a contact within the gap, 1.1k write one
+beyond it, and 28.2k write none: mostly coplanar deck neighbors whose
+bounds overlap the bottle's query box beside the triangle it stands on,
+dropped by the seam test after a full MPR and GJK. A face-normal axis
+alone removes 0.3k of those; the triangle-versus-padded-query-box
+separating-axis test (face normal plus nine edge cross axes, no support
+queries) removes 19.5k, the four triangle axes against the hull itself
+20.8k. No productive pair fails either test.
+
+Kept: the box test in both mesh midphases. Pairs 74.0k -> 54.9k, the
+same 44.7k productive pairs (0.3k pairs that wrote a contact beyond the
+gap go too), plant hashes at frames 100/200/300 unchanged. Midphase 196 -> 201 us, `mesh_triangle_contacts_to_reducer`
+435 -> 382 us, narrow phase 831 -> 784 us per pass. Frames 600-1200,
+alternating: default 69.22, 69.03 -> 69.60, 69.47 FPS; scale 2 51.37,
+51.35 -> 51.77, 51.77 FPS.
+
+Not built: the hull-support test for its further 1.3k pairs (2% of the
+kernel's work, about 9 us per pass, for support-map data in the
+midphase). The kernel stays at 255 registers and 1.14 waves; the 55k
+pairs left are 82% productive, so further gains must come from the
+per-pair MPR, refinement and manifold cost.
+
 ## Many-world tree contacts on a laptop GPU (2026-11-28)
 
 RTX 3080 Laptop (sm_86, 48 SMs, 16 GB, Windows, Warp 1.20 dev), the

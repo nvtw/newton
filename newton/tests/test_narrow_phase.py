@@ -3559,5 +3559,216 @@ class TestMPREnlargeCorrection(_NarrowPhaseSetupMixin, unittest.TestCase):
         )
 
 
+def _quat_rotate_np(q, v):
+    """Rotate ``v`` (N x 3) by the xyzw quaternion ``q``."""
+    u = np.asarray(q[:3], dtype=np.float64)
+    v = np.atleast_2d(np.asarray(v, dtype=np.float64))
+    return v + 2.0 * np.cross(u, np.cross(u, v) + q[3] * v)
+
+
+def _quat_from_axis_angle_np(axis, angle):
+    axis = np.asarray(axis, dtype=np.float64)
+    axis = axis / np.linalg.norm(axis)
+    return np.concatenate([axis * np.sin(0.5 * angle), [np.cos(0.5 * angle)]])
+
+
+def _quat_mul_np(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ]
+    )
+
+
+@unittest.skipUnless(_cuda_available, "The tiled and per-thread mesh midphases run on CUDA")
+class TestMeshMidphaseTriangleFilter(_NarrowPhaseSetupMixin, unittest.TestCase):
+    """The mesh-vs-convex midphase keeps every triangle within the contact threshold.
+
+    The midphase drops triangles that miss the shape's padded query box, not
+    only those whose bounds miss it. Each case checks against a brute-force
+    reference that (a) every front-facing triangle within the threshold of the
+    shape is kept and (b) nothing outside the bounds overlap is added, and the
+    resting-box case checks that triangles beside the shape are dropped. Each
+    case runs once (tiled midphase) and with 300 copies of the shape (one thread
+    per pair).
+    """
+
+    GAP = 0.01  # per shape; the threshold is twice this
+    COPIES = 300
+
+    @staticmethod
+    def _grid_mesh(n=8, size=1.0, alternate=True):
+        xs = np.linspace(-size, size, n + 1)
+        verts = np.array([[x, y, 0.0] for y in xs for x in xs], dtype=np.float32)
+        inds = []
+        for j in range(n):
+            for i in range(n):
+                a = j * (n + 1) + i
+                b, c, d = a + 1, a + n + 2, a + n + 1
+                if alternate and (i + j) % 2:
+                    inds += [a, b, d, b, c, d]
+                else:
+                    inds += [a, b, c, a, c, d]
+        return verts, np.array(inds, dtype=np.int32)
+
+    @staticmethod
+    def _sliver_mesh(n=40, width=0.01):
+        """A strip of needle triangles along x."""
+        xs = np.linspace(-1.0, 1.0, n + 1)
+        verts = np.array([[x, y, 0.0] for x in xs for y in (-width, width)], dtype=np.float32)
+        inds = []
+        for i in range(n):
+            a, b, c, d = 2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1
+            inds += [a, b, c, a, c, d]
+        return verts, np.array(inds, dtype=np.int32)
+
+    @staticmethod
+    def _shape_distance(geo_type, scale, pos, quat, points):
+        """Exact distance [m] from ``points`` to a box, sphere, or capsule (0 inside)."""
+        q_inv = np.array([-quat[0], -quat[1], -quat[2], quat[3]])
+        local = _quat_rotate_np(q_inv, points - pos)
+        if geo_type == GeoType.SPHERE:
+            return np.maximum(np.linalg.norm(local, axis=1) - scale[0], 0.0)
+        if geo_type == GeoType.BOX:
+            return np.linalg.norm(np.maximum(np.abs(local) - np.asarray(scale), 0.0), axis=1)
+        axis_point = np.zeros_like(local)
+        axis_point[:, 2] = np.clip(local[:, 2], -scale[1], scale[1])
+        return np.maximum(np.linalg.norm(local - axis_point, axis=1) - scale[0], 0.0)
+
+    def _check(self, verts, inds, shape, mesh_scale=(1.0, 1.0, 1.0), mesh_pose=None, expect_dropped=False):
+        """Run the midphase for ``shape`` = (type, scale, mesh-frame pos, mesh-frame quat) and check it."""
+        geo_type, scale, pos_m, quat_m = shape
+        mesh_pos, mesh_quat = mesh_pose or ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+        mesh_pos = np.asarray(mesh_pos, dtype=np.float64)
+        mesh_quat = np.asarray(mesh_quat, dtype=np.float64)
+        mesh_scale = np.asarray(mesh_scale, dtype=np.float64)
+        pos = mesh_pos + _quat_rotate_np(mesh_quat, pos_m)[0]
+        quat = _quat_mul_np(mesh_quat, np.asarray(quat_m, dtype=np.float64))
+        threshold = 2.0 * self.GAP
+
+        tri = verts[inds.reshape(-1, 3)].astype(np.float64)
+        # Front faces, judged in the unscaled mesh frame against the shape's origin as the midphase does.
+        center_bvh = pos_m / mesh_scale
+        face_normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        front = np.einsum("ij,ij->i", face_normal, center_bvh - tri[:, 0]) >= 0.0
+        # Triangles with a sampled point inside the threshold must be kept.
+        m = 24
+        bary = np.array([(i / m, j / m) for i in range(m + 1) for j in range(m + 1 - i)])
+        samples = (
+            tri[:, None, 0] * (1.0 - bary.sum(1))[None, :, None]
+            + tri[:, None, 1] * bary[None, :, 0, None]
+            + tri[:, None, 2] * bary[None, :, 1, None]
+        )
+        world = mesh_pos + _quat_rotate_np(mesh_quat, (samples * mesh_scale).reshape(-1, 3))
+        distance = self._shape_distance(geo_type, scale, pos, quat, world).reshape(len(tri), -1).min(1)
+        required = set(np.flatnonzero(front & (distance <= threshold - 1.0e-4)).tolist())
+        # Bounds overlap with the padded shape box (the BVH query) in the unscaled mesh frame.
+        rel = np.stack([_quat_rotate_np(quat_m, e)[0] for e in np.eye(3)], axis=1)
+        if geo_type == GeoType.BOX:
+            half = np.abs(rel) @ np.asarray(scale)
+        elif geo_type == GeoType.SPHERE:
+            half = np.full(3, scale[0])
+        else:
+            half = np.abs(rel[:, 2]) * scale[1] + scale[0]
+        corners = np.stack([pos_m - half - threshold - 1.0e-4, pos_m + half + threshold + 1.0e-4]) / mesh_scale
+        lower, upper = corners.min(0), corners.max(0)
+        overlap = front & np.all(tri.min(1) <= upper, axis=1) & np.all(tri.max(1) >= lower, axis=1)
+        allowed = set(np.flatnonzero(overlap).tolist())
+
+        mesh = newton.Mesh(verts, inds)
+        with wp.ScopedDevice(self.narrow_phase.device):
+            mesh_id = mesh.finalize()
+            for copies in (1, self.COPIES):
+                geom_list = [
+                    {
+                        "type": GeoType.MESH,
+                        "transform": (mesh_pos.tolist(), mesh_quat.tolist()),
+                        "data": (mesh_scale.tolist(), 0.0),
+                        "source": int(mesh_id),
+                        "cutoff": self.GAP,
+                    }
+                ]
+                geom_list += [
+                    {
+                        "type": geo_type,
+                        "transform": (pos.tolist(), quat.tolist()),
+                        "data": (list(scale), 0.0),
+                        "cutoff": self.GAP,
+                    }
+                ] * copies
+                self._run_narrow_phase(geom_list, [(0, i + 1) for i in range(copies)])
+                count = int(self.narrow_phase.triangle_pairs_count.numpy()[0])
+                listed = self.narrow_phase.triangle_pairs.numpy()[:count]
+                for copy in range(copies):
+                    kept = set(listed[listed[:, 1] == copy + 1, 2].tolist())
+                    self.assertTrue(required <= kept, f"copies={copies}: dropped triangles {sorted(required - kept)}")
+                    self.assertTrue(kept <= allowed, f"copies={copies}: added triangles {sorted(kept - allowed)}")
+                    if expect_dropped:
+                        self.assertLess(
+                            len(kept), len(allowed), f"copies={copies}: no triangle beside the shape dropped"
+                        )
+
+    def test_box_resting_drops_side_triangles(self):
+        # The padded box enters the cell [0.25, 0.5]^2 only above its diagonal: the
+        # lower-right triangle's bounds overlap the box, but the triangle does not.
+        verts, inds = self._grid_mesh(alternate=False)
+        shape = (GeoType.BOX, (0.12, 0.1, 0.1), np.array([0.16, 0.56, 0.095]), (0, 0, 0, 1))
+        self._check(verts, inds, shape, expect_dropped=True)
+
+    def test_rotated_box_resting(self):
+        verts, inds = self._grid_mesh()
+        q = _quat_from_axis_angle_np((0, 0, 1), np.pi / 4)
+        self._check(verts, inds, (GeoType.BOX, (0.2, 0.2, 0.1), np.array([0.05, -0.03, 0.095]), q))
+
+    def test_box_within_gap(self):
+        verts, inds = self._grid_mesh()
+        q = _quat_from_axis_angle_np((0, 0, 1), 0.3)
+        self._check(verts, inds, (GeoType.BOX, (0.2, 0.15, 0.1), np.array([0.1, 0.07, 0.115]), q))
+
+    def test_box_corner_over_vertex(self):
+        verts, inds = self._grid_mesh()
+        down = np.array([0.0, 0.0, -1.0])
+        corner = -np.ones(3) / np.sqrt(3.0)
+        q = _quat_from_axis_angle_np(np.cross(corner, down), np.arccos(corner @ down))
+        center = np.array([0.25, 0.25, np.sqrt(3.0) * 0.1 + 0.01])
+        self._check(verts, inds, (GeoType.BOX, (0.1, 0.1, 0.1), center, q))
+
+    def test_sphere_over_vertex(self):
+        verts, inds = self._grid_mesh()
+        self._check(verts, inds, (GeoType.SPHERE, (0.1, 0.0, 0.0), np.array([0.25, -0.5, 0.11]), (0, 0, 0, 1)))
+
+    def test_capsule_along_edge(self):
+        verts, inds = self._grid_mesh(alternate=False)
+        q = _quat_mul_np(_quat_from_axis_angle_np((0, 0, 1), np.pi / 4), _quat_from_axis_angle_np((0, 1, 0), np.pi / 2))
+        self._check(verts, inds, (GeoType.CAPSULE, (0.05, 0.3, 0.0), np.array([0.0, 0.0, 0.048]), q))
+
+    def test_box_on_sliver_triangles(self):
+        verts, inds = self._sliver_mesh()
+        q = _quat_from_axis_angle_np((0, 0, 1), 0.5)
+        self._check(verts, inds, (GeoType.BOX, (0.1, 0.05, 0.05), np.array([0.1, 0.02, 0.049]), q))
+
+    def test_box_on_scaled_rotated_mesh(self):
+        verts, inds = self._grid_mesh()
+        q = _quat_from_axis_angle_np((1, 1, 0), 0.4)
+        mesh_pose = ((0.3, -0.2, 0.5), _quat_from_axis_angle_np((1, 0, 0), np.pi / 6))
+        shape = (GeoType.BOX, (0.15, 0.1, 0.08), np.array([0.2, 0.1, 0.11]), q)
+        self._check(verts, inds, shape, mesh_scale=(2.0, 0.5, 1.5), mesh_pose=mesh_pose)
+
+    def test_sphere_on_mirrored_mesh(self):
+        verts, inds = self._grid_mesh()
+        shape = (GeoType.SPHERE, (0.1, 0.0, 0.0), np.array([-0.3, 0.2, -0.095]), (0, 0, 0, 1))
+        self._check(verts, inds, shape, mesh_scale=(-1.0, 1.0, -1.0))
+
+    def test_box_below_back_faces(self):
+        verts, inds = self._grid_mesh()
+        q = _quat_from_axis_angle_np((0, 0, 1), 0.2)
+        self._check(verts, inds, (GeoType.BOX, (0.2, 0.2, 0.1), np.array([0.0, 0.0, -0.095]), q))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
