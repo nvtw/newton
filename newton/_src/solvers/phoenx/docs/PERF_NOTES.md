@@ -1819,6 +1819,31 @@ script; base 12.2-13.0 ms across sessions):
 | Pair pre-test with the kernel's own cluster and tree-root box gates, per pair before the mesh kernel | keeps 48.7k of 57.8k pairs at 4k and 533k of 687k at 24k (touching: 14.5k and ~110k); box gates on 32-edge cluster spheres are far looser than the SDF, so at most ~2 ms of the 24k per-combo setup could go. Not built |
 | Direct-mapped reducer slots per pair instead of the hashtable | not built: 184 slots (1,472 B) per pair, 785 MB for the 533k pre-tested pairs at 24k against 71 MiB of hashtable, and probing is not the cost (a 2x table saves 2%) |
 
+## Kapla, bike and playground after the row groups (2026-12-04)
+
+Laptop GPU, one eager frame after warm-up. Kapla (Nsight Compute, locked
+clocks, 101.6 ms): `phoenx_singleworld_iterate` 60% (800 launches; per sweep
+nine regular colours of 58-65 us and the overflow partition at 224 us),
+relax 7%, broad phase 5%. Bike (123 ms of kernels): the four colour-group
+sweep kernels 48 ms, PCR `_grid_solve` 18 ms, `_reduce_blocks` 8 ms. Mixed
+playground (282 ms): single-world iterate 79 ms (800 launches at 98 us),
+single-world prepare 26 ms (160 per-colour launches: joints keep the
+gathered colour-free contact prepare off), PCR 21 ms, relax 18 ms. Nsight
+Compute hangs on the bike's graph-replayed frame; time it eagerly with
+`wp.ScopedTimer` and the graph disabled.
+
+A Kapla regular colour is one pass of 384 x 32 threads; every SM is active
+about 20k cycles (min 18k, max 24k), so its time is one lane's chain on every
+SM, not a tail. The overflow partition needs about 37k lanes for 12,288
+threads, three passes of that chain (3.6x a regular colour); at 180 registers
+an SM holds at most 11 warps, so a larger grid cannot reach two passes.
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Each cooperative lane loads its first row's six groups before the ordered row chain | bitwise; Kapla sweep 775.2 -> 775.0 us under locked clocks, registers 180 -> 208. The row loads are off the critical chain now; the chain is the row arithmetic |
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
