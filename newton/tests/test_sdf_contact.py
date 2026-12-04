@@ -376,8 +376,16 @@ def _mark_edge_tree_hits(
     mesh_scale = mesh_scales[pose]
     radius_scale = wp.max(wp.max(wp.abs(inv_sdf_scale[0]), wp.abs(inv_sdf_scale[1])), wp.abs(inv_sdf_scale[2]))
     radius_scale *= wp.max(wp.max(wp.abs(mesh_scale[0]), wp.abs(mesh_scale[1])), wp.abs(mesh_scale[2]))
-    tree_idx, query = start_mesh_edge_tree_query(
-        trees, edge_start, box_lower, box_upper, threshold, inv_sdf_scale, mesh_to_sdf[pose], mesh_scale, radius_scale
+    tree_idx, _cluster_set, query = start_mesh_edge_tree_query(
+        trees,
+        wp.vec2i(edge_start, hits.shape[1]),
+        box_lower,
+        box_upper,
+        threshold,
+        inv_sdf_scale,
+        mesh_to_sdf[pose],
+        mesh_scale,
+        radius_scale,
     )
     if tree_idx < 0:
         hit_counts[pose] = -1
@@ -475,6 +483,34 @@ def test_mesh_edge_tree_visits_local_edges(test, device):
     # Same local geometry around the boxes: the 16x larger grid visits exactly as many edges.
     test.assertEqual(hit_totals[0], hit_totals[1])
     test.assertLess(hit_totals[0], poses * 2000)
+
+
+@wp.kernel(enable_backward=False)
+def _edge_search_choice(
+    trees: wp.array[MeshEdgeTree], edge_range: wp.vec2i, box_half: wp.array[float], choice: wp.array[wp.vec2i]
+):
+    i = wp.tid()
+    ones = wp.vec3(1.0, 1.0, 1.0)
+    half = wp.vec3(box_half[i])
+    tree_idx, cluster_set, _query = start_mesh_edge_tree_query(
+        trees, edge_range, -half, half, 0.0, ones, wp.transform_identity(), ones, 1.0
+    )
+    choice[i] = wp.vec2i(tree_idx, cluster_set)
+
+
+def test_mesh_edge_search_follows_coverage(test, device):
+    """A pair queries an edge set's tree, walks its clusters, or walks every edge as its SDF box covers more of it."""
+    builder = newton.ModelBuilder()
+    builder.add_shape_mesh(-1, mesh=_grid_mesh(64))  # 16 m wide
+    model = builder.finalize(device=device)
+    edge_range = wp.vec2i(*(int(v) for v in model._shape_edge_range.numpy()[0]))
+    # Coverage (2 * half / 16)^2: tree below 1/32, clusters below 1, the whole set beyond.
+    halves = wp.array([0.2, 4.0, 10.0], dtype=float, device=device)
+    choice = wp.zeros(3, dtype=wp.vec2i, device=device)
+    wp.launch(
+        _edge_search_choice, dim=3, inputs=[model._mesh_edge_trees, edge_range, halves], outputs=[choice], device=device
+    )
+    np.testing.assert_array_equal(choice.numpy(), [[0, -1], [-1, 0], [-1, -1]])
 
 
 def test_mesh_edge_tree_contacts_match_walk(test, device):
@@ -1248,6 +1284,7 @@ class TestSDFContact(unittest.TestCase):
                     inputs=[
                         pairs,
                         count,
+                        wp.full(6, wp.vec4(1.0, 1.0, 1.0, 0.0), dtype=wp.vec4, device=device),
                         wp.array([[0, 1000]] * 6, dtype=wp.vec2i, device=device),
                         wp.array([-1, -1, -1, -1, -1, 0], dtype=wp.int32, device=device),
                         wp.array([hfield], dtype=HeightfieldData, device=device),
@@ -1618,6 +1655,12 @@ add_function_test(
     TestSDFContact,
     "test_mesh_edge_tree_visits_local_edges",
     test_mesh_edge_tree_visits_local_edges,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSDFContact,
+    "test_mesh_edge_search_follows_coverage",
+    test_mesh_edge_search_follows_coverage,
     devices=get_test_devices(),
 )
 add_function_test(
