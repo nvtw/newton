@@ -1116,6 +1116,62 @@ Refuted or hazardous on this toolchain (Warp 1.20.0.dev20261117, CUDA 13.4):
   of `A + g D` 1e-10 of its largest), so pivots below 1e-5 of their row's
   diagonal now keep a zero impulse, as the loop blocks' own factors do.
 
+### Rigid loop rows and loop-projected contacts (2026-12-03)
+
+Root cause of reduced DR Legs falling: the direct tree loop solve kept the
+softness of the block sweeps it replaced, `(A + g D) delta = -(v + b + g D
+lambda)` with `g = 0.062` (the Nyquist-clamped `DEFAULT_HERTZ_LINEAR`). That
+is a spring, not a joint: under the stance load it stretched the loops by
+0.3-0.7 mm (`maximal_direct`: 0.00 mm). In DR Legs' ankles, whose links
+weigh 6-25 g, that let the passive `j4`/`j5` ankle joints of the stance leg
+drift 0.04-0.36 rad from `maximal_direct` (first at 0.75 s, the left
+stance), the stance foot tilted 0.2-0.7 deg and slid, and the robot sat on
+its pelvis (0.05 m) by 2-3 s. Evidence: 16 substeps (a 16x stiffer spring)
+matched `maximal_direct` to the millimetre; rigid rows at 4 substeps match
+it as well (pelvis 0.240/0.225/0.244/0.222 m at 1-4 s against
+0.240/0.225/0.244/0.221 m).
+
+Fix: the direct solve is exact, so the rows need no softness and solve
+`A delta = -(v + b)`; dependent rows still keep a zero impulse. The contacts
+then must answer through the closed chain: each contact row's tree response
+`R = M^-1 J^T` becomes `R - Y A^-1 Y^T J^T` (`Y` the loop columns' joint
+responses the assembly already holds, `A` the factor the loop solve left),
+with the point rows' effective masses from it. Rigid rows without the
+projection blew DR Legs up within 2 s: each contact sweep pushed the open
+tree and the next loop solve took the push back. With the projection the
+second loop solve after the contacts is unnecessary and is gone.
+
+`drlegs_check.py phoenx reduced` (8 worlds, walking): pelvis 0.221-0.245 m
+over 10 s, loop gap at most 0.03 mm.
+
+Cost, DR Legs reduced, 1024 worlds, RTX 3080 Laptop (same-session A/B):
+49-59 ms/frame before, 55-57 ms/frame after. Each contact prepare forms the
+tree's projector `K = Y A^-1 Y^T` once (one thread per DOF solves a column of
+`A^-1 Y^T`, 0.24 ms; one per entry of `K`, 0.59 ms) and then updates every
+row DOF by DOF as `R - K J^T` (0.63 ms) and its effective mass (0.18 ms);
+dropping the second loop solve saves its 0.84 ms. With one thread per row
+the `K J^T` product took 3.4 ms per call (63-70 ms/frame with triangular
+solves per row instead of `K`); one thread per row DOF lets a warp share
+each Jacobian load. G1 29-DOF, G1 with hands and
+H1 reduced keep their state hashes (no loops, no projector).
+
+Refuted on the way (each measured over 4-10 s, 1 or 8 worlds):
+
+- Loop-projected contacts alone, with soft loops: falls 0.5 s later.
+- K extra contact-and-loop alternations per solve: same fall.
+- Velocity-product step before the solve (`split_dynamics=False`): falls
+  at 3.5 s instead of 2.5 s; the midpoint step never triggers in DR Legs
+  (bit-identical with it disabled).
+- 32 iterations: falls at 3 s.
+- The contact push-out scaled by the articulated over the free link's
+  mobility (0.04-0.14 for the feet) is soft, but with rigid loops and
+  projected rows keeping or dropping it gives the same walk; it stays.
+- Soft loops with a diagonal-only softness, or a pivot tolerance of
+  1e-4/1e-3: still fall. With soft loops and projected rows a row
+  near-dependent within its own loop block (pivot^2 / diagonal 1e-4) made
+  the factor indefinite and launched the robot at 4.1 s; rigid rows did
+  not reach that state in 10 s.
+
 ## Full-coordinate robots on a laptop GPU (2026-11-29)
 
 RTX 3080 Laptop, `maximal_direct`, 1024 worlds, 4 substeps x 8 iterations,

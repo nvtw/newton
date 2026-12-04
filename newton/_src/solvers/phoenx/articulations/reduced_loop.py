@@ -15,12 +15,22 @@ import numpy as np
 import warp as wp
 
 from newton._src.sim import JointType, Model
+from newton._src.solvers.phoenx.articulations.reduced_contact_block import (
+    _CACHED_PAGE_COUNT as _CONTACT_CACHED_PAGE_COUNT,
+)
+from newton._src.solvers.phoenx.articulations.reduced_contact_block import (
+    _MAX_ROWS as _CONTACT_MAX_ROWS,
+)
+from newton._src.solvers.phoenx.articulations.reduced_contact_block import (
+    _store_point_row_effective_mass,
+)
 from newton._src.solvers.phoenx.body import MOTION_ARTICULATED, BodyContainer, mat33_from_sym6
 from newton._src.solvers.phoenx.constraints.constraint_container import (
     DEFAULT_DAMPING_RATIO,
     DEFAULT_HERTZ_LINEAR,
     soft_constraint_coefficients,
 )
+from newton._src.solvers.phoenx.constraints.contact_container import ContactContainer
 from newton._src.solvers.phoenx.constraints.contact_endpoint import (
     _articulation_pair_wrench_response,
     _articulation_scratch_response,
@@ -904,15 +914,18 @@ def _solve_reduced_loop_trees_direct_kernel(
     rhs: wp.array2d[wp.float32],
     pivots: wp.array2d[wp.float32],
 ):
-    """Solve one tree's loop rows to the fixed point of their soft block Gauss-Seidel sweeps.
+    """Solve one tree's loop rows rigidly: ``A delta = -(v + b)``.
 
-    A sweep updates loop ``i`` by ``s * (m * -A_ii^-1 (v_i + b_i) - c * lambda_i)`` with the
-    soft coefficients ``m = 1 / (1 + g)`` and ``c = g / (1 + g)``: a block Gauss-Seidel step
-    on ``A + g D``, where ``A`` is the tree's loop Delassus matrix and ``D`` its diagonal
-    blocks. Its fixed point, for any ``s``, solves ``(A + g D) delta = -(v + b + g D lambda)``
-    with ``v`` the row velocities after the warm start, so one Cholesky solve of that
-    positive definite system replaces the sweeps. Rows that their loop's own block drops as
-    dependent keep a zero impulse, as in the sweeps, and stay out of the system.
+    ``A`` is the tree's loop Delassus matrix through the tree's implicit factor (drives
+    included), ``v`` the row velocities, ``b`` the positional bias and ``delta`` the change
+    of the loop impulses; with a warm start ``v`` also takes ``A lambda`` of the impulses
+    held from the last step, and ``delta`` then holds them too. The rows carry no softness:
+    the soft block sweeps this solve replaced converge to ``(A + g D) delta = -(v + b + g D
+    lambda)``, a stiff spring at the Nyquist rate that a driven closed chain under load
+    stretches by about ``dt^2`` times its force (0.3-0.7 mm in DR Legs' ankles, which then
+    folded). An exact solve needs no softness to stay stable. Rows that their loop's own block
+    drops as dependent keep a zero impulse and stay out of the system, and a row whose pivot
+    falls to roundoff of its diagonal depends on earlier rows and keeps a zero impulse too.
 
     One block of :data:`_DIRECT_BLOCK_DIM` lanes solves each tree in its ``system`` scratch
     and applies the impulses through the joint and link responses that
@@ -923,12 +936,6 @@ def _solve_reduced_loop_trees_direct_kernel(
     lane = thread - tree * _DIRECT_BLOCK_DIM
     first = tree_start[tree]
     tree_count = tree_start[tree + wp.int32(1)] - first
-    _bias_rate, mass_coeff, impulse_coeff = soft_constraint_coefficients(
-        DEFAULT_HERTZ_LINEAR,
-        DEFAULT_DAMPING_RATIO,
-        wp.float32(1.0) / idt,
-    )
-    softness = impulse_coeff / mass_coeff
     # Lane loops keep uniform trip counts: every lane must reach every block barrier.
     row_iterations = (row_capacity + _DIRECT_BLOCK_DIM - wp.int32(1)) // _DIRECT_BLOCK_DIM
 
@@ -977,18 +984,13 @@ def _solve_reduced_loop_trees_direct_kernel(
                     column = column_padded - column_slot * _MAX_ROWS
                     other = tree_loops[first + column_slot]
                     response = coupling[other * max_tree_loops + slot, row, column]
-                    own = wp.float32(0.0)
-                    if column_slot == slot:
-                        own = softness * response
-                    # A warm start already moved v by A lambda; g D lambda always acts.
-                    start_weight = own
                     if warmstart:
-                        start_weight += response
-                    value += start_weight * multiplier[other, column]
+                        # The warm start's impulses reach the bodies after this solve.
+                        value += response * multiplier[other, column]
                     if column_index <= index:
-                        system[tree, index, column_index] = response + own
+                        system[tree, index, column_index] = response
                         if column_index == index:
-                            pivots[tree, index] = response + own
+                            pivots[tree, index] = response
                 rhs[tree, index] = -value
     sync_block()
     size = row_capacity
@@ -1011,6 +1013,8 @@ def _solve_reduced_loop_trees_direct_kernel(
             index = lane + iteration * _DIRECT_BLOCK_DIM
             if index == pivot:
                 pivots[tree, pivot] = diagonal
+                # The diagonal also stays in the factor, for the contact row projection.
+                system[tree, pivot, pivot] = diagonal
             elif index > pivot and index < size:
                 system[tree, index, pivot] = system[tree, index, pivot] * inverse
         sync_block()
@@ -1107,6 +1111,207 @@ def _solve_reduced_loop_trees_direct_kernel(
         bodies.velocity[body] = (
             bodies.velocity[body] + wp.spatial_top(link_change) + wp.cross(omega, local_com_position)
         )
+
+
+@wp.kernel(enable_backward=False)
+def _solve_loop_projector_columns_kernel(
+    tree_articulation: wp.array[wp.int32],
+    row_capacity: wp.int32,
+    active_rows: wp.array2d[wp.int32],
+    system: wp.array3d[wp.float32],
+    loop_joint_response: wp.array[wp.float32],
+    bodies: BodyContainer,
+    solved: wp.array3d[wp.float32],
+):
+    """Solve ``A g = Y^T e_i`` for one tree DOF ``i``: column ``i`` of ``A^-1 Y^T``.
+
+    ``A`` is the factor :func:`_solve_reduced_loop_trees_direct_kernel` left in ``system``
+    (dependent rows keep zero) and row ``k`` of ``Y^T`` holds how DOF ``i`` answers loop row
+    ``k``'s unit impulse.
+    """
+    tree, local = wp.tid()
+    data = bodies.reduced
+    articulation = tree_articulation[tree]
+    dof_start = data.joint_qd_start[data.articulation_start[articulation]]
+    if local >= data.joint_qd_start[data.articulation_end[articulation]] - dof_start:
+        return
+    dof = dof_start + local
+    size = wp.int32(0)
+    for index in range(row_capacity):
+        if active_rows[tree, index] < wp.int32(0):
+            break
+        size += wp.int32(1)
+    for index in range(size):
+        diagonal = system[tree, index, index]
+        value = wp.float32(0.0)
+        if diagonal > wp.float32(0.0):
+            value = loop_joint_response[dof * row_capacity + active_rows[tree, index]]
+            for column in range(index):
+                value -= system[tree, index, column] * solved[tree, column, local]
+            value /= diagonal
+        solved[tree, index, local] = value
+    for reverse in range(size):
+        index = size - wp.int32(1) - reverse
+        diagonal = system[tree, index, index]
+        value = wp.float32(0.0)
+        if diagonal > wp.float32(0.0):
+            value = solved[tree, index, local]
+            for column in range(index + wp.int32(1), size):
+                value -= system[tree, column, index] * solved[tree, column, local]
+            value /= diagonal
+        solved[tree, index, local] = value
+
+
+@wp.kernel(enable_backward=False)
+def _form_loop_projector_kernel(
+    tree_articulation: wp.array[wp.int32],
+    row_capacity: wp.int32,
+    active_rows: wp.array2d[wp.int32],
+    loop_joint_response: wp.array[wp.float32],
+    bodies: BodyContainer,
+    solved: wp.array3d[wp.float32],
+    projector: wp.array3d[wp.float32],
+):
+    """Form one entry of a tree's loop projector ``K = Y A^-1 Y^T``."""
+    tree, row, column = wp.tid()
+    data = bodies.reduced
+    articulation = tree_articulation[tree]
+    dof_start = data.joint_qd_start[data.articulation_start[articulation]]
+    dof_count = data.joint_qd_start[data.articulation_end[articulation]] - dof_start
+    if row >= dof_count or column >= dof_count:
+        return
+    value = wp.float32(0.0)
+    for index in range(row_capacity):
+        padded = active_rows[tree, index]
+        if padded < wp.int32(0):
+            break
+        value += loop_joint_response[(dof_start + row) * row_capacity + padded] * solved[tree, index, column]
+    projector[tree, row, column] = value
+
+
+@wp.func
+def _loop_projected_row(
+    articulation_loop_tree: wp.array[wp.int32],
+    enabled: wp.array[wp.int32],
+    row_count_array: wp.array[wp.int32],
+    max_page_count: wp.array[wp.int32],
+    page_index: wp.array[wp.int32],
+    prepare: wp.bool,
+    articulation: wp.int32,
+    row: wp.int32,
+) -> wp.vec2i:
+    """Return ``(packed articulation, packed row)`` of a contact row to project, or ``-1`` entries.
+
+    Rows that the row build kept from an earlier pass at this pose (cached pages without
+    ``prepare``) are projected already and stay as they are.
+    """
+    skip = wp.vec2i(-1, -1)
+    if articulation_loop_tree[articulation] < wp.int32(0) or enabled[articulation] == wp.int32(0):
+        return skip
+    page = page_index[0]
+    if not prepare and (
+        page == wp.int32(0) or (page == wp.int32(1) and max_page_count[0] <= wp.int32(_CONTACT_CACHED_PAGE_COUNT))
+    ):
+        return skip
+    storage_page = wp.min(page, wp.int32(_CONTACT_CACHED_PAGE_COUNT - 1))
+    packed_articulation = articulation * wp.int32(_CONTACT_CACHED_PAGE_COUNT) + storage_page
+    if row >= row_count_array[packed_articulation]:
+        return skip
+    return wp.vec2i(packed_articulation, storage_page * wp.int32(_CONTACT_MAX_ROWS) + row)
+
+
+@wp.kernel(enable_backward=False)
+def _project_contact_rows_on_loops_kernel(
+    articulation_loop_tree: wp.array[wp.int32],
+    projector: wp.array3d[wp.float32],
+    bodies: BodyContainer,
+    enabled: wp.array[wp.int32],
+    row_count_array: wp.array[wp.int32],
+    max_page_count: wp.array[wp.int32],
+    page_index: wp.array[wp.int32],
+    prepare: wp.bool,
+    packed_jacobian: wp.array2d[wp.float32],
+    packed_response: wp.array2d[wp.float32],
+):
+    """Project one DOF of a tree's contact row response onto the motions its loops allow.
+
+    The contact rows answer an impulse through the tree alone, ``R = M^-1 J^T``. With the
+    tree's loop rows held, the impulse answers as ``R - K J^T`` with the tree's loop
+    projector ``K = Y A^-1 Y^T``: ``Y`` are the loop columns' joint responses and ``A`` the
+    loop Delassus matrix that :func:`_solve_reduced_loop_trees_direct_kernel` factored at
+    this pose, dependent rows left out. The contact sweeps then see the closed chain's
+    mobility, so they converge on the same rigid system as the loop solve instead of
+    alternating with it: without the projection each sweep pushes the tree as if it were
+    open and the next loop solve takes much of the push back, and with rigid loop rows that
+    alternation lets DR Legs' feet slide and the robot blow up within 2 s.
+
+    One thread per DOF, so a warp reads each Jacobian entry once for all its lanes.
+    """
+    articulation, row, local = wp.tid()
+    rows = _loop_projected_row(
+        articulation_loop_tree, enabled, row_count_array, max_page_count, page_index, prepare, articulation, row
+    )
+    if rows[0] < wp.int32(0):
+        return
+    data = bodies.reduced
+    dof_start = data.joint_qd_start[data.articulation_start[articulation]]
+    dof_count = data.joint_qd_start[data.articulation_end[articulation]] - dof_start
+    if local >= dof_count:
+        return
+    tree = articulation_loop_tree[articulation]
+    packed_row = rows[1]
+    response = packed_response[packed_row, dof_start + local]
+    for column in range(dof_count):
+        response -= projector[tree, column, local] * packed_jacobian[packed_row, dof_start + column]
+    packed_response[packed_row, dof_start + local] = response
+
+
+@wp.kernel(enable_backward=False)
+def _store_loop_projected_row_mass_kernel(
+    articulation_loop_tree: wp.array[wp.int32],
+    bodies: BodyContainer,
+    cc: ContactContainer,
+    enabled: wp.array[wp.int32],
+    row_count_array: wp.array[wp.int32],
+    row_body: wp.array2d[wp.int32],
+    row_wrench: wp.array2d[wp.spatial_vector],
+    row_body_pair: wp.array2d[wp.int32],
+    row_wrench_pair: wp.array2d[wp.spatial_vector],
+    point_contact: wp.array2d[wp.int32],
+    max_page_count: wp.array[wp.int32],
+    page_index: wp.array[wp.int32],
+    prepare: wp.bool,
+    packed_jacobian: wp.array2d[wp.float32],
+    packed_response: wp.array2d[wp.float32],
+):
+    """Store a projected point row's effective mass from its projected response."""
+    articulation, row = wp.tid()
+    rows = _loop_projected_row(
+        articulation_loop_tree, enabled, row_count_array, max_page_count, page_index, prepare, articulation, row
+    )
+    if rows[0] < wp.int32(0):
+        return
+    data = bodies.reduced
+    dof_start = data.joint_qd_start[data.articulation_start[articulation]]
+    dof_end = data.joint_qd_start[data.articulation_end[articulation]]
+    packed_articulation = rows[0]
+    packed_row = rows[1]
+    inverse_mass = wp.float32(0.0)
+    for dof in range(dof_start, dof_end):
+        inverse_mass += packed_jacobian[packed_row, dof] * packed_response[packed_row, dof]
+    _store_point_row_effective_mass(
+        bodies,
+        cc,
+        point_contact,
+        packed_articulation,
+        row,
+        row_body[packed_articulation, row],
+        row_wrench[packed_articulation, row],
+        row_body_pair[packed_articulation, row],
+        row_wrench_pair[packed_articulation, row],
+        inverse_mass,
+        False,
+    )
 
 
 class ReducedLoopSystem:
@@ -1268,6 +1473,29 @@ class ReducedLoopSystem:
         self.direct_rhs = wp.zeros((max(1, self.tree_count), direct_rows), dtype=wp.float32, device=self.device)
         self.direct_pivots = wp.zeros_like(self.direct_rhs)
         self.direct_active_rows = wp.zeros((max(1, self.tree_count), direct_rows), dtype=wp.int32, device=self.device)
+        # Per articulation, the tree whose loop factor projects its contact rows, or -1; the
+        # trees' projectors K = Y A^-1 Y^T and their scratch, see project_contact_rows.
+        articulation_loop_tree = np.full(max(1, int(model.articulation_count)), -1, dtype=np.int32)
+        tree_articulation = np.zeros(max(1, self.tree_count), dtype=np.int32)
+        self.max_tree_dofs = 1
+        if contact_space:
+            joint_qd_start = model.joint_qd_start.numpy()
+            for articulation, index in tree_of_articulation.items():
+                articulation_loop_tree[articulation] = index
+                tree_articulation[index] = articulation
+                dof_count = int(joint_qd_start[int(articulation_end[articulation])]) - int(
+                    joint_qd_start[int(articulation_start[articulation])]
+                )
+                self.max_tree_dofs = max(self.max_tree_dofs, dof_count)
+        self.articulation_loop_tree = wp.array(articulation_loop_tree, dtype=wp.int32, device=self.device)
+        self.tree_articulation = wp.array(tree_articulation, dtype=wp.int32, device=self.device)
+        projector_trees = max(1, self.tree_count) if contact_space else 1
+        self.contact_projector = wp.zeros(
+            (projector_trees, self.max_tree_dofs, self.max_tree_dofs), dtype=wp.float32, device=self.device
+        )
+        self.contact_projector_solved = wp.zeros(
+            (projector_trees, direct_rows, self.max_tree_dofs), dtype=wp.float32, device=self.device
+        )
 
     def solve(
         self,
@@ -1450,11 +1678,86 @@ class ReducedLoopSystem:
             device=self.device,
         )
 
-    def resolve(self, model: Model, bodies: BodyContainer, idt: wp.float32, *, use_bias: bool) -> None:
-        """Solve the tree loops again at the pose of the last :meth:`solve`, after other blocks moved the bodies."""
-        if self.count == 0 or not self.contact_space:
+    def project_contact_rows(self, contact, bodies: BodyContainer, cc: ContactContainer, prepare: bool) -> None:
+        """Project the contact rows of :class:`ReducedContactBlockSystem` ``contact`` onto the loops.
+
+        Runs after the contact rows of the current page are built and after :meth:`solve`
+        factored the loop system at the same pose, so the contacts that follow the loop solve
+        keep the loops closed. Forms each tree's projector ``K = Y A^-1 Y^T`` from that factor,
+        then updates every row, see :func:`_project_contact_rows_on_loops_kernel`.
+        """
+        if not self.contact_space or self.tree_count == 0:
             return
-        self._solve_trees_direct(model, bodies, idt, use_bias=use_bias, warmstart=False)
+        row_capacity = wp.int32(_MAX_ROWS * self.max_tree_loops)
+        wp.launch(
+            _solve_loop_projector_columns_kernel,
+            dim=(self.tree_count, self.max_tree_dofs),
+            inputs=[
+                self.tree_articulation,
+                row_capacity,
+                self.direct_active_rows,
+                self.direct_system,
+                self.column_joint_response,
+                bodies,
+            ],
+            outputs=[self.contact_projector_solved],
+            device=self.device,
+        )
+        wp.launch(
+            _form_loop_projector_kernel,
+            dim=(self.tree_count, self.max_tree_dofs, self.max_tree_dofs),
+            inputs=[
+                self.tree_articulation,
+                row_capacity,
+                self.direct_active_rows,
+                self.column_joint_response,
+                bodies,
+                self.contact_projector_solved,
+            ],
+            outputs=[self.contact_projector],
+            device=self.device,
+        )
+        wp.launch(
+            _project_contact_rows_on_loops_kernel,
+            dim=(self.articulation_loop_tree.shape[0], _CONTACT_MAX_ROWS, self.max_tree_dofs),
+            inputs=[
+                self.articulation_loop_tree,
+                self.contact_projector,
+                bodies,
+                contact.enabled,
+                contact.row_count,
+                contact.max_page_count,
+                contact.page_index,
+                wp.bool(prepare),
+                contact.packed_jacobian,
+            ],
+            outputs=[contact.packed_response],
+            device=self.device,
+        )
+        if contact.patch_rows:
+            return
+        wp.launch(
+            _store_loop_projected_row_mass_kernel,
+            dim=(self.articulation_loop_tree.shape[0], _CONTACT_MAX_ROWS),
+            inputs=[
+                self.articulation_loop_tree,
+                bodies,
+                cc,
+                contact.enabled,
+                contact.row_count,
+                contact.row_body,
+                contact.row_wrench,
+                contact.row_body_pair,
+                contact.row_wrench_pair,
+                contact.point_contact,
+                contact.max_page_count,
+                contact.page_index,
+                wp.bool(prepare),
+                contact.packed_jacobian,
+                contact.packed_response,
+            ],
+            device=self.device,
+        )
 
 
 __all__ = ["ReducedLoopSystem"]
