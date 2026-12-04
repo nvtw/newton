@@ -1838,10 +1838,24 @@ SM, not a tail. The overflow partition needs about 37k lanes for 12,288
 threads, three passes of that chain (3.6x a regular colour); at 180 registers
 an SM holds at most 11 warps, so a larger grid cannot reach two passes.
 
+The overflow partition is instruction-bound, not pass-bound: 2.9M warp
+instructions in 222 us (0.76 per SM cycle, 15 MB DRAM read), about 3.2k
+instructions per element against 2.6k in a regular colour, and 11 instead of
+8 blocks per SM (two passes instead of three) left it at 230 us. Each
+element initialized both body copies with a binary search of the partition
+list, the copy pose and an integrated orientation. Contact sweeps without
+joints read only copy velocities, at the slots stamped on the column, so
+they now copy velocities to those slots alone (prepare and kernels with
+joints keep the full copy): overflow 224.1 -> 184.9 us, sweep 777.3 ->
+739.6 us, Kapla 91.09 -> 87.70 ms per frame with an identical state hash.
+Tower grid, box grid and the bed take other paths (hashes and times
+unchanged).
+
 Measured and not kept:
 
 | idea | result |
 |------|--------|
+| Eleven instead of eight single-world blocks per SM (overflow in two passes) | overflow 224 -> 230 us, sweep 775 -> 819 us |
 | Each cooperative lane loads its first row's six groups before the ordered row chain | bitwise; Kapla sweep 775.2 -> 775.0 us under locked clocks, registers 180 -> 208. The row loads are off the critical chain now; the chain is the row arithmetic |
 
 ### Edge search by coverage (2026-12-04)

@@ -50,6 +50,7 @@ from newton._src.solvers.phoenx.particle import ParticleContainer
 
 __all__ = [
     "initialize_rigid_overflow_copy",
+    "initialize_rigid_overflow_velocity_copy",
     "launch_average_and_broadcast",
     "launch_average_and_broadcast_grouped",
     "launch_average_and_broadcast_rigid_velocity",
@@ -83,6 +84,30 @@ def initialize_rigid_overflow_copy(
     copy_state.orientation[slot] = integrate_orientation(bodies.orientation[body_id], angular_velocity, dt)
     copy_state.velocity[slot] = velocity
     copy_state.angular_velocity[slot] = angular_velocity
+    mode = _ACCESS_MODE_VELOCITY_LEVEL
+    if bodies.access_mode[body_id] == _ACCESS_MODE_STATIC:
+        mode = _ACCESS_MODE_STATIC
+    copy_state.access_mode[slot] = mode
+
+
+@wp.func
+def initialize_rigid_overflow_velocity_copy(
+    copy_state: CopyStateContainer,
+    bodies: BodyContainer,
+    body_id: wp.int32,
+    slot: wp.int32,
+):
+    """Initialize the velocities of the overflow copy ``slot`` of a body for sweeps that read no copy pose.
+
+    Rigid contact rows solve with prepared lever arms and read only the copy
+    velocities, which the overflow average then reduces. ``slot`` is the copy
+    stamped on the contact column (negative without one). Constraints that read
+    positions (joints, prepare) need :func:`initialize_rigid_overflow_copy`.
+    """
+    if slot < wp.int32(0):
+        return
+    copy_state.velocity[slot] = bodies.velocity[body_id]
+    copy_state.angular_velocity[slot] = bodies.angular_velocity[body_id]
     mode = _ACCESS_MODE_VELOCITY_LEVEL
     if bodies.access_mode[body_id] == _ACCESS_MODE_STATIC:
         mode = _ACCESS_MODE_STATIC
