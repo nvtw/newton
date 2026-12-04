@@ -158,7 +158,29 @@ on the cached cloth iterate kernel: 255 registers, 736-byte stack frame,
 978 bytes spill stores and 904 bytes spill loads per thread. Every row
 family is inlined into the one dispatch function, so the deformable path
 pays for the register pressure of the contact and joint paths it shares
-colours with; splitting the dispatch is the next step.
+colours with.
+
+Splitting the deformable dispatch out was bounded first: the same sweep
+compiled without the contact path (valid for contact-free scenes) still
+uses 255 registers with 312-byte stack and 316 bytes spill stores, and is
+only 5.7% (cloth) and 5.9% (tet block) faster over three interleaved
+repeats. The deformable rows alone fill the register file, so a split is
+worth doing only together with a different row model.
+
+Particle-block rows, measured through SolverVBD (8 substeps x 8
+iterations, ms/frame, two interleaved repeats agreeing within 0.5%):
+
+| Scene | VBD tile per vertex | VBD one thread per vertex | PhoenX now |
+| --- | --- | --- | --- |
+| Cloth 64 x 64 | 8.0 | 28.8 | 52.9 |
+| Tet block | 10.1 | 54.6 | 102.6 |
+| Cloth 128 x 128 | 21.9 | 31.1 | 79.4 |
+
+PhoenX rows run one thread per row, so particle-block rows in that model
+are bounded by the middle column: about 1.8x (cloth 64, tets) to 2.6x
+(cloth 128). VBD's further 3-5x comes from solving each vertex with a
+whole tile of lanes over its incident elements; the PhoenX equivalent is
+cooperative rows, as the joints and contacts already have.
 
 Kept:
 
