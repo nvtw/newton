@@ -1856,6 +1856,7 @@ Measured and not kept:
 | idea | result |
 |------|--------|
 | Eleven instead of eight single-world blocks per SM (overflow in two passes) | overflow 224 -> 230 us, sweep 775 -> 819 us |
+| Velocity-only overflow copies per element (runtime test on joints) so kernels with joints use them for contact elements | bitwise; mixed playground 203.9 -> 201.8 ms, Kapla 87.70 -> 88.18 ms against the joint-free compile-time path |
 | Each cooperative lane loads its first row's six groups before the ordered row chain | bitwise; Kapla sweep 775.2 -> 775.0 us under locked clocks, registers 180 -> 208. The row loads are off the critical chain now; the chain is the row arithmetic |
 
 ### Edge search by coverage (2026-12-04)
