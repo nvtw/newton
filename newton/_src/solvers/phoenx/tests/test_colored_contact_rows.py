@@ -266,14 +266,19 @@ class TestColoredContactRows(unittest.TestCase):
             scene.add_box((0.0, 0.0, 0.205), (0.4, 0.25, 0.2), orientation=(0.01, 0.0, 0.0, 0.99995))
             scene.finalize()
             self.assertTrue(scene.world._separate_static_contacts)
+            positions = []
+            velocities = []
             for _ in range(20):
                 scene.step()
+                positions.append(scene.bodies.position.numpy())
+                velocities.append(scene.bodies.velocity.numpy())
             if rows:
                 self.assertEqual(int(scene.world._contact_row_total.numpy()[0]), 0)
-            return scene.bodies.position.numpy(), scene.bodies.velocity.numpy()
+            return np.stack(positions), np.stack(velocities)
 
         canonical_position, canonical_velocity = run(headers=False, rows=False)
-        self.assertGreater(float(np.abs(canonical_velocity).max()), 1.0e-6)
+        # The box settles within the 20 frames; compare every frame, while it still moves.
+        self.assertGreater(float(np.abs(canonical_velocity).max()), 1.0e-4)
         for rows in (False, True):
             position, velocity = run(headers=True, rows=rows)
             np.testing.assert_array_equal(position, canonical_position)
