@@ -387,8 +387,8 @@ def _phoenx_inject_reduced_contact_edges_kernel(
 
     These columns are solved by the reduced articulation, after the regular
     constraints, so they are not elements; with the endpoint rules of
-    :func:`_phoenx_copy_elements_to_int2d_kernel` a moving link joins the
-    island of the free body it pushes, which then wakes.
+    :func:`_phoenx_copy_elements_to_int2d_kernel` a link joins the island of
+    the free body it touches, which then stays awake with the articulation.
     """
     column = wp.tid() + num_active_constraints[0] - contact_offset
     if column >= num_columns[0]:
@@ -403,7 +403,7 @@ def _phoenx_inject_reduced_contact_edges_kernel(
         if mt != MOTION_DYNAMIC and mt != MOTION_KINEMATIC and mt != MOTION_ARTICULATED:
             continue
         if (
-            mt != MOTION_DYNAMIC
+            mt == MOTION_KINEMATIC
             and wp.length_sq(bodies.velocity[b]) == 0.0
             and wp.length_sq(bodies.angular_velocity[b]) == 0.0
         ):
@@ -493,11 +493,14 @@ def _phoenx_copy_elements_to_int2d_kernel(
     contact_row_start: wp.int32,
     interaction_bodies: wp.array2d[wp.int32],
 ):
-    """Pack dynamic bodies and moving kinematic or articulated bodies into each active interaction row.
+    """Pack dynamic and articulated bodies and moving kinematic bodies into each active interaction row.
 
-    Reduced articulations move their links like prescribed movers, so a moving
-    link joins the islands it touches and a stationary one does not, like a
-    kinematic body.
+    A stationary kinematic body is a prescribed support: independent loads on it
+    can sleep separately. A reduced articulation link is not: it carries the load
+    of what it touches, and its articulation never sleeps, so a body it touches
+    joins its island and stays awake with it (see
+    :func:`_phoenx_island_max_velocity_kernel`). A body frozen asleep in a robot's
+    grip would drop its load from the links, which then move against it.
 
     Sleeping (dynamic) bodies whose root is **not** active stay filtered
     (cost nothing in the live UF). Sleeping bodies in **active** islands
@@ -527,7 +530,7 @@ def _phoenx_copy_elements_to_int2d_kernel(
         if mt != MOTION_DYNAMIC and mt != MOTION_KINEMATIC and mt != MOTION_ARTICULATED:
             continue
         if (
-            mt != MOTION_DYNAMIC
+            mt == MOTION_KINEMATIC
             and wp.length_sq(bodies.velocity[b]) == 0.0
             and wp.length_sq(bodies.angular_velocity[b]) == 0.0
         ):
@@ -569,9 +572,9 @@ def _phoenx_island_max_velocity_kernel(
     dynamic bodies are skipped -- their integration is paused so they
     always score 0; self-wake handles fresh force injection on them.
 
-    KINEMATIC and ARTICULATED bodies contribute their velocity; kinematic ones their inferred velocity (set by
-    :func:`_kinematic_prepare_step_kernel` from pose-target delta or
-    user-set body_qd). They have inv_mass==0 so force/torque can't
+    ARTICULATED links keep their island awake. KINEMATIC bodies contribute their
+    inferred velocity (set by :func:`_kinematic_prepare_step_kernel` from
+    pose-target delta or user-set body_qd). They have inv_mass==0 so force/torque can't
     accelerate them, but a moving kinematic mover (camera collider,
     scripted prop) must lift the island score so the compact island
     containing it wakes the sleeping bodies it's pressing against.
@@ -593,6 +596,10 @@ def _phoenx_island_max_velocity_kernel(
         torque = bodies.torque[b]
         v_pred = bodies.velocity[b] + force * (inv_mass * step_dt)
         w_pred = bodies.angular_velocity[b] + (mat33_from_sym6(bodies.inverse_inertia_world[b]) * torque) * step_dt
+    elif mt == MOTION_ARTICULATED:
+        # Reduced articulations never sleep, so neither does what their links touch.
+        wp.atomic_max(island_max_velocity, island, wp.float32(2.0) * sleeping_velocity_threshold)
+        return
     else:
         # KINEMATIC: inv_mass / inv_inertia are zero so external wrench
         # can't change velocity; use the inferred pose-derivative directly.
