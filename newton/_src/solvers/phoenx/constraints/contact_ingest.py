@@ -50,18 +50,15 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
 )
 from newton._src.solvers.phoenx.constraints.contact_container import (
     ContactContainer,
-    _write_contact_tile,
+    cc_get_friction_anchors,
     cc_get_prev_normal,
     cc_get_prev_normal_lambda,
     cc_get_prev_tangent1,
     cc_get_prev_tangent1_lambda,
     cc_get_prev_tangent2_lambda,
-    cc_set_friction_anchor0,
-    cc_set_friction_anchor1,
-    cc_set_normal,
+    cc_set_geometry,
     cc_set_normal_lambda,
     cc_set_start_gap,
-    cc_set_tangent1,
     cc_set_tangent1_lambda,
     cc_set_tangent2_lambda,
 )
@@ -960,9 +957,13 @@ def _contact_warmstart_gather_kernel(
 
     # Friction references follow matched contact identity, independently of
     # whether impulse warm-starting is enabled.
+    anchors_set = False
+    anchor0 = wp.vec3f(0.0)
+    anchor1 = wp.vec3f(0.0)
     if prev_valid and wp.dot(cc_get_prev_normal(cc, prev_k), n) >= wp.float32(0.95):
-        for row in range(6, 12):
-            _write_contact_tile(cc.lambdas, row, k, cc.prev_lambdas[row, prev_k])
+        anchors_set = True
+        anchor0 = wp.vec3f(cc.prev_lambdas[6, prev_k], cc.prev_lambdas[7, prev_k], cc.prev_lambdas[8, prev_k])
+        anchor1 = wp.vec3f(cc.prev_lambdas[9, prev_k], cc.prev_lambdas[10, prev_k], cc.prev_lambdas[11, prev_k])
     else:
         sa = contacts.rigid_contact_shape0[k]
         sb = contacts.rigid_contact_shape1[k]
@@ -980,8 +981,11 @@ def _contact_warmstart_gather_kernel(
             r0 = wp.quat_rotate(q1, local0 - com1) + (contacts.rigid_contact_margin0[k] + extra0) * n
             r1 = wp.quat_rotate(q2, local1 - com2) - (contacts.rigid_contact_margin1[k] + extra1) * n
             half_delta = wp.float32(0.5) * ((p2 - p1) + (r1 - r0))
-            cc_set_friction_anchor0(cc, k, com1 + wp.quat_rotate_inv(q1, r0 + half_delta))
-            cc_set_friction_anchor1(cc, k, com2 + wp.quat_rotate_inv(q2, r1 - half_delta))
+            anchors_set = True
+            anchor0 = com1 + wp.quat_rotate_inv(q1, r0 + half_delta)
+            anchor1 = com2 + wp.quat_rotate_inv(q2, r1 - half_delta)
+    if not anchors_set:
+        anchor0, anchor1 = cc_get_friction_anchors(cc, k)
 
     uses_start_gap = _contact_uses_stale_anchor_start_gap(contacts, k)
     if uses_start_gap or reuse:
@@ -1006,8 +1010,7 @@ def _contact_warmstart_gather_kernel(
     cc_set_normal_lambda(cc, k, lambda_n)
     cc_set_tangent1_lambda(cc, k, lambda_t1)
     cc_set_tangent2_lambda(cc, k, lambda_t2)
-    cc_set_normal(cc, k, n)
-    cc_set_tangent1(cc, k, t1)
+    cc_set_geometry(cc, k, n, t1, anchor0, anchor1)
 
 
 @wp.kernel(enable_backward=False)

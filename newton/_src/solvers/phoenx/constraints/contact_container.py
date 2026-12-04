@@ -8,9 +8,13 @@
 * ``derived`` -- per-substep scratch (eff masses, biases); rebuilt every prepare.
 
 Current geometry and prepared data store sixteen nearby contacts per tile.
-The layout reduces the number of cache sectors used when an island warp
-walks several contact columns. Impulses and history use ``[dword, k]``.
-Both layouts use the same logical contact index ``k``.
+Within a tile, fields form groups of four dwords; each group holds its four
+fields of every contact side by side, ``[tile, group, k % 16, field % 4]``.
+A thread that solves the rows of a contact column reads each group of a row
+with one 16-byte load from the lines of its neighbouring rows, and a warp
+whose lanes take consecutive rows still reads whole lines. Impulses and
+history use ``[dword, k]``. Both layouts use the same logical contact index
+``k``.
 """
 
 from __future__ import annotations
@@ -27,22 +31,29 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
     contact_spring_omega_dt,
     soft_constraint_coefficients,
 )
-from newton._src.solvers.phoenx.helpers.array_access import read2d_f32, write2d_f32
+from newton._src.solvers.phoenx.helpers.array_access import read2d_f32, read2d_vec4f, write2d_f32, write2d_vec4f
 
 __all__ = [
     "CC_DERIVED_DWORDS_PER_CONTACT",
     "CC_DWORDS_PER_CONTACT",
+    "CC_GROUP_LEVER0",
+    "CC_GROUP_LEVER1",
+    "CC_GROUP_MASSES",
+    "CC_GROUP_TANGENT_TERMS",
     "CC_IMPULSE_DWORDS_PER_CONTACT",
     "CC_RIGID_DWORDS_PER_CONTACT",
     "ContactContainer",
     "cc_get_bias",
     "cc_get_bias_t1",
     "cc_get_bias_t2",
+    "cc_get_derived_group",
     "cc_get_eff_n",
     "cc_get_eff_t1",
     "cc_get_eff_t2",
+    "cc_get_frame",
     "cc_get_friction_anchor0",
     "cc_get_friction_anchor1",
+    "cc_get_friction_anchors",
     "cc_get_mobility_nt1",
     "cc_get_mobility_nt2",
     "cc_get_mobility_t1t2",
@@ -59,6 +70,7 @@ __all__ = [
     "cc_get_prev_tangent2_lambda",
     "cc_get_r0",
     "cc_get_r1",
+    "cc_get_row_solve",
     "cc_get_side0_bary",
     "cc_get_side1_bary",
     "cc_get_start_gap",
@@ -70,11 +82,13 @@ __all__ = [
     "cc_set_bias",
     "cc_set_bias_t1",
     "cc_set_bias_t2",
+    "cc_set_derived_group",
     "cc_set_eff_n",
     "cc_set_eff_t1",
     "cc_set_eff_t2",
     "cc_set_friction_anchor0",
     "cc_set_friction_anchor1",
+    "cc_set_geometry",
     "cc_set_mobility_nt1",
     "cc_set_mobility_nt2",
     "cc_set_mobility_t1t2",
@@ -97,6 +111,8 @@ __all__ = [
     "contact_container_set_sweeps",
     "contact_container_zeros",
     "contact_solve_container_zeros",
+    "contact_tile_copy",
+    "contact_tile_copy_anchors",
     "contact_tile_rows_numpy",
     "contact_tile_shape",
     "pack_contact_tiles",
@@ -115,8 +131,8 @@ CC_DWORDS_PER_CONTACT: int = 12
 #: remain canonical geometry and are never changed by a friction-anchor reset.
 CC_RIGID_DWORDS_PER_CONTACT: int = 12
 
-#: 19 = eff_n + eff_t1 + eff_t2 + bias + bias_t1 + bias_t2 + pd_gamma + pd_bias +
-#: pd_eff_soft + r0(3) + r1(3) + mobility(3) + start_gap. pd_* are non-zero only
+#: 19 = eff_n + eff_t1 + eff_t2 + bias + bias_t1 + bias_t2 + mobility(3) + r0(3) +
+#: r1(3) + pd_eff_soft + pd_gamma + pd_bias + start_gap. pd_* are non-zero only
 #: for soft contacts (user K/D); pd_eff_soft > 0 switches the normal row to
 #: absolute PD spring-damper. Rigid-contact prepare caches lever arms for the
 #: velocity sweeps. Three slots cache the off-diagonal rigid contact-frame mobility terms reused
@@ -145,25 +161,29 @@ _CC_OFF_SIDE1_BARY_X = wp.constant(9)
 _CC_OFF_SIDE1_BARY_Y = wp.constant(10)
 _CC_OFF_SIDE1_BARY_Z = wp.constant(11)
 
+# Derived fields form groups of four that the rigid velocity sweeps load
+# together (:func:`cc_get_row_solve`): masses and normal bias; tangent biases
+# and normal-tangent mobilities; tangent-tangent mobility and r0; r1 and the
+# soft-contact switch; the soft-contact terms and the generation gap.
 _CC_OFF_EFF_N = wp.constant(0)
 _CC_OFF_EFF_T1 = wp.constant(1)
 _CC_OFF_EFF_T2 = wp.constant(2)
 _CC_OFF_BIAS = wp.constant(3)
 _CC_OFF_BIAS_T1 = wp.constant(4)
 _CC_OFF_BIAS_T2 = wp.constant(5)
-# Soft-contact PD plumbing. pd_eff_soft == 0 = opt-out (Box2D path).
-_CC_OFF_PD_GAMMA = wp.constant(6)
-_CC_OFF_PD_BIAS = wp.constant(7)
-_CC_OFF_PD_EFF_SOFT = wp.constant(8)
+_CC_OFF_MOBILITY_NT1 = wp.constant(6)
+_CC_OFF_MOBILITY_NT2 = wp.constant(7)
+_CC_OFF_MOBILITY_T1T2 = wp.constant(8)
 _CC_OFF_R0_X = wp.constant(9)
 _CC_OFF_R0_Y = wp.constant(10)
 _CC_OFF_R0_Z = wp.constant(11)
 _CC_OFF_R1_X = wp.constant(12)
 _CC_OFF_R1_Y = wp.constant(13)
 _CC_OFF_R1_Z = wp.constant(14)
-_CC_OFF_MOBILITY_NT1 = wp.constant(15)
-_CC_OFF_MOBILITY_NT2 = wp.constant(16)
-_CC_OFF_MOBILITY_T1T2 = wp.constant(17)
+# Soft-contact PD plumbing. pd_eff_soft == 0 = opt-out (Box2D path).
+_CC_OFF_PD_EFF_SOFT = wp.constant(15)
+_CC_OFF_PD_GAMMA = wp.constant(16)
+_CC_OFF_PD_BIAS = wp.constant(17)
 _CC_OFF_START_GAP = wp.constant(18)
 
 
@@ -299,18 +319,50 @@ def contact_container_set_sweeps(
 
 
 _CONTACT_TILE_WIDTH = wp.constant(16)
+_CONTACT_GROUP_WIDTH = wp.constant(4)
+
+
+@wp.func
+def _contact_tile_column(field: int, contact: int) -> int:
+    group = field // _CONTACT_GROUP_WIDTH
+    return (group * _CONTACT_TILE_WIDTH + contact % _CONTACT_TILE_WIDTH) * _CONTACT_GROUP_WIDTH + (
+        field % _CONTACT_GROUP_WIDTH
+    )
 
 
 @wp.func
 def _read_contact_tile(rows: wp.array2d[wp.float32], field: int, contact: int) -> wp.float32:
-    return read2d_f32(rows, contact // _CONTACT_TILE_WIDTH, field * _CONTACT_TILE_WIDTH + contact % _CONTACT_TILE_WIDTH)
+    return read2d_f32(rows, contact // _CONTACT_TILE_WIDTH, _contact_tile_column(field, contact))
 
 
 @wp.func
 def _write_contact_tile(rows: wp.array2d[wp.float32], field: int, contact: int, value: wp.float32):
-    write2d_f32(
-        rows, contact // _CONTACT_TILE_WIDTH, field * _CONTACT_TILE_WIDTH + contact % _CONTACT_TILE_WIDTH, value
+    write2d_f32(rows, contact // _CONTACT_TILE_WIDTH, _contact_tile_column(field, contact), value)
+
+
+@wp.func
+def _read_contact_group(rows: wp.array2d[wp.float32], group: int, contact: int) -> wp.vec4f:
+    """Read fields ``4 * group`` to ``4 * group + 3`` of a contact with one 16-byte load."""
+    return read2d_vec4f(
+        rows, contact // _CONTACT_TILE_WIDTH, _contact_tile_column(group * _CONTACT_GROUP_WIDTH, contact)
     )
+
+
+@wp.func
+def _write_contact_group(rows: wp.array2d[wp.float32], group: int, contact: int, value: wp.vec4f):
+    """Write fields ``4 * group`` to ``4 * group + 3`` of a contact with one 16-byte store."""
+    write2d_vec4f(
+        rows, contact // _CONTACT_TILE_WIDTH, _contact_tile_column(group * _CONTACT_GROUP_WIDTH, contact), value
+    )
+
+
+@wp.func
+def contact_tile_copy(
+    source: wp.array2d[wp.float32], source_k: int, destination: wp.array2d[wp.float32], destination_k: int, fields: int
+):
+    """Copy the first ``fields`` fields of a contact, rounded up to whole groups of four."""
+    for group in range((fields + _CONTACT_GROUP_WIDTH - 1) // _CONTACT_GROUP_WIDTH):
+        _write_contact_group(destination, group, destination_k, _read_contact_group(source, group, source_k))
 
 
 @wp.kernel(enable_backward=False)
@@ -411,11 +463,8 @@ def cc_set_tangent2_lambda(cc: ContactContainer, k: wp.int32, v: wp.float32):
 
 @wp.func
 def cc_get_normal(cc: ContactContainer, k: wp.int32) -> wp.vec3f:
-    return wp.vec3f(
-        _read_contact_tile(cc.lambdas, _CC_OFF_NORMAL_X, k),
-        _read_contact_tile(cc.lambdas, _CC_OFF_NORMAL_Y, k),
-        _read_contact_tile(cc.lambdas, _CC_OFF_NORMAL_Z, k),
-    )
+    group = _read_contact_group(cc.lambdas, 0, k)
+    return wp.vec3f(group[0], group[1], group[2])
 
 
 @wp.func
@@ -708,11 +757,8 @@ def cc_get_surface_target(cc: ContactContainer, k: wp.int32) -> wp.vec3f:
 
 @wp.func
 def cc_get_r0(cc: ContactContainer, k: wp.int32) -> wp.vec3f:
-    return wp.vec3f(
-        _read_contact_tile(cc.derived, _CC_OFF_R0_X, k),
-        _read_contact_tile(cc.derived, _CC_OFF_R0_Y, k),
-        _read_contact_tile(cc.derived, _CC_OFF_R0_Z, k),
-    )
+    group = _read_contact_group(cc.derived, _CC_OFF_R0_X // _CONTACT_GROUP_WIDTH, k)
+    return wp.vec3f(group[1], group[2], group[3])
 
 
 @wp.func
@@ -724,11 +770,88 @@ def cc_set_r0(cc: ContactContainer, k: wp.int32, v: wp.vec3f):
 
 @wp.func
 def cc_get_r1(cc: ContactContainer, k: wp.int32) -> wp.vec3f:
-    return wp.vec3f(
-        _read_contact_tile(cc.derived, _CC_OFF_R1_X, k),
-        _read_contact_tile(cc.derived, _CC_OFF_R1_Y, k),
-        _read_contact_tile(cc.derived, _CC_OFF_R1_Z, k),
+    group = _read_contact_group(cc.derived, _CC_OFF_R1_X // _CONTACT_GROUP_WIDTH, k)
+    return wp.vec3f(group[0], group[1], group[2])
+
+
+#: Groups of four derived fields: ``(eff_n, eff_t1, eff_t2, bias)``,
+#: ``(bias_t1, bias_t2, mobility_nt1, mobility_nt2)``, ``(mobility_t1t2, r0)`` and
+#: ``(r1, pd_eff_soft)``; see :func:`cc_get_derived_group`.
+CC_GROUP_MASSES = wp.constant(0)
+CC_GROUP_TANGENT_TERMS = wp.constant(1)
+CC_GROUP_LEVER0 = wp.constant(2)
+CC_GROUP_LEVER1 = wp.constant(3)
+
+
+@wp.func
+def cc_get_derived_group(cc: ContactContainer, group: wp.int32, k: wp.int32) -> wp.vec4f:
+    """Read one group of four prepared fields of contact ``k`` (``CC_GROUP_*``) with one 16-byte load."""
+    return _read_contact_group(cc.derived, group, k)
+
+
+@wp.func
+def cc_set_derived_group(cc: ContactContainer, group: wp.int32, k: wp.int32, value: wp.vec4f):
+    """Write one group of four prepared fields of contact ``k`` (``CC_GROUP_*``) with one 16-byte store."""
+    _write_contact_group(cc.derived, group, k, value)
+
+
+@wp.func
+def cc_get_row_solve(cc: ContactContainer, k: wp.int32):
+    """Return the prepared rigid-row terms of contact ``k`` from four 16-byte loads.
+
+    Returns ``(masses, tangent_terms, r0, r1, mobility_t1t2, pd_eff_soft)``:
+    ``masses`` is ``(eff_n, eff_t1, eff_t2, bias)`` and ``tangent_terms`` is
+    ``(bias_t1, bias_t2, mobility_nt1, mobility_nt2)``.
+    """
+    masses = _read_contact_group(cc.derived, CC_GROUP_MASSES, k)
+    tangent_terms = _read_contact_group(cc.derived, CC_GROUP_TANGENT_TERMS, k)
+    lever0 = _read_contact_group(cc.derived, CC_GROUP_LEVER0, k)
+    lever1 = _read_contact_group(cc.derived, CC_GROUP_LEVER1, k)
+    return (
+        masses,
+        tangent_terms,
+        wp.vec3f(lever0[1], lever0[2], lever0[3]),
+        wp.vec3f(lever1[0], lever1[1], lever1[2]),
+        lever0[0],
+        lever1[3],
     )
+
+
+@wp.func
+def cc_set_geometry(
+    cc: ContactContainer, k: wp.int32, normal: wp.vec3f, tangent1: wp.vec3f, anchor0: wp.vec3f, anchor1: wp.vec3f
+):
+    """Write the normal, first tangent and both friction anchors of contact ``k`` with three 16-byte stores."""
+    _write_contact_group(cc.lambdas, 0, k, wp.vec4f(normal[0], normal[1], normal[2], tangent1[0]))
+    _write_contact_group(cc.lambdas, 1, k, wp.vec4f(tangent1[1], tangent1[2], anchor0[0], anchor0[1]))
+    _write_contact_group(cc.lambdas, 2, k, wp.vec4f(anchor0[2], anchor1[0], anchor1[1], anchor1[2]))
+
+
+@wp.func
+def cc_get_friction_anchors(cc: ContactContainer, k: wp.int32):
+    """Return both rigid friction anchors of contact ``k`` from two 16-byte loads."""
+    second = _read_contact_group(cc.lambdas, 1, k)
+    third = _read_contact_group(cc.lambdas, 2, k)
+    return wp.vec3f(second[2], second[3], third[0]), wp.vec3f(third[1], third[2], third[3])
+
+
+@wp.func
+def contact_tile_copy_anchors(
+    source: wp.array2d[wp.float32], source_k: int, destination: wp.array2d[wp.float32], destination_k: int
+):
+    """Copy the friction anchors of a contact (fields 6 to 11) and keep its frame."""
+    frame = _read_contact_group(destination, 1, destination_k)
+    anchors = _read_contact_group(source, 1, source_k)
+    _write_contact_group(destination, 1, destination_k, wp.vec4f(frame[0], frame[1], anchors[2], anchors[3]))
+    _write_contact_group(destination, 2, destination_k, _read_contact_group(source, 2, source_k))
+
+
+@wp.func
+def cc_get_frame(cc: ContactContainer, k: wp.int32):
+    """Return the normal and first tangent of contact ``k`` from two 16-byte loads."""
+    first = _read_contact_group(cc.lambdas, 0, k)
+    second = _read_contact_group(cc.lambdas, 1, k)
+    return wp.vec3f(first[0], first[1], first[2]), wp.vec3f(first[3], second[0], second[1])
 
 
 @wp.func
@@ -746,7 +869,8 @@ def cc_set_r1(cc: ContactContainer, k: wp.int32, v: wp.vec3f):
 def contact_tile_shape(fields: int, capacity: int) -> tuple[int, int]:
     """Return the storage shape of a tiled array with the given logical dimensions."""
     width = int(_CONTACT_TILE_WIDTH)
-    return (capacity + width - 1) // width, fields * width
+    group = int(_CONTACT_GROUP_WIDTH)
+    return (capacity + width - 1) // width, (fields + group - 1) // group * group * width
 
 
 def pack_contact_tiles(rows: np.ndarray) -> np.ndarray:
@@ -754,8 +878,11 @@ def pack_contact_tiles(rows: np.ndarray) -> np.ndarray:
     fields, capacity = rows.shape
     tiles, stride = contact_tile_shape(fields, capacity)
     width = int(_CONTACT_TILE_WIDTH)
-    padded = np.pad(rows, ((0, 0), (0, tiles * width - capacity)))
-    return np.ascontiguousarray(padded.reshape(fields, tiles, width).transpose(1, 0, 2)).reshape(tiles, stride)
+    group = int(_CONTACT_GROUP_WIDTH)
+    padded = np.zeros((stride // width, tiles * width), dtype=rows.dtype)
+    padded[:fields, :capacity] = rows
+    grouped = padded.reshape(stride // (width * group), group, tiles, width).transpose(2, 0, 3, 1)
+    return np.ascontiguousarray(grouped).reshape(tiles, stride)
 
 
 def contact_tile_rows_numpy(cc: ContactContainer, field: str) -> np.ndarray:
@@ -763,9 +890,11 @@ def contact_tile_rows_numpy(cc: ContactContainer, field: str) -> np.ndarray:
     values = getattr(cc, field).numpy()
     tiles, stride = values.shape
     width = int(_CONTACT_TILE_WIDTH)
-    fields = stride // width
+    group = int(_CONTACT_GROUP_WIDTH)
+    fields = CC_DERIVED_DWORDS_PER_CONTACT if field == "derived" else stride // width
     capacity = cc.impulses.shape[1]
-    return values.reshape(tiles, fields, width).transpose(1, 0, 2).reshape(fields, tiles * width)[:, :capacity]
+    grouped = values.reshape(tiles, stride // (width * group), width, group).transpose(1, 3, 0, 2)
+    return grouped.reshape(stride // width, tiles * width)[:fields, :capacity]
 
 
 def contact_container_zeros(
