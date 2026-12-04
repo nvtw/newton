@@ -125,25 +125,46 @@ drape_sphere, 0.1 m soft band, exclusive GPU, CUDA graph, best of 5 x 10 replays
 | --- | --- | --- | --- |
 | 1 | **Fix contact-column sizing for deformables** (done) | sandwich dropped contacts above 1,000 columns | 4 lines, regression test |
 | 2 | **Detect deformables within the rigid shapes' authored band** (done for the pipeline `SolverPhoenX` creates) | table_edge 26 mm to 0 mm; drape_sphere 29-50 mm to 3.6 mm | 5 lines, regression test |
-| 3 | **Refresh deformable contacts every substep** (or every k substeps) instead of once per frame | self_fold 257 to 8 intersections | CUDA-graph-safe re-detection inside `step`; collide time is 1 to 5 ms, small next to the solve |
+| 3 | **Re-detect self-contacts before every substep** (done, see *Self-contact refresh*) | self_fold 16x16: 88 to 11 peak intersections; 24x24: 317 to 31 | 1.5-2.1x frame time on small scenes, from re-colouring the graph |
 | 4 | **Prune redundant full-surface records** before ingest (mode F rule) | with the 0.1 m band: rows 2.4x lower on drape_sphere and 3.8x on table_edge; rod still caught; colors and frame time barely change | one keep-flag kernel, scan, and an offset in `pack_soft_contact_suffix_kernel`; deterministic |
-| 5 | Velocity-based speculative extension for soft contacts | projectile tunnels at 20 m/s in every mode | `CollisionPipeline._generate_soft_contacts`, shared with VBD |
+| 5 | Velocity-based speculative extension for soft contacts (deferred) | projectile tunnels at 20 m/s in every mode, also with the 0.1 m band. A 0.4 m band, a proxy for one frame of travel, makes the ball engage the cloth (2,882 contacts), but the whole cloth then ends 1.7 m down with the ball. The scene's corner pins appear not to hold, so the gain is unproven. | `CollisionPipeline._generate_soft_contacts`, shared with VBD; one extreme scene does not justify changing it |
 | 6 | Optional DAT-style displacement truncation for self-contact | not measured | the VBD kernels exist |
 
 Trade-offs:
 - Change 2 widens the band from 15 mm to the rigid gap (0.1 m by default). Rows grow (drape_sphere 580 to 1,412), but colors barely change (41 to 42). The rows are speculative and act only when closing, so accuracy does not suffer. Change 4 recovers the rows.
-- Per-substep detection multiplies collision cost by the substep count; the measured collide time keeps it small.
+- The self-contact refresh re-colours the constraint graph every substep, which costs 1.5 to 2.1x frame time in small scenes (see below). Detection itself is about 1 ms.
 - Pruning (4) uses a geometric rule: keep an edge or face record when its distance is below the barycentric interpolation of its corners' vertex distances.
 - No new user parameters are needed for any of these.
 
-### Implementation sketch for 3 to 5
+### Self-contact refresh
 
-1. **Substep refresh.**
-   - In `PhoenXWorld.step`, before each substep's ingest (or every *k*th), run the bound pipeline's soft and self passes on `particles.position`: `_generate_soft_contacts` and `_detect_soft_self_contact`.
-   - Repack with `_normalize_official_contacts` and re-ingest. Contact matching keeps warm starts across refreshes.
-   - The rigid narrow phase stays per frame. Rigid-only scenes skip the branch, so they stay bitwise identical.
-2. **Speculative band.** In `_generate_soft_contacts`, add `|v_rel| * dt` capped by `speculative_contact_gap_max`, matching rigid pairs. A per-shape `max(soft_contact_gap, shape_gap[s])` would generalize change 2 to user-built pipelines, but it also changes VBD.
-3. **Pruning,** in `official_contacts.py`:
+How it works:
+- `PhoenXWorld.step` re-detects self-contacts at the current particle positions before every substep after the first. It does this whenever the bound pipeline has a self-contact detector, so it applies to any model with deformables and needs no parameter.
+- It then re-ingests and re-colours the contact graph.
+- The rigid and rigid-soft records are repacked unchanged and matched to themselves, so their impulses carry over between substeps.
+- The fresh self-contact records start cold, as they do at the start of every step.
+- Sleeping worlds keep per-step detection, because the sleep decision is per step.
+- Rigid-only worlds never take the branch; a captured box pile has the same body-state hash before and after.
+
+self_fold, 0.1 m rigid band, peak and final intersecting triangle pairs; the frame is timed at rest after 120 frames:
+
+| Res | Refresh | Pairs peak / final | Ground penetration [mm] | Frame [ms] |
+| --- | --- | --- | --- | --- |
+| 16 | no | 88 / 74 | 0.0 | 402 |
+| 16 | yes | 11 / 5 | 0.0 | 860 |
+| 24 (300 frames, 1 cm band) | no | 317 / 231 | 6.9 | 751 |
+| 24 (300 frames, 1 cm band) | yes | 31 / 14 | 34 | 1213 |
+
+- With the old 1 cm rigid band, the refresh pushed the bottom layer into the ground: 34 mm at res 24, and 39 vs 19 mm at res 16. The 0.1 m band from change 2 removes this.
+- Widening the self-contact gap instead is worse:
+  - 0.03 m and no refresh: 16 pairs at the same cost (821 ms, 376 colors).
+  - 0.06 m: 211 pairs, the 1,024-color cap, and 5.1 s per frame.
+- A refresh gated on particle motion, through `wp.capture_if`, would remove the cost at rest. It is blocked because contact ingest allocates scratch (`wp.utils.array_scan`, radix sort), and CUDA graph conditionals cannot allocate.
+
+### Implementation sketch for 4 and 5
+
+1. **Speculative band.** In `_generate_soft_contacts`, add `|v_rel| * dt` capped by `speculative_contact_gap_max`, matching rigid pairs. A per-shape `max(soft_contact_gap, shape_gap[s])` would generalize change 2 to user-built pipelines, but it also changes VBD.
+2. **Pruning,** in `official_contacts.py`:
    - (a) Per particle, the minimum normal distance over its vertex records (`atomic_min`, order-independent).
    - (b) Per edge or face record, `keep = d < sum(b_i * dmin_i)`; a corner without a vertex record counts as infinitely far.
    - (c) `wp.utils.array_scan` of the keep flags.
@@ -153,7 +174,7 @@ Trade-offs:
 
 ## Changes on this branch
 
-Both `solver.py` changes touch only models with cloth or soft bodies, so rigid-only scenes keep their exact sizing and pipeline.
+All changes touch only models with cloth or soft bodies, so rigid-only scenes keep their exact sizing and pipeline.
 
 - **Column sizing:** contact columns reserve one column per soft and self contact on top of the rigid shape-pair estimate.
 - **Detection band:** the pipeline `SolverPhoenX` creates for deformables sets `soft_contact_gap = max(0.01, max(shape_gap))`. User-supplied pipelines keep their own settings.
@@ -161,8 +182,11 @@ Both `solver.py` changes touch only models with cloth or soft bodies, so rigid-o
   - `test_every_deformable_contact_gets_a_column`: without the fix, columns stop at 1,000 of 6,273 contacts.
   - `test_cloth_dropped_on_table_edge_rests_outside_box`: without the band change, a particle reaches 16 mm into the box.
   - `test_coarse_cloth_hangs_on_rod_between_vertices`: guards full-surface coverage. Per-particle contacts drop the cloth to z = 0.005 m; today's path keeps it above the rod.
+- **Self-contact refresh** (`simulation.py`, `official_contacts.py`), with `test_collapsing_cloth_does_not_pass_through_itself`: without the refresh, 84 intersecting triangle pairs remain after 1 s.
+
 
 ## Open questions
 
-- In the rod test a cloth edge rose 0.21 m above its drop height within 0.75 s, which suggests energy gain at the fold.
+- *Resolved:* in the rod test a cloth corner rose 0.21 m above its drop height, but this is not an energy gain. Total mechanical energy never exceeds its initial value in any variant: default, no self-contact, 1 cm band, 16 substeps, and with refresh. It ends 33 % lower after 1.5 s. A single corner particle (1.2 g) is whipped up when the heavier side swings down over the rod, as in a chain over a pulley.
+- A refresh gated on motion needs an allocation-free contact ingest.
 - The drape_sphere peak penetration varied from 29 to 50 mm between identical O runs; contact matching appears nondeterministic in deformable scenes.
