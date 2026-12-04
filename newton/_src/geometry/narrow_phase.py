@@ -126,6 +126,11 @@ _SPARSE_GJK_PAIR_CAPACITY_THRESHOLD = 1_000_000
 _DENSE_GJK_PAIR_COUNT_THRESHOLD = 1_024
 
 
+def _mesh_mesh_contact_blocks(device_obj) -> int:
+    """Blocks of the mesh-mesh contact kernel: 16 per SM on CUDA, 64 on the CPU."""
+    return device_obj.sm_count * 16 if device_obj.is_cuda else 64
+
+
 @wp.func
 def _reserve_compacted_slot(predicate: int, work_count: wp.array[int]) -> int:
     """Reserve one compacted output slot for a selected work item."""
@@ -3324,6 +3329,14 @@ class NarrowPhase:
             # Keep the BVH witness traversal out of the ordinary texture kernel.
             # Replay only blocks that encountered a flat interior sample.
             split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
+            # The edge-mode pass (and its cluster lists) only runs when the pipeline can
+            # route more mesh-mesh pairs than the contact kernel has blocks (sized below);
+            # other pipelines keep the contact kernel without list support.
+            self._mesh_mesh_edge_mode_lists_enabled = (
+                self.reduce_contacts
+                and device_obj.is_cuda
+                and self.max_mesh_mesh_pairs > _mesh_mesh_contact_blocks(device_obj)
+            )
 
             def mesh_kernel(precomputed, flat_pass):
                 return create_narrow_phase_process_mesh_mesh_contacts_kernel(
@@ -3336,6 +3349,7 @@ class NarrowPhase:
                     use_identity_sdf_scale=self.mesh_sdf_identity_scale_only,
                     deterministic_reduction=deterministic and deterministic_packing_fits(max_triangle_pairs),
                     flat_pass=flat_pass,
+                    use_edge_mode_lists=self._mesh_mesh_edge_mode_lists_enabled,
                 )
 
             self.mesh_mesh_contacts_kernel = mesh_kernel(False, False if split_flat else None)
@@ -3403,7 +3417,8 @@ class NarrowPhase:
             mesh_only_idx = n if has_meshes else None
             n += 3 if has_meshes else 0  # mesh_plane, mesh_plane_vtx, mesh_mesh
             mesh_weight_idx = n if has_meshes and self.reduce_contacts else None
-            n += 2 if mesh_weight_idx is not None else 0  # mesh-plane vertices, mesh-mesh edges
+            # mesh-plane vertices, mesh-mesh edges, listed mesh-mesh edge clusters
+            n += 3 if mesh_weight_idx is not None else 0
             c = wp.zeros(n, dtype=wp.int32, device=device)
             self._counter_array = c
 
@@ -3432,6 +3447,10 @@ class NarrowPhase:
             )
             self.mesh_mesh_total_weight = (
                 c[mesh_weight_idx + 1 : mesh_weight_idx + 2] if mesh_weight_idx is not None else None
+            )
+            # Fill of ``_mesh_mesh_edge_mode_clusters``; see ``mark_mesh_mesh_edge_modes``.
+            self._mesh_mesh_edge_mode_cluster_count = (
+                c[mesh_weight_idx + 2 : mesh_weight_idx + 3] if mesh_weight_idx is not None else None
             )
             self.shape_pairs_mesh_mesh_count = c[mesh_only_idx + 2 : mesh_only_idx + 3] if has_meshes else None
 
@@ -3510,6 +3529,7 @@ class NarrowPhase:
             self._empty_edge_halves = wp.zeros(1, dtype=wp.vec4, device=device)
             self._empty_edge_trees = empty_mesh_edge_trees(device)
             self._empty_edge_modes = wp.empty(0, dtype=wp.int32, device=device)
+            self._empty_edge_mode_lists = wp.empty(0, dtype=wp.vec2i, device=device)
             self._empty_edge_range = wp.full(max(num_shapes, 1), (-1, 0), dtype=wp.vec2i, device=device)
             # Indexed by shape id; all-zero means "no watertight bit set" so the
             # sign method falls back to automatic selection (see resolve_mesh_sign_method).
@@ -3586,7 +3606,7 @@ class NarrowPhase:
         if self.reduce_contacts:
             target_blocks = device_obj.sm_count * 4 if device_obj.is_cuda else 64
             # Mesh-mesh
-            self.num_mesh_mesh_blocks = target_blocks * 4 if device_obj.is_cuda else target_blocks
+            self.num_mesh_mesh_blocks = _mesh_mesh_contact_blocks(device_obj)
             self._flat_mesh_blocks = wp.empty(
                 self.num_mesh_mesh_blocks if self._flat_mesh_kernels else 0, dtype=int, device=device
             )
@@ -3610,6 +3630,13 @@ class NarrowPhase:
                 dtype=wp.int32,
                 device=device,
             )
+            # Per marked cluster-walk mode, the run ``(start, count)`` of
+            # ``_mesh_mesh_edge_mode_clusters`` that holds its clusters with an accepted
+            # edge; a count of -1 walks every cluster. The shared list holds an average of
+            # four clusters per mode, and a mode that finds no room walks every cluster.
+            mode_tasks = self._mesh_mesh_edge_modes.shape[0] if self._mesh_mesh_edge_mode_lists_enabled else 0
+            self._mesh_mesh_edge_mode_lists = wp.empty(mode_tasks, dtype=wp.vec2i, device=device)
+            self._mesh_mesh_edge_mode_clusters = wp.empty(4 * mode_tasks, dtype=wp.int32, device=device)
             # One warp per (pair, mode) task, up to 32 one-warp blocks per SM.
             self._mesh_mesh_edge_mode_blocks = (
                 min(device_obj.sm_count * 32, max(2 * self.max_mesh_mesh_pairs, 1)) if device_obj.is_cuda else 0
@@ -4516,12 +4543,14 @@ class NarrowPhase:
                     # Skip the edge searches that accept no edge: pairs of meshes whose
                     # boxes overlap but whose surfaces stay apart are the bulk of a pile.
                     edge_modes = self._empty_edge_modes
+                    edge_mode_lists = self._empty_edge_mode_lists
                     if (
                         has_precomputed_edge_data
                         and self._mesh_mesh_edge_modes.shape[0] > 0
                         and mesh_edge_trees is not self._empty_edge_trees
                     ):
                         edge_modes = self._mesh_mesh_edge_modes
+                        edge_mode_lists = self._mesh_mesh_edge_mode_lists
                         wp.launch_tiled(
                             kernel=mark_mesh_mesh_edge_modes,
                             dim=(self._mesh_mesh_edge_mode_blocks,),
@@ -4538,6 +4567,9 @@ class NarrowPhase:
                                 shape_edge_range,
                                 mesh_edge_trees,
                                 edge_modes,
+                                edge_mode_lists,
+                                self._mesh_mesh_edge_mode_clusters,
+                                self._mesh_mesh_edge_mode_cluster_count,
                                 self._mesh_mesh_edge_mode_min_pairs,
                                 self._mesh_mesh_edge_mode_blocks,
                             ],
@@ -4598,6 +4630,8 @@ class NarrowPhase:
                         shape_edge_range,
                         mesh_edge_trees,
                         edge_modes,
+                        edge_mode_lists,
+                        self._mesh_mesh_edge_mode_clusters if edge_mode_lists.shape[0] > 0 else self._empty_edge_modes,
                         self._edge_cluster_scratch,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,

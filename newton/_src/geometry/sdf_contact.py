@@ -1684,6 +1684,9 @@ def mark_mesh_mesh_edge_modes(
     shape_edge_range: wp.array[wp.vec2i],
     mesh_edge_trees: wp.array[MeshEdgeTree],
     edge_modes: wp.array[wp.int32],
+    edge_mode_lists: wp.array[wp.vec2i],
+    edge_mode_clusters: wp.array[wp.int32],
+    edge_mode_cluster_count: wp.array[wp.int32],
     min_pair_count: int,
     total_num_blocks: int,
 ):
@@ -1699,8 +1702,15 @@ def mark_mesh_mesh_edge_modes(
     Only the cluster walk over precomputed edges against a texture SDF is tested; every
     other search (edge tree, full walk, heightfields, mesh BVH SDFs) stays marked. A warp
     runs the same cluster gate and edge cull as the contact kernel, with the edge cull
-    widened by a relative margin that covers their different rounding, and stops at the
-    first accepted edge. Contacts are therefore unchanged.
+    widened by a relative margin that covers their different rounding. Contacts are
+    therefore unchanged.
+
+    Without ``edge_mode_lists`` a warp stops at the first accepted edge. With them it
+    walks on and appends the clusters holding an accepted edge to ``edge_mode_clusters``
+    as one run, whose ``(start, count)`` goes to ``edge_mode_lists[2 * pair + mode]``;
+    the contact kernel then walks only those clusters and skips its cluster gate. A mode
+    with more listed clusters than a contact block walks at once, or with no room left
+    in the shared list, gets a count of -1 and walks every cluster.
 
     The test only pays when the contact kernel's blocks each take more than one pair in
     turn; with at most ``min_pair_count`` pairs (its block count) they run side by side,
@@ -1712,9 +1722,15 @@ def mark_mesh_mesh_edge_modes(
         if lane == 0:
             for task in range(block_id, 2 * pair_count, total_num_blocks):
                 edge_modes[task] = 1
+                if edge_mode_lists.shape[0] > 0:
+                    edge_mode_lists[task] = wp.vec2i(0, -1)
         return
     survivors = wp.tile_zeros(shape=MESH_MODE_CULL_BLOCK_DIM, dtype=int, storage="shared")
+    hits = wp.tile_zeros(shape=MESH_SDF_BLOCK_DIM, dtype=int, storage="shared")
+    list_start = wp.tile_zeros(shape=1, dtype=int, storage="shared")
     for task in range(block_id, 2 * pair_count, total_num_blocks):
+        hit_count = int(0)
+        listed = bool(False)
         pair_idx = task >> 1
         mode = task & 1
         pair_encoded = shape_pairs_mesh_mesh[pair_idx]
@@ -1772,7 +1788,13 @@ def mark_mesh_mesh_edge_modes(
                     edge_start = edge_range_tri[0]
                     num_clusters = (num_edges + wp.static(MESH_EDGE_CLUSTER_SIZE - 1)) >> MESH_EDGE_CLUSTER_SHIFT
                     cluster_window = int(0)
-                    while cluster_window < num_clusters and marked == 0:
+                    # Without a list the first accepted edge settles the mode; with one the
+                    # walk goes on to list every cluster holding an accepted edge, until
+                    # the list would overflow the contact block's cluster count.
+                    listed = edge_mode_lists.shape[0] > 0
+                    while cluster_window < num_clusters and (
+                        marked == 0 or (listed and hit_count <= wp.static(MESH_SDF_BLOCK_DIM))
+                    ):
                         cluster = cluster_window + lane
                         survives = False
                         if cluster < num_clusters:
@@ -1824,14 +1846,44 @@ def mark_mesh_mesh_edge_modes(
                                 threshold_unscaled,
                                 texture_sdf,
                             )
-                            accept = accept_first or accept_next
-                            if wp.tile_extract(wp.tile_max(wp.tile(wp.where(accept, 1, 0))), 0) > 0:
+                            hit_first = wp.tile_extract(wp.tile_max(wp.tile(wp.where(accept_first, 1, 0))), 0)
+                            hit_next = wp.tile_extract(wp.tile_max(wp.tile(wp.where(accept_next, 1, 0))), 0)
+                            if hit_first > 0:
                                 marked = int(1)
-                                s = survivor_count
+                                wp.tile_scatter_masked(
+                                    hits,
+                                    wp.min(hit_count, wp.static(MESH_SDF_BLOCK_DIM - 1)),
+                                    wp.tile_extract(survivors, s),
+                                    lane == 0,
+                                )
+                                hit_count += 1
+                            if hit_next > 0:
+                                marked = int(1)
+                                wp.tile_scatter_masked(
+                                    hits,
+                                    wp.min(hit_count, wp.static(MESH_SDF_BLOCK_DIM - 1)),
+                                    wp.tile_extract(survivors, s + 1),
+                                    lane == 0,
+                                )
+                                hit_count += 1
                             s += 2
                         cluster_window += MESH_MODE_CULL_BLOCK_DIM
+        # The clusters holding an accepted edge, in one contiguous run of the shared list.
+        listing = wp.vec2i(0, -1)
+        if listed and hit_count > 0 and hit_count <= wp.static(MESH_SDF_BLOCK_DIM):
+            start = int(0)
+            if lane == 0:
+                start = wp.atomic_add(edge_mode_cluster_count, 0, hit_count)
+            wp.tile_scatter_masked(list_start, 0, start, lane == 0)
+            start = wp.tile_extract(list_start, 0)
+            if start + hit_count <= edge_mode_clusters.shape[0]:
+                listing = wp.vec2i(start, hit_count)
+                for j in range(lane, hit_count, wp.static(MESH_MODE_CULL_BLOCK_DIM)):
+                    edge_mode_clusters[start + j] = wp.tile_extract(hits, j)
         if lane == 0:
             edge_modes[task] = marked
+            if edge_mode_lists.shape[0] > 0:
+                edge_mode_lists[task] = listing
 
 
 @wp.kernel(enable_backward=False)
@@ -1996,6 +2048,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     use_identity_sdf_scale: bool = False,
     deterministic_reduction: bool = False,
     flat_pass: bool | None = None,
+    use_edge_mode_lists: bool = False,
 ):
     """Create a mesh-mesh (or heightfield-mesh) SDF contact kernel.
 
@@ -2019,6 +2072,10 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
             revisit blocks containing flat samples (True). None processes both together.
         deterministic_reduction: Use deterministic contact reduction. Only
             applies when ``reduce_contacts`` is True.
+        use_edge_mode_lists: Compile in the cluster lists of
+            :func:`mark_mesh_mesh_edge_modes`: a listed cluster-walk mode walks only
+            the clusters listed for it. Without them the lists are ignored, so a
+            pipeline that never launches that pass keeps its plain cluster walk.
 
     Returns:
         The mesh-SDF contact kernel, or its global-reduction variant when
@@ -2736,6 +2793,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         shape_edge_range: wp.array[wp.vec2i],
         mesh_edge_trees: wp.array[MeshEdgeTree],
         edge_modes: wp.array[wp.int32],
+        edge_mode_lists: wp.array[wp.vec2i],
+        edge_mode_clusters: wp.array[wp.int32],
         edge_cluster_scratch: wp.array[wp.int32],
         block_offsets: wp.array[wp.int32],
         flat_blocks: wp.array[int],
@@ -2939,11 +2998,20 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 cluster_bounds = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_bounds
                 cluster_window = int(0)
                 cluster_stop = int(0)
+                list_offset = int(-1)
                 if edge_tree_idx >= 0:
                     edge_start = int(0)
                     edge_end = num_edges
                 elif cluster_set >= 0:
                     num_clusters = (num_edges + wp.static(MESH_EDGE_CLUSTER_SIZE - 1)) >> MESH_EDGE_CLUSTER_SHIFT
+                    # A listed mode walks only the clusters the mode pass found holding an
+                    # accepted edge; they passed the same cluster gate there.
+                    if wp.static(use_edge_mode_lists):
+                        if edge_mode_lists.shape[0] > 0:
+                            cluster_list = edge_mode_lists[2 * pair_idx + mode]
+                            if cluster_list[1] >= 0:
+                                list_offset = cluster_list[0]
+                                num_clusters = cluster_list[1]
                     cluster_chunk = (num_clusters + blocks_for_pair - 1) // blocks_for_pair
                     cluster_window = block_in_pair * cluster_chunk
                     cluster_stop = wp.min(cluster_window + cluster_chunk, num_clusters)
@@ -3036,7 +3104,13 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         # edge ``i``.
                         cluster = cluster_window + t
                         survives = False
-                        if cluster < cluster_stop:
+                        listed_cluster = bool(False)
+                        if wp.static(use_edge_mode_lists):
+                            listed_cluster = list_offset >= 0
+                        if cluster < cluster_stop and listed_cluster:
+                            cluster = edge_mode_clusters[list_offset + cluster]
+                            survives = True
+                        elif cluster < cluster_stop:
                             survives = mesh_edge_cluster_near_sdf_box(
                                 cluster_bounds[edge_range_tri[0] + (cluster << MESH_EDGE_CLUSTER_SHIFT)],
                                 mesh_scale_tri,

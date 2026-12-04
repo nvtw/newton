@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
+import newton._src.geometry.narrow_phase as narrow_phase_module
 from newton._src.geometry.flags import MeshSignMethod
 from newton._src.geometry.hashtable import HASH_MIX_MULTIPLIER
 from newton._src.geometry.implicit_bvh import implicit_bvh_query_aabb_next
@@ -1703,26 +1705,37 @@ def test_mesh_edge_modes_keep_contacts(test, device):
     model = builder.finalize(device=device)
     state = model.state()
 
-    def contact_rows(use_modes, min_pairs=0):
-        pipeline = newton.CollisionPipeline(
-            model, deterministic=True, reduce_contacts=True, shape_pairs_max=4096, rigid_contact_max=200000
-        )
-        narrow_phase = pipeline.narrow_phase
-        # The heap can route fewer pairs than the contact kernel has blocks, so by
-        # default the pass is not even launched.
-        test.assertEqual(narrow_phase._mesh_mesh_edge_modes.shape[0], 0)
-        if use_modes:
-            narrow_phase._mesh_mesh_edge_modes = wp.empty(
-                2 * narrow_phase.max_mesh_mesh_pairs, dtype=wp.int32, device=device
+    def contact_rows(use_modes, min_pairs=0, use_lists=False):
+        # A pipeline that can route more pairs than the contact kernel has blocks
+        # launches the pass and compiles the cluster lists into the contact kernel;
+        # the heap gets there with fewer blocks.
+        blocks = 64 if use_lists else narrow_phase_module._mesh_mesh_contact_blocks(wp.get_device(device))
+        with mock.patch.object(narrow_phase_module, "_mesh_mesh_contact_blocks", return_value=blocks):
+            pipeline = newton.CollisionPipeline(
+                model, deterministic=True, reduce_contacts=True, shape_pairs_max=4096, rigid_contact_max=200000
             )
-            if min_pairs is not None:
-                narrow_phase._mesh_mesh_edge_mode_min_pairs = min_pairs
+        narrow_phase = pipeline.narrow_phase
+        tasks = 2 * narrow_phase.max_mesh_mesh_pairs
+        test.assertEqual(narrow_phase._mesh_mesh_edge_mode_lists_enabled, use_lists)
+        if use_lists:
+            test.assertEqual(narrow_phase._mesh_mesh_edge_modes.shape[0], tasks)
+            test.assertEqual(narrow_phase._mesh_mesh_edge_mode_lists.shape[0], tasks)
+        else:
+            # The heap can route fewer pairs than the contact kernel has blocks, so by
+            # default the pass is not even launched and the kernel has no list support.
+            test.assertEqual(narrow_phase._mesh_mesh_edge_modes.shape[0], 0)
+            test.assertEqual(narrow_phase._mesh_mesh_edge_mode_lists.shape[0], 0)
+        if use_modes:
+            if not use_lists:
+                narrow_phase._mesh_mesh_edge_modes = wp.empty(tasks, dtype=wp.int32, device=device)
+            narrow_phase._mesh_mesh_edge_mode_min_pairs = min_pairs
         contacts = pipeline.contacts()
         with wp.ScopedCapture(device=device) as capture:
             pipeline.collide(state, contacts)
         wp.capture_launch(capture.graph)
         pair_count = int(narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0])
         modes = narrow_phase._mesh_mesh_edge_modes.numpy()[: 2 * pair_count]
+        lists = narrow_phase._mesh_mesh_edge_mode_lists.numpy()[: 2 * pair_count] if use_lists else None
         count = int(contacts.rigid_contact_count.numpy()[0])
         rows = np.concatenate(
             [
@@ -1734,20 +1747,28 @@ def test_mesh_edge_modes_keep_contacts(test, device):
             ],
             axis=1,
         ).astype(np.float64)
-        return rows[np.lexsort(rows.T[::-1])], modes
+        return rows[np.lexsort(rows.T[::-1])], modes, lists
 
-    skipped, modes = contact_rows(True)
-    searched, _ = contact_rows(False)
-    # Fewer routed pairs than contact blocks: the pass marks every mode without a test.
-    default_rows, default_modes = contact_rows(True, min_pairs=None)
-    test.assertGreater(len(default_modes), 0)
-    test.assertTrue(bool((default_modes == 1).all()))
-    np.testing.assert_array_equal(default_rows, searched)
+    searched, _, _ = contact_rows(False)
+    test.assertGreater(len(searched), 500)
     # The pass leaves a good share of the modes unmarked but not all of them.
+    skipped, modes, _ = contact_rows(True)
     test.assertGreater(int((modes == 0).sum()), len(modes) // 4)
     test.assertGreater(int((modes == 1).sum()), 0)
-    test.assertGreater(len(searched), 500)
     np.testing.assert_array_equal(skipped, searched)
+    # Marked modes that list their clusters walk only those.
+    listed, list_modes, lists = contact_rows(True, use_lists=True)
+    # The pair order differs between pipelines; the marked count does not.
+    test.assertEqual(int((list_modes == 0).sum()), int((modes == 0).sum()))
+    test.assertTrue(bool((lists[list_modes == 0, 1] == -1).all()))
+    test.assertGreater(int((lists[:, 1] > 0).sum()), 0)
+    np.testing.assert_array_equal(listed, searched)
+    # Fewer routed pairs than contact blocks: the pass marks every mode without a test.
+    default_rows, default_modes, default_lists = contact_rows(True, min_pairs=1 << 30, use_lists=True)
+    test.assertGreater(len(default_modes), 0)
+    test.assertTrue(bool((default_modes == 1).all()))
+    test.assertTrue(bool((default_lists[:, 1] == -1).all()))
+    np.testing.assert_array_equal(default_rows, searched)
 
 
 add_function_test(

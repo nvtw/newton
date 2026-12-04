@@ -1,0 +1,1 @@
+Speed up mesh-versus-texture-SDF contacts in piles of meshes further: the pass that drops pair directions without an accepted edge now also lists the edge clusters that hold one, and the contact kernel walks only those; contacts are unchanged.
