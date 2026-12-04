@@ -91,6 +91,23 @@ Stiff cloth at equal sweep count (substeps x iterations = 64):
 | --- | --- | --- | --- | --- |
 | Elongation / analytic | 6.85 | 3.39 | 1.80 | 1.20 |
 
+Poisson ratio sweep, hanging tet bar (`E = 0.2 MPa`, cell 0.05, 8 x 8):
+elongation over the lumped uniaxial value, and mid-height lateral strain
+over `-nu` times the axial strain there.
+
+| `nu` | ARAP elongation | ARAP lateral | Neo-Hookean elongation | Neo-Hookean lateral |
+| --- | --- | --- | --- | --- |
+| 0 | 1.002 | -- | 0.987 | -- |
+| 0.3 | 0.986 | 1.02 | 0.975 | 0.95 |
+| 0.45 | 0.936 | 1.01 | 0.926 | 0.99 |
+| 0.49 | 0.872 | 0.99 | 0.870 | 0.99 |
+
+Both laws reproduce the Poisson contraction; the bar stiffens as `nu`
+approaches 0.5 in the same way for both, so that is the linear tets
+locking (and the pinned top face holding the section), not the law.
+Inversion recovery and high-stiffness comparisons of the two laws are
+still open.
+
 ### Warm starting (rejected)
 
 Keeping the multipliers across substeps and applying the matching
@@ -182,6 +199,16 @@ are bounded by the middle column: about 1.8x (cloth 64, tets) to 2.6x
 whole tile of lanes over its incident elements; the PhoenX equivalent is
 cooperative rows, as the joints and contacts already have.
 
+**Scope decision.** PhoenX keeps per-constraint rows (one row per triangle,
+hinge or tet) solved in colour sweeps with XPBD / soft-constraint
+compliance. Particle-block (VBD-style, per-particle Gauss-Newton) rows are
+out of scope for the main line by design. A prototype lives only on the
+experiment branch `phoenx/exp-particle-blocks`; a dual (multiplier) form
+of it turned out inconsistent, because multipliers shared by an element's
+vertices get counted once per vertex, so a consistent version is primal
+and needs an inertial target. It merges only if a head-to-head evidence
+package against the best row-based version convinces.
+
 Kept:
 
 - **Particle-only state helpers in triangle, hinge and Neo-Hookean rows.**
@@ -211,6 +238,63 @@ Kept:
   125.3 -> 102.6 ms/frame (-18%); accuracy unchanged within noise
   (Neo-Hookean bar 1.006, ARAP bar 1.036, cloth 1.012, stiff cloth 6.95).
 
+- **Hinges merged into triangle rows.** Hinge rows push a cloth grid from 7
+  colours (triangles alone) to 22, and the per-colour cost is close to fixed
+  (64 x 64 cloth: 14.9 ms/frame without hinges, 53.6 with). Each interior
+  hinge now belongs to an adjacent triangle (at most three per triangle,
+  balanced at populate); that triangle's row solves its own area and strain
+  rows and then its hinges, with unchanged math and multipliers. The row's
+  colour-graph nodes are the triangle plus each hinge's opposite vertex, so
+  12 colours suffice. Not used with mass splitting, whose copy-state slots
+  are per colored row. Three interleaved repeats: 64 x 64 cloth 52.8 ->
+  43.2 ms/frame (-18%), 128 x 128 79.2 -> 59.6 ms/frame (-25%); hanging
+  strip 1.0119 -> 1.0123, half cell 1.0104 -> 1.0071. The owned hinges still
+  occupy colour 0 as no-op rows (one extra colour pass; see the rejected
+  parking below).
+
+- **Only the deformable families present are compiled.** The single-world
+  sweep kernels compiled every deformable row type (triangle, hinge, ARAP
+  and Neo-Hookean tet, hex) whenever any was present. They now take a
+  `deformable_families` bitmask, so a cloth scene carries no tet or hex
+  code and vice versa. ptxas (sm_86) on the cloth iterate sweep: stack
+  816 -> 336 bytes, spill stores 1112 -> 360 bytes; relax 1296 -> 728
+  bytes stack. Rigid-only kernels do not compile deformable code and are
+  unchanged.
+
+- **Rows load positions and access modes in one round trip.** Each
+  deformable row flipped every vertex to position level and only then read
+  the positions, and the possible store in the flip forced the reads (and
+  the row data reads after it) to wait for the access-mode loads. Rows now
+  read row data, previous-substep positions, positions and access modes
+  together and take the flip path, followed by a re-read, only when a
+  vertex is not at position level yet (after a contact row touched it).
+  Same semantics; results differ only by fast-math reassociation.
+
+  Interleaved ms/frame (8 substeps x 8 iterations):
+
+  | Scene | HEAD | families | families + one round trip |
+  | --- | --- | --- | --- |
+  | Cloth 64 x 64 | 43.3, 43.8 | 43.3, 41.4 | 39.2, 38.4 |
+  | Cloth 128 x 128 | 64.0 | -- | 58.2 |
+  | Tet block | 127.9 | 110.3 | 101.9 |
+
+Register attribution (ptxas, cloth iterate sweep, after the two changes
+above): the kernel still uses 255 registers with 360 bytes of spills.
+Compiled without the particle-aware contact rows
+(`contact_iterate_cloth_aware`) but with the rigid contact rows it needs
+244 registers and no spills; without any contact rows, 225 registers and
+no spills (prepare: 72). So the remaining spills come from the
+particle-aware contact path, not from the deformable rows. Removing them
+is worth little on the cloth (39.8 vs 39.2 ms/frame with the contact path
+compiled out, a contact-free scene) but 20% on the tet block (81.4 vs
+101.9). Calling the contact rows out of line (`@wp.func(inline=False)`)
+was rejected: the struct arguments are passed by value and the sweep's
+stack frame grows to 10 KB.
+
+Rigid scenes are unaffected: big_box_grid, g1_flat (29-DOF reduced) and
+Kapla hashes are bitwise identical, and the generated CUDA source of
+every kernel those scenes compile is identical apart from module hashes.
+
 Tried and rejected:
 
 - **Fused single-block tail for whole colours** (raise the 256-row tail
@@ -220,6 +304,17 @@ Tried and rejected:
 - **Mass splitting** (12 colours plus a Jacobi overflow holding 45% of the
   rows): 67 -> 59 ms/frame on the cloth, a modest gain that converges more
   slowly; not a default.
+- **Parking the owned hinges' no-op rows outside the colouring** (the warm
+  start seed tags empty rows with a reserved colour that is never emitted):
+  no gain (64 x 64 cloth 43.7 -> 43.7 ms/frame, 128 x 128 60.2 -> 59.6) and
+  it broke the hanging strip, so the extra colour-0 pass is not worth
+  special-casing.
+
+Where the time goes: with every deformable row replaced by an empty row
+(same colours, same launches), the 64 x 64 cloth runs at 19.0 ms/frame
+instead of 43.5 and the tet block at 48.7 instead of 110.7. About 56% of
+the sweep time is row work and 44% the per-colour floor, so the row cost
+(registers, spills, math) is now worth as much as the colour count.
 
 ## Collision notes (for the collision study)
 

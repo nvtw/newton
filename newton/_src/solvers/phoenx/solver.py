@@ -41,6 +41,7 @@ from newton._src.solvers.phoenx.adapter_kernels import (
     _import_body_forces_kernel,
     _import_body_state_kernel,
     _init_phoenx_body_container_kernel,
+    _merge_fk_body_twist_kernel,
     _seed_kinematic_initial_pose_kernel,
     _snapshot_body_momentum_kernel,
     _snapshot_pre_step_pose_kernel,
@@ -1147,7 +1148,18 @@ class SolverPhoenX(SolverBase):
             and int(model.joint_count) > 0
             and (articulation_mode != "maximal" or has_articulation_metadata)
         ):
-            newton.eval_fk(model, model.joint_q, model.joint_qd, model)
+            # Poses follow the joint coordinates. Twists authored on bodies
+            # (e.g. ``ModelBuilder.body_qd``) have no joint velocity behind them.
+            fk_state = model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, fk_state)
+            wp.copy(model.body_q, fk_state.body_q)
+            wp.launch(
+                _merge_fk_body_twist_kernel,
+                dim=int(model.body_count),
+                inputs=[fk_state.body_qd],
+                outputs=[model.body_qd],
+                device=self.device,
+            )
 
         reserved_joints = range(0)
         if dynamic_capacity is not None:

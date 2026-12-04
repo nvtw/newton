@@ -2729,6 +2729,61 @@ class TestReducedArticulation(unittest.TestCase):
         expected_angular = np.broadcast_to(initial[3:], velocity[:, 3:].shape)
         np.testing.assert_allclose(velocity[:, 3:], expected_angular, rtol=0.0, atol=5.0e-4)
 
+    def test_loaded_loop_at_rest_reports_no_velocity(self):
+        """A truss closed by a loop joint hangs still under gravity, and reports so.
+
+        Two links pinned to the world at both ends carry their weight through the loop
+        rows. The relax sweeps must solve those rows rigidly: their softness only scales
+        the position correction, and applied without it would leave a velocity in
+        ``body_qd`` that the poses never integrate.
+        """
+        device = wp.get_preferred_device()
+        if not device.is_cuda:
+            self.skipTest("reduced articulation tests require CUDA graph capture")
+        blueprint = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81), up_axis=newton.Axis.Z)
+        points = [np.array((0.0, 0.0, 1.0)), np.array((0.5, 0.0, 1.3)), np.array((1.0, 0.0, 1.0))]
+        centers = [0.5 * (points[0] + points[1]), 0.5 * (points[1] + points[2])]
+        links = [
+            blueprint.add_link(
+                xform=wp.transform(tuple(center), wp.quat_identity()), mass=2.0, inertia=wp.mat33(np.eye(3) * 0.01)
+            )
+            for center in centers
+        ]
+
+        def pin(parent, child, point):
+            parent_origin = np.zeros(3) if parent < 0 else centers[links.index(parent)]
+            return blueprint.add_joint_revolute(
+                parent=parent,
+                child=child,
+                axis=(0.0, 1.0, 0.0),
+                parent_xform=wp.transform(tuple(point - parent_origin), wp.quat_identity()),
+                child_xform=wp.transform(tuple(point - centers[links.index(child)]), wp.quat_identity()),
+            )
+
+        blueprint.add_articulation([pin(-1, links[0], points[0]), pin(links[0], links[1], points[1])])
+        loop_joint = pin(-1, links[1], points[2])
+        blueprint.joint_articulation[loop_joint] = -1
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81), up_axis=newton.Axis.Z)
+        builder.replicate(blueprint, world_count=4)
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverPhoenX(model, joint_mode="reduced", substeps=4, solver_iterations=8)
+        self.assertEqual(solver._reduced_articulation.loop_system.count, 4)
+        state0, state1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+        dt = 1.0 / 60.0
+        with wp.ScopedCapture(device=device) as capture:
+            solver.step(state0, state1, control, None, dt)
+            solver.step(state1, state0, control, None, dt)
+        for _ in range(60):
+            wp.capture_launch(capture.graph)
+        before = state0.body_q.numpy()[:, :3].copy()
+        wp.capture_launch(capture.graph)
+        moved = np.linalg.norm(state0.body_q.numpy()[:, :3] - before, axis=1).max()
+        speed = np.linalg.norm(state0.body_qd.numpy()[:, :3], axis=1).max()
+        # The truss is still to float32 resolution; before the fix it reported 2.8 mm/s.
+        self.assertLess(moved, 1.0e-6)
+        self.assertLess(speed, 1.0e-5)
+
     def test_revolute_four_bar_loop_under_graph_capture(self):
         device = wp.get_preferred_device()
         if not device.is_cuda:

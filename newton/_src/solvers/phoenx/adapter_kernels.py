@@ -54,6 +54,7 @@ __all__ = [
     "_gather_body_parent_wrenches_kernel",
     "_import_body_state_kernel",
     "_init_phoenx_body_container_kernel",
+    "_merge_fk_body_twist_kernel",
     "_seed_kinematic_initial_pose_kernel",
     "_snapshot_body_momentum_kernel",
     "_snapshot_pre_step_velocity_kernel",
@@ -125,6 +126,26 @@ def _init_phoenx_body_container_kernel(
         (body_flags[i] & kinematic_flag) != 0,
         body_world[i],
     )
+
+
+@wp.kernel(enable_backward=False)
+def _merge_fk_body_twist_kernel(
+    fk_body_qd: wp.array[wp.spatial_vector],
+    body_qd: wp.array[wp.spatial_vector],
+):
+    """Take a body's twist from forward kinematics only where its joints move it.
+
+    A twist authored directly on a body has zero joint velocity behind it, so
+    the zero FK twist must not overwrite it.
+    """
+    tid = wp.tid()
+    twist = fk_body_qd[tid]
+    moving = False
+    for i in range(6):
+        if twist[i] != 0.0:
+            moving = True
+    if moving:
+        body_qd[tid] = twist
 
 
 @wp.kernel(enable_backward=False)

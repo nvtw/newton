@@ -28,6 +28,7 @@ from newton._src.solvers.phoenx.access_mode import (
     synchronize_position_velocity,
 )
 from newton._src.solvers.phoenx.constraints.constraint_cloth_triangle import (
+    cloth_triangle_clear_hinges,
     cloth_triangle_set_alpha_lambda,
     cloth_triangle_set_alpha_mu,
     cloth_triangle_set_beta_lambda,
@@ -212,3 +213,4 @@ def cloth_init_triangle_rows_kernel(
     cloth_triangle_set_alpha_mu(constraints, cid, area / (wp.float32(2.0) * k_mu))
     cloth_triangle_set_beta_lambda(constraints, cid, default_beta_lambda)
     cloth_triangle_set_beta_mu(constraints, cid, default_beta_mu)
+    cloth_triangle_clear_hinges(constraints, cid)

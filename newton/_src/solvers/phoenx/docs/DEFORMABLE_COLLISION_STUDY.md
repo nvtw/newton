@@ -34,7 +34,7 @@ DAT truncation, VBD's penetration-free displacement clamp, is a solver mechanism
   - `rod`: coarse 8x8 cloth onto a 4 mm rod that lies mid-cell between particles.
   - `table_edge`: 8x8 cloth half over a box edge.
   - `self_fold`: 24x24 vertical cloth collapsing onto itself.
-  - `projectile`: 5 cm ball at 20 m/s into a corner-pinned 24x24 cloth.
+  - `projectile`: 5 cm ball authored at 20 m/s into a corner-pinned 24x24 cloth. *Invalid:* `SolverPhoenX` construction discarded twists authored on bodies (fixed since), so the ball started from rest.
   - `soft_mesh`: 4^3 soft cube at 2 m/s onto a sharp pyramid mesh.
   - `soft_stack`: three 3^3 soft cubes.
   - `sandwich`: cloth / box / cloth / box drop.
@@ -63,7 +63,7 @@ triangle pairs, final value with peak in parentheses.
 | | rows / colors | 7486 / 305 | 6300 / 272 | - | 8434 / 337 | 5217 / 252 |
 | self_fold, soft band 0.1 m | tri/tri final (peak) | 196 (216) | | | | |
 | self_fold, collide every substep | tri/tri final (peak) | **8 (52)** | | | | |
-| projectile 20 m/s | tunnels | yes | yes | yes | yes | yes |
+| projectile (ball dropped from rest, see Method) | passes through | yes | yes | yes | yes | yes |
 | soft_mesh (4^3) | apex inside soft body at end | yes, 14.8 | no, 16.9 | did not finish | yes, 6.4 | yes, 14.8 |
 | | vertex penetration | 0.0 | 49.4 | - | **279** (unstable) | 0.0 |
 | | rows / colors | 727 / 191 | 520 / 194 | - | 2483 / 462 | 663 / 176 |
@@ -92,7 +92,7 @@ triangle pairs, final value with peak in parentheses.
    - Every detector leaves 190 to 260 intersecting pairs in self_fold.
    - Colliding every substep at the same substep dt leaves 8, a 32x reduction.
    - No detector choice comes close to that.
-   - At 20 m/s every mode tunnels: the ball moves 33 cm per frame, and soft contacts have no velocity-based speculative extension.
+   - The projectile result says nothing about speed: the ball was dropped from rest (see Method). It still passed the pinned cloth in every mode, and soft contacts have no velocity-based speculative extension.
 5. **Today's full-surface records are redundant as PhoenX rows.**
    - O emits a vertex, an edge, and a face record for one flat patch: 500 rows where A needs 55 on table_edge.
    - Each record is its own pseudo shape pair, so it becomes its own column and adds 2 or 3 particle nodes to the coloring: 49 colors versus 28 with the 0.1 m band, and 146 when particles were trapped in the box.
@@ -127,7 +127,7 @@ drape_sphere, 0.1 m soft band, exclusive GPU, CUDA graph, best of 5 x 10 replays
 | 2 | **Detect deformables within the rigid shapes' authored band** (done for the pipeline `SolverPhoenX` creates) | table_edge 26 mm to 0 mm; drape_sphere 29-50 mm to 3.6 mm | 5 lines, regression test |
 | 3 | **Re-detect self-contacts before every substep** (done, see *Self-contact refresh*) | self_fold 16x16: 88 to 11 peak intersections; 24x24: 317 to 31 | 1.5-2.1x frame time on small scenes, from re-colouring the graph |
 | 4 | **Prune redundant full-surface records** before ingest (mode F rule) | with the 0.1 m band: rows 2.4x lower on drape_sphere and 3.8x on table_edge; rod still caught; colors and frame time barely change | one keep-flag kernel, scan, and an offset in `pack_soft_contact_suffix_kernel`; deterministic |
-| 5 | Velocity-based speculative extension for soft contacts (deferred) | projectile tunnels at 20 m/s in every mode, also with the 0.1 m band. A 0.4 m band, a proxy for one frame of travel, makes the ball engage the cloth (2,882 contacts), but the whole cloth then ends 1.7 m down with the ball. The scene's corner pins appear not to hold, so the gain is unproven. | `CollisionPipeline._generate_soft_contacts`, shared with VBD; one extreme scene does not justify changing it |
+| 5 | Velocity-based speculative extension for soft contacts (deferred) | unmeasured: the projectile runs dropped the ball from rest. The corner pins do hold (0.000 mm drift in PhoenX and VBD). | `CollisionPipeline._generate_soft_contacts`, shared with VBD; needs a valid fast-impact measurement first |
 | 6 | Optional DAT-style displacement truncation for self-contact | not measured | the VBD kernels exist |
 
 Trade-offs:

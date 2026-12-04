@@ -48,10 +48,12 @@ from newton._src.solvers.phoenx.cloth_step import (
 )
 from newton._src.solvers.phoenx.constraints.constraint_cloth_bending import (
     CLOTH_BENDING_DWORDS,
+    CLOTH_BENDING_OWNER_OFFSET,
     cloth_bending_init_rows_kernel,
 )
 from newton._src.solvers.phoenx.constraints.constraint_cloth_triangle import (
     CLOTH_TRIANGLE_DWORDS,
+    CLOTH_TRIANGLE_HINGE0_OFFSET,
 )
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
     CONTACT_DWORDS,
@@ -222,6 +224,10 @@ from newton._src.solvers.phoenx.simulation_kernels import (
     _PER_WORLD_COLORING_BLOCK_DIM,
     _PER_WORLD_FAST_FAMILIES,
     _STRAGGLER_BLOCK_DIM,
+    DEFORMABLE_FAMILY_CLOTH_BENDING,
+    DEFORMABLE_FAMILY_CLOTH_TRIANGLES,
+    DEFORMABLE_FAMILY_SOFT_HEXAHEDRA,
+    DEFORMABLE_FAMILY_SOFT_TETRAHEDRA,
     ONE_LAUNCH_BLOCK_DIM,
     _add_scan_block_offsets_kernel,
     _collapse_direct_equality_elements_kernel,
@@ -2246,13 +2252,31 @@ class PhoenXWorld:
         if not hasattr(partitioner, "set_cold_element_range"):
             return
         num_rows = end - begin
-        nodes = self.constraints.data.numpy()[1:9, begin:end].view(np.int32).T.copy()
+        self._assign_hinges_to_triangles()
+        data = self.constraints.data.numpy()
+        nodes = data[1:9, begin:end].view(np.int32).T.copy()
         width = np.full(num_rows, 8, dtype=np.int32)
         tri_end = self.num_cloth_triangles
         bend_end = tri_end + self.num_cloth_bending
         tet_end = bend_end + self.num_soft_tetrahedra
         width[:tri_end] = 3
         width[tri_end:tet_end] = 4
+        if tri_end > 0 and bend_end > tri_end:
+            # Merged hinges: the triangle row also touches each owned hinge's
+            # opposite vertex; the owned hinge row itself is not colored.
+            owned = data[CLOTH_BENDING_OWNER_OFFSET, begin + tri_end : begin + bend_end].view(np.int32) >= 0
+            width[tri_end:bend_end][owned] = 0
+            hinge_nodes = nodes[tri_end:bend_end, :2]
+            for k in range(3):
+                h = data[CLOTH_TRIANGLE_HINGE0_OFFSET + k, begin : begin + tri_end].view(np.int32)
+                has = h >= 0
+                opp = hinge_nodes[h[has] - begin - tri_end]
+                tri_nodes = nodes[:tri_end, :3][has]
+                first_in_tri = (opp[:, :1] == tri_nodes).any(axis=1)
+                extra = np.where(first_in_tri, opp[:, 1], opp[:, 0])
+                nodes[np.flatnonzero(has), 3 + k] = extra
+                nodes[np.flatnonzero(~has), 3 + k] = -1
+            width[:tri_end] = 6
         particle = nodes - int(self.num_bodies)
         inv_mass = self.particles.inverse_mass.numpy()
         valid = (np.arange(8)[None, :] < width[:, None]) & (particle >= 0) & (particle < inv_mass.shape[0])
@@ -2293,6 +2317,47 @@ class PhoenXWorld:
             self._deformable_color_rank = wp.zeros(63, dtype=wp.int32, device=self.device)
         self._rotate_deformable_color_order()
         partitioner.set_cold_element_range(begin, end)
+
+    def _assign_hinges_to_triangles(self) -> None:
+        """Merge each interior bending hinge into the row of an adjacent triangle.
+
+        A hinge shares its edge with two triangles, and the hinge rows push a
+        cloth grid from 7 colours (triangles alone) to 22. A triangle row that
+        also solves up to three adjacent hinges needs 12. The rows keep their
+        own math and multipliers; only the row grouping changes. Hinges go to
+        the adjacent triangle with fewer hinges so far; boundary hinges and
+        hinges whose triangles are full stay separate rows. Skipped with mass
+        splitting, whose copy-state slots are per colored row.
+        """
+        tri_count = int(self.num_cloth_triangles)
+        hinge_count = int(self.num_cloth_bending)
+        if tri_count == 0 or hinge_count == 0:
+            return
+        begin = int(self.num_joints)
+        tri_begin, hinge_begin = begin, begin + tri_count
+        data = self.constraints.data.numpy()
+        idata = data.view(np.int32)
+        idata[CLOTH_BENDING_OWNER_OFFSET, hinge_begin : hinge_begin + hinge_count] = -1
+        for k in range(3):
+            idata[CLOTH_TRIANGLE_HINGE0_OFFSET + k, tri_begin : tri_begin + tri_count] = -1
+        if not self.mass_splitting_enabled:
+            tri = idata[1:4, tri_begin : tri_begin + tri_count].T
+            hinge = idata[1:5, hinge_begin : hinge_begin + hinge_count].T
+            tri_of = {frozenset(t): i for i, t in enumerate(tri.tolist())}
+            load = np.zeros(tri_count, dtype=np.int32)
+            for h, (o0, o1, v1, v2) in enumerate(hinge.tolist()):
+                if o0 == v1 or o1 == v1:
+                    continue  # boundary hinge (no-op row)
+                a = tri_of.get(frozenset((o0, v1, v2)), -1)
+                b = tri_of.get(frozenset((o1, v1, v2)), -1)
+                free = [t for t in (a, b) if t >= 0 and load[t] < 3]
+                if not free:
+                    continue
+                choice = min(free, key=lambda t: load[t])
+                idata[CLOTH_TRIANGLE_HINGE0_OFFSET + load[choice], tri_begin + choice] = hinge_begin + h
+                idata[CLOTH_BENDING_OWNER_OFFSET, hinge_begin + h] = tri_begin + choice
+                load[choice] += 1
+        self.constraints.data.assign(data)
 
     def _rotate_deformable_color_order(self) -> None:
         """Shuffle the deformable colour-class order for the next colouring build."""
@@ -6670,9 +6735,16 @@ class PhoenXWorld:
             or self.num_cloth_bending > 0
             or self.num_soft_hexahedra > 0
         )
+        families = (
+            (DEFORMABLE_FAMILY_CLOTH_TRIANGLES if self.num_cloth_triangles > 0 else 0)
+            | (DEFORMABLE_FAMILY_CLOTH_BENDING if self.num_cloth_bending > 0 else 0)
+            | (DEFORMABLE_FAMILY_SOFT_TETRAHEDRA if self.num_soft_tetrahedra > 0 else 0)
+            | (DEFORMABLE_FAMILY_SOFT_HEXAHEDRA if self.num_soft_hexahedra > 0 else 0)
+        )
         return {
             "cloth_support": cloth_on,
             "soft_tet_neohookean": bool(self._soft_tet_uses_neohookean),
+            "deformable_families": families,
             "enable_column_timers": self.enable_column_timers,
             "has_joints": self.num_joints > 0,
             "skip_joint_pgs": self._skip_all_joint_pgs(),

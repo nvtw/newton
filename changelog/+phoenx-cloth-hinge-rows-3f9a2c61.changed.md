@@ -1,0 +1,1 @@
+Speed up PhoenX cloth by solving each bending hinge inside an adjacent triangle's constraint row, which cuts the colours of a cloth grid from 22 to 12 (18-25% faster per frame on the measured grids). No configuration changes are required.

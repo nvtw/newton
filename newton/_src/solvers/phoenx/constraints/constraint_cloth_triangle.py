@@ -47,6 +47,7 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
 )
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.mass_splitting.access import (
+    particle_access_flip_pending,
     read_particle_position_with_slot,
     set_particle_access_mode_with_slot,
     write_particle_position_with_slot,
@@ -56,8 +57,11 @@ from newton._src.solvers.phoenx.particle import ParticleContainer
 
 __all__ = [
     "CLOTH_TRIANGLE_DWORDS",
+    "CLOTH_TRIANGLE_HINGE0_OFFSET",
     "ClothTriangleData",
     "cloth_lame_from_youngs_poisson_plane_stress",
+    "cloth_triangle_clear_hinges",
+    "cloth_triangle_hinge",
     "cloth_triangle_iterate_at",
     "cloth_triangle_prepare_for_iteration_at",
     "cloth_triangle_set_alpha_lambda",
@@ -134,6 +138,14 @@ class ClothTriangleData:
     lambda_sum_lambda: wp.float32
     lambda_sum_mu: wp.float32
 
+    #: Cids of up to three bending hinges this row also solves (``-1``
+    #: unused). Merging hinges into an adjacent triangle's row keeps the
+    #: rows' math but needs fewer colours; see
+    #: :meth:`PhoenXWorld._assign_hinges_to_triangles`.
+    hinge0: wp.int32
+    hinge1: wp.int32
+    hinge2: wp.int32
+
     #: Opt-in per-column wall-clock accumulator (microseconds). See
     #: :func:`constraint_accumulate_time_us`.
     time_us: wp.float32
@@ -158,6 +170,10 @@ _OFF_ROTATION = wp.constant(dword_offset_of(ClothTriangleData, "rotation"))
 _OFF_LAMBDA_SUM_LAMBDA = wp.constant(dword_offset_of(ClothTriangleData, "lambda_sum_lambda"))
 _OFF_LAMBDA_SUM_MU = wp.constant(dword_offset_of(ClothTriangleData, "lambda_sum_mu"))
 CLOTH_TRIANGLE_TIME_US_OFFSET = wp.constant(dword_offset_of(ClothTriangleData, "time_us"))
+CLOTH_TRIANGLE_HINGE0_OFFSET = dword_offset_of(ClothTriangleData, "hinge0")
+_OFF_HINGE0 = wp.constant(CLOTH_TRIANGLE_HINGE0_OFFSET)
+_OFF_HINGE1 = wp.constant(dword_offset_of(ClothTriangleData, "hinge1"))
+_OFF_HINGE2 = wp.constant(dword_offset_of(ClothTriangleData, "hinge2"))
 
 _MUL_LAMBDA_SUM_LAMBDA = wp.constant(wp.int32(0))
 _MUL_LAMBDA_SUM_MU = wp.constant(wp.int32(1))
@@ -183,6 +199,24 @@ def _read_lambda_sum_mu(constraints: ConstraintContainer, cid: wp.int32) -> wp.f
 @wp.func
 def _write_lambda_sum_mu(constraints: ConstraintContainer, cid: wp.int32, v: wp.float32):
     constraint_write_multiplier(constraints, _MUL_LAMBDA_SUM_MU, cid, v)
+
+
+@wp.func
+def cloth_triangle_clear_hinges(c: ConstraintContainer, cid: wp.int32):
+    """Mark the row as owning no bending hinges."""
+    write_int(c, _OFF_HINGE0, cid, wp.int32(-1))
+    write_int(c, _OFF_HINGE1, cid, wp.int32(-1))
+    write_int(c, _OFF_HINGE2, cid, wp.int32(-1))
+
+
+@wp.func
+def cloth_triangle_hinge(c: ConstraintContainer, cid: wp.int32, k: wp.int32) -> wp.int32:
+    """Cid of the ``k``-th owned bending hinge of triangle ``cid``, ``-1`` if none."""
+    if k == 0:
+        return read_int(c, _OFF_HINGE0, cid)
+    if k == 1:
+        return read_int(c, _OFF_HINGE1, cid)
+    return read_int(c, _OFF_HINGE2, cid)
 
 
 @wp.func
@@ -378,13 +412,6 @@ def cloth_triangle_iterate_at(
     slot_b = constraints.slot_cache[cid, 1]
     slot_c = constraints.slot_cache[cid, 2]
 
-    # Flip each vertex's access mode (slot-aware). C# FemTriPBD calls
-    # SetAccessMode on every iterate too; safe to repeat -- a no-op
-    # when already POSITION_LEVEL or STATIC.
-    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
-
     inv_mass_a = read_float(constraints, _OFF_INV_MASS_A, cid)
     inv_mass_b = read_float(constraints, _OFF_INV_MASS_B, cid)
     inv_mass_c = read_float(constraints, _OFF_INV_MASS_C, cid)
@@ -398,6 +425,26 @@ def cloth_triangle_iterate_at(
     lambda_sum_lambda = _read_lambda_sum_lambda(constraints, cid)
     lambda_sum_mu = _read_lambda_sum_mu(constraints, cid)
 
+    # Read positions and access modes together; flip to POSITION_LEVEL
+    # (as C# FemTriPBD does on every iterate) only when a vertex is not
+    # there yet, e.g. after a contact row touched it, and then re-read.
+    prev_a = particles.position_prev_substep[p_a]
+    prev_b = particles.position_prev_substep[p_b]
+    prev_c = particles.position_prev_substep[p_c]
+    x_a = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+    x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+    x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
+    flip_a = particle_access_flip_pending(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL)
+    flip_b = particle_access_flip_pending(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL)
+    flip_c = particle_access_flip_pending(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL)
+    if flip_a or flip_b or flip_c:
+        set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+        x_a = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+        x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+        x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
+
     # Slot-aware position reads. Without mass splitting the helpers
     # fall through to ``particles.position[p_*]``; with mass splitting,
     # they read from the slot matching ``parallel_id`` and the final
@@ -405,9 +452,6 @@ def cloth_triangle_iterate_at(
     # at average time is intentional (Tonge mass splitting: each iter
     # contributes ``1/N`` progress, accumulating across solver iters).
     # Matches Jitter2's ``FemTriPBD.Iterate`` single-slot pattern.
-    x_a = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
-    x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
-    x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
     # ``dx = x - position_prev_substep`` is the XPBD damping term anchor
     # (Macklin et al. 2020 "Detailed Rigid Body Simulation with XPBD"):
     # the ``gamma * grad . dx`` term in the lambda numerator is real
@@ -419,9 +463,9 @@ def cloth_triangle_iterate_at(
     # iterate state ``x`` is the mutable one; prev_substep is constant
     # within a substep. Jitter2 ``FemTriPBD.Iterate`` omits this term
     # (bare XPBD); the damping is a Newton extension.
-    dx_a = x_a - particles.position_prev_substep[p_a]
-    dx_b = x_b - particles.position_prev_substep[p_b]
-    dx_c = x_c - particles.position_prev_substep[p_c]
+    dx_a = x_a - prev_a
+    dx_b = x_b - prev_b
+    dx_c = x_c - prev_c
 
     dt = wp.float32(1.0) / idt
     idt_sq = idt * idt

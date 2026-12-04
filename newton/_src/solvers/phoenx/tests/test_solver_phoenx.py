@@ -445,6 +445,25 @@ class TestSolverPhoenX(unittest.TestCase):
         np.testing.assert_allclose(body_q[3:7], expected_quat, rtol=1.0e-6, atol=1.0e-6)
         np.testing.assert_allclose(body_qd, qd_in[0], rtol=1.0e-6, atol=1.0e-6)
 
+    def test_construction_keeps_authored_body_velocity(self) -> None:
+        """A body twist authored on the builder must survive solver construction."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+        builder.add_shape_sphere(body=body, radius=0.1)
+        authored = (0.5, 0.0, -5.0, 0.0, 0.0, 2.0)
+        builder.body_qd[body] = authored
+        model = builder.finalize(device=wp.get_preferred_device())
+        solver = newton.solvers.SolverPhoenX(model, substeps=1, solver_iterations=1)
+        np.testing.assert_allclose(model.body_qd.numpy()[body], authored, atol=1.0e-6)
+
+        state_0 = model.state()
+        state_1 = model.state()
+        dt = 1.0 / 120.0
+        solver.step(state_0, state_1, model.control(), None, dt)
+        expected = np.asarray(authored, dtype=np.float32)
+        expected[2] -= 9.81 * dt
+        np.testing.assert_allclose(state_1.body_qd.numpy()[body], expected, atol=1.0e-4)
+
     def test_offset_com_free_joint_qd_round_trips_parent_frame_in_graph(self) -> None:
         """FREE joint_qd stays parent-frame COM velocity after PhoenX + eval_ik."""
         model, body = _make_offset_com_free_joint_model()

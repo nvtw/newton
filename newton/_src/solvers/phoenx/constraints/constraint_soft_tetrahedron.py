@@ -36,6 +36,7 @@ from newton._src.solvers.phoenx.constraints.soft_body_math import (
 )
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.mass_splitting.access import (
+    particle_access_flip_pending,
     read_particle_position_with_slot,
     set_particle_access_mode_with_slot,
     write_particle_position_with_slot,
@@ -477,11 +478,6 @@ def soft_tetrahedron_iterate_at(
     slot_c = constraints.slot_cache[cid, 2]
     slot_d = constraints.slot_cache[cid, 3]
 
-    set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
-    set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
-
     inv_mass_a = read_float(constraints, _OFF_INV_MASS_A, cid)
     inv_mass_b = read_float(constraints, _OFF_INV_MASS_B, cid)
     inv_mass_c = read_float(constraints, _OFF_INV_MASS_C, cid)
@@ -500,6 +496,20 @@ def soft_tetrahedron_iterate_at(
     x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
     x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
     x_d = read_particle_position_with_slot(particles, copy_state, p_d, slot_d)
+    # Flip to POSITION_LEVEL only when a vertex is not there yet, then re-read.
+    flip_a = particle_access_flip_pending(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL)
+    flip_b = particle_access_flip_pending(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL)
+    flip_c = particle_access_flip_pending(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL)
+    flip_d = particle_access_flip_pending(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL)
+    if flip_a or flip_b or flip_c or flip_d:
+        set_particle_access_mode_with_slot(particles, copy_state, p_a, slot_a, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_b, slot_b, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_c, slot_c, _ACCESS_MODE_POSITION_LEVEL, idt)
+        set_particle_access_mode_with_slot(particles, copy_state, p_d, slot_d, _ACCESS_MODE_POSITION_LEVEL, idt)
+        x_a = read_particle_position_with_slot(particles, copy_state, p_a, slot_a)
+        x_b = read_particle_position_with_slot(particles, copy_state, p_b, slot_b)
+        x_c = read_particle_position_with_slot(particles, copy_state, p_c, slot_c)
+        x_d = read_particle_position_with_slot(particles, copy_state, p_d, slot_d)
 
     F = tet_deformation_gradient(x_a, x_b, x_c, x_d, inv_rest)
 
