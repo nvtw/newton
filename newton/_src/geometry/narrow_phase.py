@@ -78,12 +78,14 @@ from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_cached_sampling import SDFCachedSampling
 from ..geometry.sdf_contact import (
     MESH_FLAT_EDGE_CAPACITY,
+    MESH_MODE_CULL_BLOCK_DIM,
     MESH_SDF_BLOCK_DIM,
     MeshEdgeTree,
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
     empty_mesh_edge_trees,
+    mark_mesh_mesh_edge_modes,
     scan_block_counts,
 )
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
@@ -3507,6 +3509,7 @@ class NarrowPhase:
             self._empty_edge_centers = wp.zeros(1, dtype=wp.vec4, device=device)
             self._empty_edge_halves = wp.zeros(1, dtype=wp.vec4, device=device)
             self._empty_edge_trees = empty_mesh_edge_trees(device)
+            self._empty_edge_modes = wp.empty(0, dtype=wp.int32, device=device)
             self._empty_edge_range = wp.full(max(num_shapes, 1), (-1, 0), dtype=wp.vec2i, device=device)
             # Indexed by shape id; all-zero means "no watertight bit set" so the
             # sign method falls back to automatic selection (see resolve_mesh_sign_method).
@@ -3594,6 +3597,23 @@ class NarrowPhase:
             )
             self.mesh_mesh_target_blocks = target_blocks
             mesh_mesh_scan_size = self.max_mesh_mesh_pairs + 1
+            # Below one pair per contact block the edge searches run side by side anyway.
+            self._mesh_mesh_edge_mode_min_pairs = self.num_mesh_mesh_blocks
+            # Marked (pair, mode) edge searches; see ``mark_mesh_mesh_edge_modes``. A
+            # scene that can never route more pairs than that skips the pass and its launch.
+            self._mesh_mesh_edge_modes = wp.empty(
+                2 * self.max_mesh_mesh_pairs
+                if device_obj.is_cuda
+                and self.mesh_mesh_contacts_kernel is not None
+                and self.max_mesh_mesh_pairs > self._mesh_mesh_edge_mode_min_pairs
+                else 0,
+                dtype=wp.int32,
+                device=device,
+            )
+            # One warp per (pair, mode) task, up to 32 one-warp blocks per SM.
+            self._mesh_mesh_edge_mode_blocks = (
+                min(device_obj.sm_count * 32, max(2 * self.max_mesh_mesh_pairs, 1)) if device_obj.is_cuda else 0
+            )
             self.mesh_mesh_block_offsets = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
             self.mesh_mesh_block_counts = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
             self.mesh_mesh_scan_scratch = wp.zeros(
@@ -4493,6 +4513,38 @@ class NarrowPhase:
                     else self.mesh_mesh_contacts_kernel
                 )
                 if self.reduce_contacts and self.mesh_mesh_block_offsets is not None:
+                    # Skip the edge searches that accept no edge: pairs of meshes whose
+                    # boxes overlap but whose surfaces stay apart are the bulk of a pile.
+                    edge_modes = self._empty_edge_modes
+                    if (
+                        has_precomputed_edge_data
+                        and self._mesh_mesh_edge_modes.shape[0] > 0
+                        and mesh_edge_trees is not self._empty_edge_trees
+                    ):
+                        edge_modes = self._mesh_mesh_edge_modes
+                        wp.launch_tiled(
+                            kernel=mark_mesh_mesh_edge_modes,
+                            dim=(self._mesh_mesh_edge_mode_blocks,),
+                            inputs=[
+                                mesh_mesh_pairs,
+                                mesh_mesh_pair_count,
+                                shape_data,
+                                shape_transform,
+                                shape_source,
+                                shape_gap,
+                                texture_sdf_data,
+                                shape_sdf_index,
+                                mesh_edge_centers,
+                                shape_edge_range,
+                                mesh_edge_trees,
+                                edge_modes,
+                                self._mesh_mesh_edge_mode_min_pairs,
+                                self._mesh_mesh_edge_mode_blocks,
+                            ],
+                            device=device,
+                            block_dim=MESH_MODE_CULL_BLOCK_DIM,
+                            record_tape=False,
+                        )
                     # Mesh-mesh contacts → buffer + inline hashtable registration
                     compute_mesh_mesh_block_offsets_scan(
                         shape_pairs_mesh_mesh=mesh_mesh_pairs,
@@ -4504,6 +4556,7 @@ class NarrowPhase:
                         shape_sdf_index=shape_sdf_index,
                         texture_sdf_table=texture_sdf_data,
                         mesh_edge_trees=mesh_edge_trees,
+                        edge_modes=edge_modes,
                         target_blocks=self.num_mesh_mesh_blocks,
                         block_offsets=self.mesh_mesh_block_offsets,
                         block_counts=self.mesh_mesh_block_counts,
@@ -4544,6 +4597,7 @@ class NarrowPhase:
                         mesh_edge_halves,
                         shape_edge_range,
                         mesh_edge_trees,
+                        edge_modes,
                         self._edge_cluster_scratch,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,

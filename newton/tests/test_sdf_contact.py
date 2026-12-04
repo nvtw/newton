@@ -1291,6 +1291,7 @@ class TestSDFContact(unittest.TestCase):
                         wp.array([-1, 0, 0, 1, 100, -1], dtype=wp.int32, device=device),
                         table,
                         empty_mesh_edge_trees(device),
+                        wp.empty(0, dtype=wp.int32, device=device),
                         minimum_edges,
                         weights,
                         total,
@@ -1679,6 +1680,80 @@ add_function_test(
     TestSDFContact,
     "test_mesh_edge_clusters_contacts_match_walk",
     test_mesh_edge_clusters_contacts_match_walk,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_mesh_edge_modes_keep_contacts(test, device):
+    """Skipping the mesh-mesh edge searches the mode pass leaves unmarked keeps every contact."""
+    torus = _torus_mesh(0.12, 0.04)
+    torus.build_sdf(max_resolution=32, margin=0.03)
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.02)
+    rng = np.random.default_rng(5)
+    # A heap of interlocking, grazing, and separated tori, half of them non-uniformly
+    # scaled: many pairs overlap in their boxes while their surfaces stay apart.
+    for k in range(64):
+        axis = rng.normal(size=3)
+        rotation = wp.quat_from_axis_angle(wp.vec3(*(axis / np.linalg.norm(axis))), float(rng.uniform(0.0, np.pi)))
+        position = wp.vec3(*rng.uniform(-0.4, 0.4, 3))
+        scale = (1.0, 1.0, 1.0) if k % 2 == 0 else tuple(float(x) for x in rng.uniform(0.7, 1.3, 3))
+        body = builder.add_body(xform=wp.transform(position, rotation))
+        builder.add_shape_mesh(body, mesh=torus, scale=scale, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+
+    def contact_rows(use_modes, min_pairs=0):
+        pipeline = newton.CollisionPipeline(
+            model, deterministic=True, reduce_contacts=True, shape_pairs_max=4096, rigid_contact_max=200000
+        )
+        narrow_phase = pipeline.narrow_phase
+        # The heap can route fewer pairs than the contact kernel has blocks, so by
+        # default the pass is not even launched.
+        test.assertEqual(narrow_phase._mesh_mesh_edge_modes.shape[0], 0)
+        if use_modes:
+            narrow_phase._mesh_mesh_edge_modes = wp.empty(
+                2 * narrow_phase.max_mesh_mesh_pairs, dtype=wp.int32, device=device
+            )
+            if min_pairs is not None:
+                narrow_phase._mesh_mesh_edge_mode_min_pairs = min_pairs
+        contacts = pipeline.contacts()
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state, contacts)
+        wp.capture_launch(capture.graph)
+        pair_count = int(narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0])
+        modes = narrow_phase._mesh_mesh_edge_modes.numpy()[: 2 * pair_count]
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        rows = np.concatenate(
+            [
+                contacts.rigid_contact_shape0.numpy()[:count, None],
+                contacts.rigid_contact_shape1.numpy()[:count, None],
+                contacts.rigid_contact_point0.numpy()[:count],
+                contacts.rigid_contact_point1.numpy()[:count],
+                contacts.rigid_contact_normal.numpy()[:count],
+            ],
+            axis=1,
+        ).astype(np.float64)
+        return rows[np.lexsort(rows.T[::-1])], modes
+
+    skipped, modes = contact_rows(True)
+    searched, _ = contact_rows(False)
+    # Fewer routed pairs than contact blocks: the pass marks every mode without a test.
+    default_rows, default_modes = contact_rows(True, min_pairs=None)
+    test.assertGreater(len(default_modes), 0)
+    test.assertTrue(bool((default_modes == 1).all()))
+    np.testing.assert_array_equal(default_rows, searched)
+    # The pass leaves a good share of the modes unmarked but not all of them.
+    test.assertGreater(int((modes == 0).sum()), len(modes) // 4)
+    test.assertGreater(int((modes == 1).sum()), 0)
+    test.assertGreater(len(searched), 500)
+    np.testing.assert_array_equal(skipped, searched)
+
+
+add_function_test(
+    TestSDFContact,
+    "test_mesh_edge_modes_keep_contacts",
+    test_mesh_edge_modes_keep_contacts,
     devices=get_cuda_test_devices(),
 )
 
