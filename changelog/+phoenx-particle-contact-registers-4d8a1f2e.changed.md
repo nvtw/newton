@@ -1,0 +1,1 @@
+Speed up PhoenX contacts between rigid bodies and cloth or soft bodies when mass splitting is off, by dropping unused copy-state reads from the particle-aware contact rows (7% faster per frame on the measured tet block, 5% on cloth). Results are unchanged.

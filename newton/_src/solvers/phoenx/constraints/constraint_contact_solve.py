@@ -164,6 +164,7 @@ __all__ = [
     "contact_iterate_at_cloth_aware",
     "contact_iterate_at_lean",
     "contact_iterate_cloth_aware",
+    "contact_iterate_cloth_aware_no_mass_splitting",
     "contact_iterate_lean",
     "contact_iterate_lean_mobility",
     "contact_iterate_lean_no_sleep",
@@ -180,6 +181,7 @@ __all__ = [
     "contact_prepare_for_iteration_at_cloth_aware",
     "contact_prepare_for_iteration_at_lean",
     "contact_prepare_for_iteration_cloth_aware",
+    "contact_prepare_for_iteration_cloth_aware_no_mass_splitting",
     "contact_prepare_for_iteration_lean",
     "contact_prepare_for_iteration_lean_no_soft_pd",
     "contact_prepare_for_iteration_no_soft_pd",
@@ -194,6 +196,28 @@ _CONTACT_MAX_PUSH_SPEED = wp.constant(wp.float32(2.0))
 _FRICTION_SLOP = wp.constant(wp.float32(0.001))
 _FRICTION_SLIP = wp.constant(wp.float32(0.002))
 _FRICTION_GAP = wp.constant(wp.float32(0.002))
+
+
+@wp.func
+def _contact_endpoint_slots(constraints: ContactColumnContainer, cid: wp.int32):
+    """Copy-state slots and counts of both endpoint node sets of a contact column."""
+    side0_slots_extra = contact_get_side0_slots_extra(constraints, cid)
+    side1_slots_extra = contact_get_side1_slots_extra(constraints, cid)
+    side0_counts_extra = contact_get_side0_counts_extra(constraints, cid)
+    side1_counts_extra = contact_get_side1_counts_extra(constraints, cid)
+    side0_slots = wp.vec4i(
+        contact_get_slot1(constraints, cid), side0_slots_extra[0], side0_slots_extra[1], side0_slots_extra[2]
+    )
+    side1_slots = wp.vec4i(
+        contact_get_slot2(constraints, cid), side1_slots_extra[0], side1_slots_extra[1], side1_slots_extra[2]
+    )
+    side0_counts = wp.vec4i(
+        contact_get_count1(constraints, cid), side0_counts_extra[0], side0_counts_extra[1], side0_counts_extra[2]
+    )
+    side1_counts = wp.vec4i(
+        contact_get_count2(constraints, cid), side1_counts_extra[0], side1_counts_extra[1], side1_counts_extra[2]
+    )
+    return side0_slots, side1_slots, side0_counts, side1_counts
 
 
 @wp.func
@@ -580,28 +604,14 @@ def _make_contact_prepare_for_iteration_at(
             side1_extra = contact_get_side1_nodes_extra(constraints, cid)
             side0_nodes = wp.vec4i(b1, side0_extra[0], side0_extra[1], side0_extra[2])
             side1_nodes = wp.vec4i(b2, side1_extra[0], side1_extra[1], side1_extra[2])
-            side0_slots_extra = contact_get_side0_slots_extra(constraints, cid)
-            side1_slots_extra = contact_get_side1_slots_extra(constraints, cid)
-            side0_counts_extra = contact_get_side0_counts_extra(constraints, cid)
-            side1_counts_extra = contact_get_side1_counts_extra(constraints, cid)
-            side0_slots = wp.vec4i(
-                contact_get_slot1(constraints, cid), side0_slots_extra[0], side0_slots_extra[1], side0_slots_extra[2]
-            )
-            side1_slots = wp.vec4i(
-                contact_get_slot2(constraints, cid), side1_slots_extra[0], side1_slots_extra[1], side1_slots_extra[2]
-            )
-            side0_counts = wp.vec4i(
-                contact_get_count1(constraints, cid),
-                side0_counts_extra[0],
-                side0_counts_extra[1],
-                side0_counts_extra[2],
-            )
-            side1_counts = wp.vec4i(
-                contact_get_count2(constraints, cid),
-                side1_counts_extra[0],
-                side1_counts_extra[1],
-                side1_counts_extra[2],
-            )
+            if wp.static(has_mass_splitting):
+                side0_slots, side1_slots, side0_counts, side1_counts = _contact_endpoint_slots(constraints, cid)
+            else:
+                # Without mass splitting every endpoint reads its own state.
+                side0_slots = wp.vec4i(-1, -1, -1, -1)
+                side1_slots = wp.vec4i(-1, -1, -1, -1)
+                side0_counts = wp.vec4i(1, 1, 1, 1)
+                side1_counts = wp.vec4i(1, 1, 1, 1)
         else:
             # Mass-splitting fast path: ``highest_index_in_use[0] == 0`` means
             # slot lookup would return (-1, 1) identity. Bypass the
@@ -1652,28 +1662,14 @@ def _make_contact_iterate_at(
             side1_extra = contact_get_side1_nodes_extra(constraints, cid)
             side0_nodes = wp.vec4i(b1, side0_extra[0], side0_extra[1], side0_extra[2])
             side1_nodes = wp.vec4i(b2, side1_extra[0], side1_extra[1], side1_extra[2])
-            side0_slots_extra = contact_get_side0_slots_extra(constraints, cid)
-            side1_slots_extra = contact_get_side1_slots_extra(constraints, cid)
-            side0_counts_extra = contact_get_side0_counts_extra(constraints, cid)
-            side1_counts_extra = contact_get_side1_counts_extra(constraints, cid)
-            side0_slots = wp.vec4i(
-                contact_get_slot1(constraints, cid), side0_slots_extra[0], side0_slots_extra[1], side0_slots_extra[2]
-            )
-            side1_slots = wp.vec4i(
-                contact_get_slot2(constraints, cid), side1_slots_extra[0], side1_slots_extra[1], side1_slots_extra[2]
-            )
-            side0_counts = wp.vec4i(
-                contact_get_count1(constraints, cid),
-                side0_counts_extra[0],
-                side0_counts_extra[1],
-                side0_counts_extra[2],
-            )
-            side1_counts = wp.vec4i(
-                contact_get_count2(constraints, cid),
-                side1_counts_extra[0],
-                side1_counts_extra[1],
-                side1_counts_extra[2],
-            )
+            if wp.static(has_mass_splitting):
+                side0_slots, side1_slots, side0_counts, side1_counts = _contact_endpoint_slots(constraints, cid)
+            else:
+                # Without mass splitting every endpoint reads its own state.
+                side0_slots = wp.vec4i(-1, -1, -1, -1)
+                side1_slots = wp.vec4i(-1, -1, -1, -1)
+                side0_counts = wp.vec4i(1, 1, 1, 1)
+                side1_counts = wp.vec4i(1, 1, 1, 1)
         else:
             # Mass-splitting contact columns read slot/count values stamped by
             # the graph build; no-slot endpoints are cached as ``(-1, 1)``.
@@ -2789,120 +2785,122 @@ def contact_prepare_for_iteration_patch_lean_no_soft_pd(
     )
 
 
-@wp.func
-def contact_prepare_for_iteration_cloth_aware(
-    constraints: ContactColumnContainer,
-    cid: wp.int32,
-    bodies: BodyContainer,
-    particles: ParticleContainer,
-    num_bodies: wp.int32,
-    idt: wp.float32,
-    cc: ContactContainer,
-    contacts: ContactViews,
-    copy_state: CopyStateContainer,
-    parallel_id: wp.int32,
-):
-    b1 = contact_get_body1(constraints, cid)
-    b2 = contact_get_body2(constraints, cid)
-    side0_kind = contact_get_side0_kind(constraints, cid)
-    side1_kind = contact_get_side1_kind(constraints, cid)
-    side0_extra = contact_get_side0_nodes_extra(constraints, cid)
-    side1_extra = contact_get_side1_nodes_extra(constraints, cid)
-    contact_first = contact_get_contact_first(constraints, cid)
-    contact_count = contact_get_contact_count(constraints, cid)
-    side0_nodes = wp.vec4i(b1, side0_extra[0], side0_extra[1], side0_extra[2])
-    side1_nodes = wp.vec4i(b2, side1_extra[0], side1_extra[1], side1_extra[2])
-    side0_slots_extra = contact_get_side0_slots_extra(constraints, cid)
-    side1_slots_extra = contact_get_side1_slots_extra(constraints, cid)
-    side0_counts_extra = contact_get_side0_counts_extra(constraints, cid)
-    side1_counts_extra = contact_get_side1_counts_extra(constraints, cid)
-    side0_slots = wp.vec4i(
-        contact_get_slot1(constraints, cid), side0_slots_extra[0], side0_slots_extra[1], side0_slots_extra[2]
-    )
-    side1_slots = wp.vec4i(
-        contact_get_slot2(constraints, cid), side1_slots_extra[0], side1_slots_extra[1], side1_slots_extra[2]
-    )
-    side0_counts = wp.vec4i(
-        contact_get_count1(constraints, cid), side0_counts_extra[0], side0_counts_extra[1], side0_counts_extra[2]
-    )
-    side1_counts = wp.vec4i(
-        contact_get_count2(constraints, cid), side1_counts_extra[0], side1_counts_extra[1], side1_counts_extra[2]
-    )
-    if side0_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
-        _soft_tet_endpoint_set_access_mode_for_column(
-            side0_nodes,
-            particles,
-            copy_state,
-            num_bodies,
-            parallel_id,
-            side0_slots,
-            side0_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
-            idt,
-            cc,
-            contact_first,
-            contact_count,
-            False,
-        )
-    else:
-        contact_endpoint_set_access_mode(
-            side0_kind,
-            side0_nodes,
+def _make_contact_prepare_for_iteration_cloth_aware(has_mass_splitting: bool):
+    """Particle-aware contact prepare; without mass splitting the endpoint slots are constant."""
+    prepare_at = _make_contact_prepare_for_iteration_at(cloth_support=True, has_mass_splitting=has_mass_splitting)
+
+    @wp.func
+    def impl(
+        constraints: ContactColumnContainer,
+        cid: wp.int32,
+        bodies: BodyContainer,
+        particles: ParticleContainer,
+        num_bodies: wp.int32,
+        idt: wp.float32,
+        cc: ContactContainer,
+        contacts: ContactViews,
+        copy_state: CopyStateContainer,
+        parallel_id: wp.int32,
+    ):
+        b1 = contact_get_body1(constraints, cid)
+        b2 = contact_get_body2(constraints, cid)
+        side0_kind = contact_get_side0_kind(constraints, cid)
+        side1_kind = contact_get_side1_kind(constraints, cid)
+        side0_extra = contact_get_side0_nodes_extra(constraints, cid)
+        side1_extra = contact_get_side1_nodes_extra(constraints, cid)
+        contact_first = contact_get_contact_first(constraints, cid)
+        contact_count = contact_get_contact_count(constraints, cid)
+        side0_nodes = wp.vec4i(b1, side0_extra[0], side0_extra[1], side0_extra[2])
+        side1_nodes = wp.vec4i(b2, side1_extra[0], side1_extra[1], side1_extra[2])
+        if wp.static(has_mass_splitting):
+            side0_slots, side1_slots, side0_counts, side1_counts = _contact_endpoint_slots(constraints, cid)
+        else:
+            # Without mass splitting every endpoint reads its own state.
+            side0_slots = wp.vec4i(-1, -1, -1, -1)
+            side1_slots = wp.vec4i(-1, -1, -1, -1)
+            side0_counts = wp.vec4i(1, 1, 1, 1)
+            side1_counts = wp.vec4i(1, 1, 1, 1)
+        if side0_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
+            _soft_tet_endpoint_set_access_mode_for_column(
+                side0_nodes,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side0_slots,
+                side0_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+                cc,
+                contact_first,
+                contact_count,
+                False,
+            )
+        else:
+            contact_endpoint_set_access_mode(
+                side0_kind,
+                side0_nodes,
+                bodies,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side0_slots,
+                side0_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+            )
+        if side1_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
+            _soft_tet_endpoint_set_access_mode_for_column(
+                side1_nodes,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side1_slots,
+                side1_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+                cc,
+                contact_first,
+                contact_count,
+                True,
+            )
+        else:
+            contact_endpoint_set_access_mode(
+                side1_kind,
+                side1_nodes,
+                bodies,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side1_slots,
+                side1_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+            )
+        body_pair = constraint_bodies_make(b1, b2)
+        prepare_at(
+            constraints,
+            cid,
+            0,
             bodies,
             particles,
-            copy_state,
             num_bodies,
-            parallel_id,
-            side0_slots,
-            side0_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
-            idt,
-        )
-    if side1_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
-        _soft_tet_endpoint_set_access_mode_for_column(
-            side1_nodes,
-            particles,
-            copy_state,
-            num_bodies,
-            parallel_id,
-            side1_slots,
-            side1_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
+            body_pair,
             idt,
             cc,
-            contact_first,
-            contact_count,
-            True,
-        )
-    else:
-        contact_endpoint_set_access_mode(
-            side1_kind,
-            side1_nodes,
-            bodies,
-            particles,
+            contacts,
             copy_state,
-            num_bodies,
             parallel_id,
-            side1_slots,
-            side1_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
-            idt,
         )
-    body_pair = constraint_bodies_make(b1, b2)
-    contact_prepare_for_iteration_at_cloth_aware(
-        constraints,
-        cid,
-        0,
-        bodies,
-        particles,
-        num_bodies,
-        body_pair,
-        idt,
-        cc,
-        contacts,
-        copy_state,
-        parallel_id,
-    )
+
+    return impl
+
+
+contact_prepare_for_iteration_cloth_aware = _make_contact_prepare_for_iteration_cloth_aware(True)
+contact_prepare_for_iteration_cloth_aware_no_mass_splitting = _make_contact_prepare_for_iteration_cloth_aware(False)
 
 
 @wp.func
@@ -3465,140 +3463,143 @@ contact_iterate_lean_mobility = _make_contact_iterate_lean(
 )
 
 
-@wp.func
-def contact_iterate_cloth_aware(
-    constraints: ContactColumnContainer,
-    cid: wp.int32,
-    bodies: BodyContainer,
-    particles: ParticleContainer,
-    num_bodies: wp.int32,
-    idt: wp.float32,
-    cc: ContactContainer,
-    contacts: ContactViews,
-    use_bias: wp.bool,
-    copy_state: CopyStateContainer,
-    parallel_id: wp.int32,
-    sor_boost: wp.float32,
-):
-    b1 = contact_get_body1(constraints, cid)
-    b2 = contact_get_body2(constraints, cid)
-    side0_kind = contact_get_side0_kind(constraints, cid)
-    side1_kind = contact_get_side1_kind(constraints, cid)
-    side0_extra = contact_get_side0_nodes_extra(constraints, cid)
-    side1_extra = contact_get_side1_nodes_extra(constraints, cid)
-    contact_first = contact_get_contact_first(constraints, cid)
-    contact_count = contact_get_contact_count(constraints, cid)
-    side0_nodes = wp.vec4i(b1, side0_extra[0], side0_extra[1], side0_extra[2])
-    side1_nodes = wp.vec4i(b2, side1_extra[0], side1_extra[1], side1_extra[2])
-    side0_slots_extra = contact_get_side0_slots_extra(constraints, cid)
-    side1_slots_extra = contact_get_side1_slots_extra(constraints, cid)
-    side0_counts_extra = contact_get_side0_counts_extra(constraints, cid)
-    side1_counts_extra = contact_get_side1_counts_extra(constraints, cid)
-    side0_slots = wp.vec4i(
-        contact_get_slot1(constraints, cid), side0_slots_extra[0], side0_slots_extra[1], side0_slots_extra[2]
-    )
-    side1_slots = wp.vec4i(
-        contact_get_slot2(constraints, cid), side1_slots_extra[0], side1_slots_extra[1], side1_slots_extra[2]
-    )
-    side0_counts = wp.vec4i(
-        contact_get_count1(constraints, cid), side0_counts_extra[0], side0_counts_extra[1], side0_counts_extra[2]
-    )
-    side1_counts = wp.vec4i(
-        contact_get_count2(constraints, cid), side1_counts_extra[0], side1_counts_extra[1], side1_counts_extra[2]
-    )
-    if side0_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
-        _soft_tet_endpoint_set_access_mode_for_column(
-            side0_nodes,
-            particles,
-            copy_state,
-            num_bodies,
-            parallel_id,
-            side0_slots,
-            side0_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
-            idt,
-            cc,
-            contact_first,
-            contact_count,
-            False,
-        )
-    else:
-        contact_endpoint_set_access_mode(
-            side0_kind,
-            side0_nodes,
-            bodies,
-            particles,
-            copy_state,
-            num_bodies,
-            parallel_id,
-            side0_slots,
-            side0_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
-            idt,
-        )
-    if side1_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
-        _soft_tet_endpoint_set_access_mode_for_column(
-            side1_nodes,
-            particles,
-            copy_state,
-            num_bodies,
-            parallel_id,
-            side1_slots,
-            side1_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
-            idt,
-            cc,
-            contact_first,
-            contact_count,
-            True,
-        )
-    else:
-        contact_endpoint_set_access_mode(
-            side1_kind,
-            side1_nodes,
-            bodies,
-            particles,
-            copy_state,
-            num_bodies,
-            parallel_id,
-            side1_slots,
-            side1_counts,
-            ACCESS_MODE_VELOCITY_LEVEL,
-            idt,
-        )
-    body_pair = constraint_bodies_make(b1, b2)
-    if use_bias:
-        contact_iterate_at_cloth_aware(
-            constraints,
-            cid,
-            0,
-            bodies,
-            particles,
-            num_bodies,
-            body_pair,
-            idt,
-            cc,
-            contacts,
-            copy_state,
-            parallel_id,
-            sor_boost,
-        )
-    else:
-        contact_relax_at_cloth_aware(
-            constraints,
-            cid,
-            0,
-            bodies,
-            particles,
-            num_bodies,
-            body_pair,
-            idt,
-            cc,
-            contacts,
-            copy_state,
-            parallel_id,
-            sor_boost,
-        )
+def _make_contact_iterate_cloth_aware(has_mass_splitting: bool):
+    """Particle-aware contact iterate; without mass splitting the endpoint slots are constant."""
+    iterate_at = _make_contact_iterate_at(cloth_support=True, use_bias=True, has_mass_splitting=has_mass_splitting)
+    relax_at = _make_contact_iterate_at(cloth_support=True, use_bias=False, has_mass_splitting=has_mass_splitting)
+
+    @wp.func
+    def impl(
+        constraints: ContactColumnContainer,
+        cid: wp.int32,
+        bodies: BodyContainer,
+        particles: ParticleContainer,
+        num_bodies: wp.int32,
+        idt: wp.float32,
+        cc: ContactContainer,
+        contacts: ContactViews,
+        use_bias: wp.bool,
+        copy_state: CopyStateContainer,
+        parallel_id: wp.int32,
+        sor_boost: wp.float32,
+    ):
+        b1 = contact_get_body1(constraints, cid)
+        b2 = contact_get_body2(constraints, cid)
+        side0_kind = contact_get_side0_kind(constraints, cid)
+        side1_kind = contact_get_side1_kind(constraints, cid)
+        side0_extra = contact_get_side0_nodes_extra(constraints, cid)
+        side1_extra = contact_get_side1_nodes_extra(constraints, cid)
+        contact_first = contact_get_contact_first(constraints, cid)
+        contact_count = contact_get_contact_count(constraints, cid)
+        side0_nodes = wp.vec4i(b1, side0_extra[0], side0_extra[1], side0_extra[2])
+        side1_nodes = wp.vec4i(b2, side1_extra[0], side1_extra[1], side1_extra[2])
+        if wp.static(has_mass_splitting):
+            side0_slots, side1_slots, side0_counts, side1_counts = _contact_endpoint_slots(constraints, cid)
+        else:
+            # Without mass splitting every endpoint reads its own state.
+            side0_slots = wp.vec4i(-1, -1, -1, -1)
+            side1_slots = wp.vec4i(-1, -1, -1, -1)
+            side0_counts = wp.vec4i(1, 1, 1, 1)
+            side1_counts = wp.vec4i(1, 1, 1, 1)
+        if side0_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
+            _soft_tet_endpoint_set_access_mode_for_column(
+                side0_nodes,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side0_slots,
+                side0_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+                cc,
+                contact_first,
+                contact_count,
+                False,
+            )
+        else:
+            contact_endpoint_set_access_mode(
+                side0_kind,
+                side0_nodes,
+                bodies,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side0_slots,
+                side0_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+            )
+        if side1_kind == wp.int32(SHAPE_ENDPOINT_KIND_SOFT_TETRAHEDRON):
+            _soft_tet_endpoint_set_access_mode_for_column(
+                side1_nodes,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side1_slots,
+                side1_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+                cc,
+                contact_first,
+                contact_count,
+                True,
+            )
+        else:
+            contact_endpoint_set_access_mode(
+                side1_kind,
+                side1_nodes,
+                bodies,
+                particles,
+                copy_state,
+                num_bodies,
+                parallel_id,
+                side1_slots,
+                side1_counts,
+                ACCESS_MODE_VELOCITY_LEVEL,
+                idt,
+            )
+        body_pair = constraint_bodies_make(b1, b2)
+        if use_bias:
+            iterate_at(
+                constraints,
+                cid,
+                0,
+                bodies,
+                particles,
+                num_bodies,
+                body_pair,
+                idt,
+                cc,
+                contacts,
+                copy_state,
+                parallel_id,
+                sor_boost,
+            )
+        else:
+            relax_at(
+                constraints,
+                cid,
+                0,
+                bodies,
+                particles,
+                num_bodies,
+                body_pair,
+                idt,
+                cc,
+                contacts,
+                copy_state,
+                parallel_id,
+                sor_boost,
+            )
+
+    return impl
+
+
+contact_iterate_cloth_aware = _make_contact_iterate_cloth_aware(True)
+contact_iterate_cloth_aware_no_mass_splitting = _make_contact_iterate_cloth_aware(False)
 
 
 contact_iterate_at_lean_no_soft_pd_cooperative = _make_contact_iterate_at(

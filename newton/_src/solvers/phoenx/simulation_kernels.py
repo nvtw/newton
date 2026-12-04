@@ -66,6 +66,7 @@ from newton._src.solvers.phoenx.constraints.constraint_contact_solve import (
     contact_cached_warmstart_lean,
     contact_iterate,
     contact_iterate_cloth_aware,
+    contact_iterate_cloth_aware_no_mass_splitting,
     contact_iterate_lean,
     contact_iterate_lean_mobility,
     contact_iterate_lean_no_sleep,
@@ -88,6 +89,7 @@ from newton._src.solvers.phoenx.constraints.constraint_contact_solve import (
     contact_iterate_patch_multi_no_soft_pd,
     contact_prepare_for_iteration,
     contact_prepare_for_iteration_cloth_aware,
+    contact_prepare_for_iteration_cloth_aware_no_mass_splitting,
     contact_prepare_for_iteration_lean,
     contact_prepare_for_iteration_lean_no_soft_pd,
     contact_prepare_for_iteration_no_soft_pd,
@@ -3803,6 +3805,16 @@ def _make_singleworld_dispatch_func(
         temporal_springs=temporal_springs,
     )
 
+    # Without mass splitting the particle-aware contact rows read no copy-state
+    # slots, which keeps their endpoint vectors out of the register file.
+    _cloth_aware_prepare = (
+        contact_prepare_for_iteration_cloth_aware
+        if has_mass_splitting
+        else contact_prepare_for_iteration_cloth_aware_no_mass_splitting
+    )
+    _cloth_aware_iterate = (
+        contact_iterate_cloth_aware if has_mass_splitting else contact_iterate_cloth_aware_no_mass_splitting
+    )
     _joint_pgs_enabled = _make_joint_pgs_enabled_func(skip_frozen=has_sleeping, prepare=is_prepare or is_cached_prepare)
     has_triangles = bool(deformable_families & DEFORMABLE_FAMILY_CLOTH_TRIANGLES)
     has_bending = bool(deformable_families & DEFORMABLE_FAMILY_CLOTH_BENDING)
@@ -3864,7 +3876,7 @@ def _make_singleworld_dispatch_func(
                     )
                 if use_endpoint_path:
                     if wp.static(is_prepare):
-                        contact_prepare_for_iteration_cloth_aware(
+                        _cloth_aware_prepare(
                             contact_cols,
                             local_cid,
                             bodies,
@@ -3877,7 +3889,7 @@ def _make_singleworld_dispatch_func(
                             parallel_id,
                         )
                     else:
-                        contact_iterate_cloth_aware(
+                        _cloth_aware_iterate(
                             contact_cols,
                             local_cid,
                             bodies,

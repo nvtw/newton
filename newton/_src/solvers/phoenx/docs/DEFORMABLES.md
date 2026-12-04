@@ -291,6 +291,18 @@ compiled out, a contact-free scene) but 20% on the tet block (81.4 vs
 was rejected: the struct arguments are passed by value and the sweep's
 stack frame grows to 10 KB.
 
+**Particle-aware contact rows without copy-state slots.** Those spills came
+from the endpoint vectors the particle-aware contact rows hold across their
+contact loop: node ids plus copy-state slots and counts for up to four
+nodes per side. Without mass splitting every slot is `-1` and every count
+`1`, so the rows now take them as constants (a `has_mass_splitting`
+variant of `contact_prepare_for_iteration_cloth_aware` and
+`contact_iterate_cloth_aware`, picked by the sweep). ptxas: the tet
+iterate sweep's spill stores drop from 368 to 40 bytes, the cloth's to
+zero, and prepare from 1080 to about 200. Results are bitwise identical.
+Interleaved ms/frame: tet block 90.8, 90.4 -> 84.3, 84.3; cloth 64 x 64
+37.9 -> 36.0.
+
 Rigid scenes are unaffected: big_box_grid, g1_flat (29-DOF reduced) and
 Kapla hashes are bitwise identical, and the generated CUDA source of
 every kernel those scenes compile is identical apart from module hashes.
