@@ -1765,6 +1765,25 @@ Also rejected: a combo -> pair table replacing the global kernel's binary
 search over block offsets: bitwise identical, 4k collide 5.35 -> 5.30 ms,
 24k within noise.
 
+Fewer rows per pair. Reducer state at 4k: 14.5k touching pairs, 255k
+rows (17.6 per pair), 64.3k normal-bin entries and 46.2k voxel entries;
+4.43 normal bins per pair (p50 5, p90 7, max 12) and 3.32 distinct
+winners per bin (1..7 winners: 12.2k, 10.5k, 11.4k, 13.4k, 10.4k, 4.6k,
+1.9k bins). Exporting no spatial slot of any normal bin (deepest and
+voxel slots only) bounds what a manifold rule can save: 255k -> 90k rows
+and 12.2 -> 9.8 ms/frame. A curved Suzanne patch spreads its normals over
+~5 bins of ~3 points each, so the rows come from bins per pair, not from
+crowded bins. Measured and not kept (4k flood, ms/frame of the run, same
+script; base 12.2-13.0 ms across sessions):
+
+| idea | result |
+|------|--------|
+| 4-point manifold per normal bin (deepest, farthest, largest triangle, largest added area; voxel slots kept) | rows -8% (235k), physics 12.17 -> 12.55 ms, collide +0.3 ms, awake 0.870 -> 0.891 |
+| Per-pair patches: the deepest winner seeds a patch of winners within an angle of its normal, 4 points per patch, normal of the seed | 10 deg: rows -0.3%, 13.03 -> 14.49 ms; 20 deg: -12%, 13.40 ms, awake 0.838; 30 deg: -13%, 13.23 ms, awake 0.923 and median speeds +17%. The thread-per-pair selection costs 0.8-1.6 ms of collide |
+| Reduction hashtable factor 0.25 -> 0.5 | 24k collide 46.46 -> 45.47 ms (-2%), 4k within noise, +71 MiB |
+| Pair pre-test with the kernel's own cluster and tree-root box gates, per pair before the mesh kernel | keeps 48.7k of 57.8k pairs at 4k and 533k of 687k at 24k (touching: 14.5k and ~110k); box gates on 32-edge cluster spheres are far looser than the SDF, so at most ~2 ms of the 24k per-combo setup could go. Not built |
+| Direct-mapped reducer slots per pair instead of the hashtable | not built: 184 slots (1,472 B) per pair, 785 MB for the 533k pre-tested pairs at 24k against 71 MiB of hashtable, and probing is not the cost (a 2x table saves 2%) |
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
