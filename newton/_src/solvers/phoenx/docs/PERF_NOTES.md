@@ -1621,6 +1621,53 @@ Measured and not kept:
 | Load the next row's six groups while the current row solves | bitwise; tower 67.3 -> 66.3 ms, box unchanged (1.5%) |
 | Tiles of 1, 2, 4 or 8 contacts instead of 16 | bitwise; tower 67.1 -> 63.5 / 64.3 / 65.3 / 67.2 ms and box 10.85 -> 10.9 / 10.64 / 10.7 / 10.85 ms, but Kapla 91.3 -> 93.0 (1) and 92.7 (2) ms, mostly in the lane-per-row rebase kernel (+0.8 ms per frame at width 2); the bed is unchanged. A width per container (wide for packed rows, narrow for island sweeps) would need runtime tile shifts in every accessor for about 1% geometric mean |
 
+## Suzanne flood in Sponza (2026-12-04)
+
+Scene: `example_phoenx_suzanne_flood`, Sponza courtyard (262k triangles,
+texture SDF), Suzannes thrown at 400/s, RTX PRO 6000 Blackwell, null
+viewer, physics ms/frame at frames 1200-1500 of 4,000 monkeys.
+
+Baseline: 18.1-18.4 ms/frame, 260k contact rows on 14.9k touching pairs
+(17.5 rows per pair, p90 28, max ~125), 90-92% of bodies awake, median
+speed 1.0 cm/s. GPU 15.9 ms/frame: the mesh-SDF global-reduce kernel 8.0
+ms, PhoenX iterate 3.5, prepare 1.8, relax 1.0, rebase 0.3. Broad phase
+hands the narrow phase 58.7k monkey pairs (3.7 touching pairs per monkey
+on average) and 170M edges per frame, about 2,900 per pair; only 13.8M of
+them pass the SDF box gate, and 31k of the 42k non-touching pairs have no
+edge near the other monkey's SDF box at all.
+
+Kept: edge-cluster cull. Each packed edge set gets clusters of 32 edges
+along a Morton curve with a bounding sphere around their edge spheres.
+Sets below `MESH_EDGE_TREE_MIN_EDGES` (which previously walked every
+edge) now test each cluster against the same texture-SDF box gate first,
+and the block walks only the surviving clusters. The gate on the cluster
+sphere is a conservative superset of the per-edge gate, so the accepted
+edges, and therefore the contacts, are identical. A test compares them
+with the full walk for both mesh-mesh kernels. Flood: 18.1-18.4 -> 14.5-14.9
+ms/frame, same rows and settling. Cross-scene A/B, ms/frame, base/new,
+two alternating runs each, contacts identical where the scene is
+deterministic:
+
+| scene | before | after |
+|-------|--------|-------|
+| mesh toybox | 2.600 / 2.603 | 2.610 / 2.615 |
+| monkey bucket | 7.229 / 7.245 | 7.243 / 7.247 |
+| ring toss | 2.979 / 2.980 | 2.986 / 2.988 |
+| PhoenX nut and bolt | 35.96 / 36.52 | 36.72 / 36.91 |
+
+Nut and bolt pays ~1.5%: its thread pairs touch everywhere, so no
+cluster is culled and every edge pays the cluster pass and one extra
+dependent load. Cluster size 32 is one warp; offline estimates for 16,
+32 and 64 gave 38, 40 and 45M edge tests against the 163M of the walk.
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Edge tree (`MESH_EDGE_TREE_MIN_EDGES`) down to 512 | the serial per-pair BVH walk: narrow phase 8.4 -> 79.7 ms |
+| Voxel-depth slots off | 262k -> 223k rows, 18.1 -> 13.4 ms, but settling worse (median speed 1.0 -> 2.2 cm/s, 96% awake), and the slots keep deep contacts for a bolt tipping onto the ground |
+| Pack edges in cluster (Morton) order, dropping the index indirection | nut and bolt still +2.4%; reordering edges changes corner ownership and reducer ties: toybox 1771 -> 1898 contacts and +7% time, bucket 7498 -> 7890 |
+
 ## BikeTransmission and mixed playground on a laptop GPU (2026-11-30)
 
 Captured frames on the RTX 3080 Laptop: BikeTransmission 107 ms at
