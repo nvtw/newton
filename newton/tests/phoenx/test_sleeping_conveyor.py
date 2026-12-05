@@ -61,7 +61,7 @@ class TestSleepingConveyor(unittest.TestCase):
                     substeps=1,
                     contact_hertz=80,
                     sleeping_velocity_threshold=0.01 if mode != "awake" else 0.0,
-                    sleeping_frames_required=30,
+                    sleeping_time_required=0.25,
                 )
                 state = model.state()
                 contacts = model._collision_pipeline.contacts()
@@ -155,7 +155,7 @@ class TestSleepingConveyor(unittest.TestCase):
             builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
             builder.add_ground_plane()
             model = builder.finalize()
-            solver = SolverPhoenX(model, sleeping_velocity_threshold=0.01, sleeping_frames_required=30)
+            solver = SolverPhoenX(model, sleeping_velocity_threshold=0.01, sleeping_time_required=0.25)
             state = model.state()
             contacts = model._collision_pipeline.contacts()
             for _ in range(120):

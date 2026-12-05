@@ -1,0 +1,1 @@
+Replace `SolverPhoenX(sleeping_frames_required=...)` with `sleeping_time_required` in seconds (default 0.5 s), so islands sleep after the same quiet time however often `step()` is called. Migrate `sleeping_frames_required=n` to `sleeping_time_required=n * dt`, where `dt` is the step size.

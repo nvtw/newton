@@ -558,7 +558,7 @@ class Example:
             substeps=8,
             solver_iterations=10,
             sleeping_velocity_threshold=0.025,
-            sleeping_frames_required=45,
+            sleeping_time_required=0.75,
         )
         self.contacts = self.pipeline.contacts()
         self.current, self.next = self.model.state(), self.model.state()

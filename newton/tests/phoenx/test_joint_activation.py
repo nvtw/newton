@@ -38,7 +38,7 @@ class TestJointActivation(unittest.TestCase):
                 solver_iterations=4,
                 direct_joint_mask=np.array([False, True]),
                 sleeping_velocity_threshold=0.01,
-                sleeping_frames_required=4,
+                sleeping_time_required=4 / 240,
             )
             state, control = model.state(), model.control()
             force = np.zeros((2, 6), dtype=np.float32)

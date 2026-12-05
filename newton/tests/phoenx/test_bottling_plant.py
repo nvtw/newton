@@ -1294,7 +1294,7 @@ class TestBottlingPlant(unittest.TestCase):
                 step_layout="single_world",
                 joint_mode="maximal_pgs",
                 sleeping_velocity_threshold=0.01,
-                sleeping_frames_required=2,
+                sleeping_time_required=2 / 60,
             )
             example = Example.__new__(Example)
             example.model, example.solver = model, solver

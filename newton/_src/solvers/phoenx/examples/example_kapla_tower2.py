@@ -141,13 +141,13 @@ DRIFT_TEST_LOG_EVERY: int = 100
 # Per-island sleeping. When enabled, the PhoenX sleeping pass flags
 # islands of bodies whose max-velocity score stays below
 # :data:`SLEEPING_VELOCITY_THRESHOLD` for
-# :data:`SLEEPING_FRAMES_REQUIRED` consecutive frames. Sleeping bodies
+# :data:`SLEEPING_TIME_REQUIRED` seconds. Sleeping bodies
 # skip the PGS solve and the broad-phase auto-installs a filter that
 # drops rigid-rigid pairs where both sides are frozen. Sleeping shapes
 # render dimmed by :data:`SLEEP_COLOR_GAIN`.
 ENABLE_SLEEPING: bool = True
 SLEEPING_VELOCITY_THRESHOLD: float = 0.15
-SLEEPING_FRAMES_REQUIRED: int = 10
+SLEEPING_TIME_REQUIRED: float = 10.0 / 120.0
 SLEEP_COLOR_GAIN: float = 0.55
 
 
@@ -472,7 +472,7 @@ class Example:
             mass_splitting_unrolled=True,
             mass_splitting_batch_size=8,
             sleeping_velocity_threshold=SLEEPING_VELOCITY_THRESHOLD if ENABLE_SLEEPING else 0.0,
-            sleeping_frames_required=SLEEPING_FRAMES_REQUIRED,
+            sleeping_time_required=SLEEPING_TIME_REQUIRED,
             device=self.device,
         )
 

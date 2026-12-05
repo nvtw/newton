@@ -27,7 +27,7 @@ island at the moment of sleep). Each step:
 10. Propagate: a sleeping body in an awake compact island (i.e. the
     external bridge lifted the score) clears ``island_root`` -- whole
     island wakes atomically. An awake body whose island has been below
-    threshold for ``sleeping_frames_required`` consecutive frames stamps
+    threshold for the steps spanning ``sleeping_time_required`` stamps
     ``island_root`` with the compact island's lowest body id.
 11. Collapse ``_elements``: rewrite sleeping body slots to ``-1`` so
     the partitioner drops them from the solve.
@@ -655,7 +655,7 @@ def _phoenx_propagate_sleep_to_bodies_kernel(
     island_max_velocity: wp.array[wp.float32],
     threshold: wp.float32,
     island_root_per_compact: wp.array[wp.int32],
-    sleeping_frames_required: wp.int32,
+    sleeping_steps_required: wp.int32,
 ):
     """Three-way hysteresis dispatch:
 
@@ -685,7 +685,7 @@ def _phoenx_propagate_sleep_to_bodies_kernel(
         # them sleeping. Awake bodies always get a singleton compact
         # id at minimum.
         if sleeping:
-            bodies.frames_below_threshold[b] = sleeping_frames_required
+            bodies.frames_below_threshold[b] = sleeping_steps_required
         else:
             bodies.frames_below_threshold[b] = wp.int32(0)
         return
@@ -699,14 +699,14 @@ def _phoenx_propagate_sleep_to_bodies_kernel(
         return
     if sleeping:
         # Already sleeping, island still quiet. Stay sleeping.
-        bodies.frames_below_threshold[b] = sleeping_frames_required
+        bodies.frames_below_threshold[b] = sleeping_steps_required
         return
     # Awake body, compact island below threshold. Saturating increment.
     c = bodies.frames_below_threshold[b] + wp.int32(1)
-    if c > sleeping_frames_required:
-        c = sleeping_frames_required
+    if c > sleeping_steps_required:
+        c = sleeping_steps_required
     bodies.frames_below_threshold[b] = c
-    if c >= sleeping_frames_required:
+    if c >= sleeping_steps_required:
         bodies.island_root[b] = island_root_per_compact[island]
         # A dormant body is at rest: its residual twist must not wake it next
         # frame or launch it when its island wakes.

@@ -56,7 +56,7 @@ class TestSleepingRuntimeJoint(unittest.TestCase):
                 temporal_iterations=True,
                 sleeping_motion_threshold=0.0003,
                 sleeping_velocity_threshold=0.02,
-                sleeping_frames_required=2,
+                sleeping_time_required=2 / 120,
             )
             state, control, contacts = model.state(), model.control(), pipeline.contacts()
             ids = wp.zeros(1, dtype=int)
@@ -147,7 +147,7 @@ class TestSleepingKinematicContact(unittest.TestCase):
             builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
             builder.add_ground_plane()
             model = builder.finalize()
-            solver = SolverPhoenX(model, sleeping_velocity_threshold=0.02, sleeping_frames_required=3)
+            solver = SolverPhoenX(model, sleeping_velocity_threshold=0.02, sleeping_time_required=3 / 120)
             state, contacts, control = model.state(), model.contacts(), model.control()
             for _ in range(60):
                 solver.collide(state, contacts, dt=1 / 120)
@@ -257,7 +257,7 @@ class TestSleepingKinematicContact(unittest.TestCase):
                 solver_iterations=4,
                 contact_hertz=80,
                 sleeping_velocity_threshold=0.02,
-                sleeping_frames_required=20,
+                sleeping_time_required=20 / 120,
             )
             state, contacts, control = model.state(), pipeline.contacts(), model.control()
             velocity = state.body_qd.numpy().copy()
@@ -308,7 +308,7 @@ class TestSleepingKinematicContact(unittest.TestCase):
                 temporal_iterations=temporal,
                 contact_hertz=80,
                 sleeping_velocity_threshold=0.02,
-                sleeping_frames_required=30,
+                sleeping_time_required=0.25,
             )
             state, control = model.state(), model.control()
             contacts = model._collision_pipeline.contacts()
@@ -408,7 +408,7 @@ class TestTemporalSleeping(unittest.TestCase):
                 temporal_iterations=True,
                 contact_hertz=80,
                 sleeping_velocity_threshold=0.02,
-                sleeping_frames_required=60,
+                sleeping_time_required=0.5,
             )
             state, control = model.state(), model.control()
             newton.eval_fk(model, model.joint_q, model.joint_qd, state)

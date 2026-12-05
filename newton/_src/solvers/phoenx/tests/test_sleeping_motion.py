@@ -31,7 +31,7 @@ class TestMotionSleeping(unittest.TestCase):
                 model,
                 collision_pipeline=pipeline,
                 sleeping_velocity_threshold=0.01,
-                sleeping_frames_required=1,
+                sleeping_time_required=1 / 120,
                 sleeping_motion_threshold=0.0002,
             )
             state, control, contacts = model.state(), model.control(), pipeline.contacts()

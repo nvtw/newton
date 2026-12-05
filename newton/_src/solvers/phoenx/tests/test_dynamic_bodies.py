@@ -459,7 +459,7 @@ class TestDynamicBodies(unittest.TestCase):
 
     def test_runtime_servo_wakes_sleeping_body_and_releases_it(self):
         """Wake a sleeping box with an inserted servo and allow sleep after removal and reuse."""
-        scene = _Scene(bodies=1, shapes=1, joints=1, sleeping_velocity_threshold=0.05, sleeping_frames_required=5)
+        scene = _Scene(bodies=1, shapes=1, joints=1, sleeping_velocity_threshold=0.05, sleeping_time_required=5 * _DT)
         bodies = wp.zeros(1, dtype=int)
         joints = wp.zeros(1, dtype=int)
         wp.launch(_spawn_column_kernel, dim=1, inputs=[scene.dyn.data, wp.array([0.0], dtype=float), _HALF, bodies])

@@ -372,7 +372,8 @@ class Example:
             )
         self.pipeline.set_broad_phase_filter_data(self.filter_data)
         sleep_motion = args.sleeping_motion_threshold if args.sleeping_velocity_threshold > 0.0 else 0.0
-        sleep_frames = 1 if sleep_motion > 0.0 else 30 * args.substeps
+        # The motion test settles over its own window; one quiet step then suffices.
+        sleep_time = self.frame_dt / args.substeps if sleep_motion > 0.0 else 0.5
         if args.joint_mode == "maximal_pgs":
             mass_splitting = args.mass_splitting
             # Exact solves are faster for these driven scalar-joint mechanisms.
@@ -408,7 +409,7 @@ class Example:
                 mass_splitting_unrolled=mass_splitting,
                 partitioner_algorithm="endpoint_owner" if mass_splitting else "greedy",
                 sleeping_velocity_threshold=args.sleeping_velocity_threshold,
-                sleeping_frames_required=sleep_frames,
+                sleeping_time_required=sleep_time,
                 sleeping_motion_threshold=sleep_motion,
             )
         else:
@@ -424,7 +425,7 @@ class Example:
                 reduced_articulations=self.scene.articulations if args.joint_mode == "reduced" else None,
                 velocity_iterations=1,
                 sleeping_velocity_threshold=args.sleeping_velocity_threshold,
-                sleeping_frames_required=sleep_frames,
+                sleeping_time_required=sleep_time,
                 sleeping_motion_threshold=sleep_motion,
             )
         # Runtime joints install their default data during solver setup. This

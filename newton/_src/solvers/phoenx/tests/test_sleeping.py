@@ -355,7 +355,7 @@ class TestSleepingPipeline(unittest.TestCase):
             contact_friction_model="patch",
             enable_body_pair_grouping=True,
             sleeping_velocity_threshold=0.02,
-            sleeping_frames_required=60,
+            sleeping_time_required=1.0,
         )
         state, next_state = model.state(), model.state()
         control = model.control()
@@ -735,7 +735,7 @@ class TestSleepingPipeline(unittest.TestCase):
             solver_iterations=1,
             step_layout="single_world",
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=10,
+            sleeping_time_required=10 / 60,
         )
         state_0 = model.state()
         state_1 = model.state()
@@ -908,7 +908,7 @@ class TestSleepingPipeline(unittest.TestCase):
     def test_hysteresis_counter_ticks_then_sleeps(self) -> None:
         """A body settling on the floor must not stamp ``island_root`` until
         its ``frames_below_threshold`` counter reaches the configured
-        threshold. With a small ``sleeping_frames_required=10`` we can
+        threshold. With a short ``sleeping_time_required`` of 10 frames we can
         catch the counter mid-climb and confirm the sleep flag stays at 0
         until the count is reached.
         """
@@ -918,7 +918,7 @@ class TestSleepingPipeline(unittest.TestCase):
             substeps=8,
             solver_iterations=16,
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=10,
+            sleeping_time_required=10 / 60,
         )
         state_0 = model.state()
         state_1 = model.state()
@@ -952,7 +952,7 @@ class TestSleepingPipeline(unittest.TestCase):
             substeps=8,
             solver_iterations=16,
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=10,
+            sleeping_time_required=10 / 60,
         )
         state_0 = model.state()
         state_1 = model.state()
@@ -989,7 +989,7 @@ class TestSleepingPipeline(unittest.TestCase):
         )
 
     def test_zero_required_frames_sleeps_immediately(self) -> None:
-        """``sleeping_frames_required=0`` recovers the legacy single-frame
+        """``sleeping_time_required=0.0`` recovers the legacy single-frame
         sleep behavior: a body whose island is below threshold this
         frame sleeps this frame.
         """
@@ -999,7 +999,7 @@ class TestSleepingPipeline(unittest.TestCase):
             substeps=8,
             solver_iterations=16,
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=0,
+            sleeping_time_required=0.0,
         )
         state_0 = model.state()
         state_1 = model.state()
@@ -1025,7 +1025,7 @@ class TestSleepingPipeline(unittest.TestCase):
             substeps=2,
             solver_iterations=4,
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=0,
+            sleeping_time_required=0.0,
             velocity_readout="substep_end",
         )
         state, next_state = model.state(), model.state()
@@ -1050,7 +1050,7 @@ class TestSleepingPipeline(unittest.TestCase):
         self.assertGreater(float(state.body_qd.numpy()[0, 2]), 0.25)
 
     def test_hysteresis_blocks_premature_sleep(self) -> None:
-        """With a high ``sleeping_frames_required``, a body that physically
+        """With a long ``sleeping_time_required``, a body that physically
         settled may still report awake (``island_root == -1``) while the
         counter is climbing. Verifies hysteresis actually delays the flip.
         """
@@ -1062,7 +1062,7 @@ class TestSleepingPipeline(unittest.TestCase):
             substeps=8,
             solver_iterations=16,
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=200,
+            sleeping_time_required=200 / 60,
         )
         state_0 = model.state()
         state_1 = model.state()
@@ -1320,6 +1320,26 @@ class TestSleepingPipeline(unittest.TestCase):
                 msg=f"stack A slot {s} should have stayed asleep; sleep flags={flags_after.tolist()}",
             )
 
+    def test_sleep_time_is_independent_of_the_step_rate(self) -> None:
+        """A resting box falls asleep after the same quiet time at 60 Hz and 240 Hz steps."""
+        quiet_time = 0.25
+        sleep_times = []
+        for dt in (1.0 / 60.0, 1.0 / 240.0):
+            model = _make_box_on_plane(box_z=0.1)
+            solver = newton.solvers.SolverPhoenX(
+                model, sleeping_velocity_threshold=0.05, sleeping_time_required=quiet_time
+            )
+            steps = _CapturedSteps(model, solver, dt=dt)
+            elapsed = 2 * dt  # the warm-up and captured steps
+            while not _is_sleeping(solver, 1) and elapsed < 1.0:
+                steps.run(1)
+                elapsed += dt
+            sleep_times.append(elapsed)
+        # The box rests from the start, so it sleeps once the quiet time has passed.
+        for elapsed in sleep_times:
+            self.assertGreaterEqual(elapsed, quiet_time)
+            self.assertLessEqual(elapsed, quiet_time + 2.0 / 60.0)
+
 
 @unittest.skipUnless(
     wp.get_preferred_device().is_cuda,
@@ -1495,7 +1515,7 @@ class TestSleepingKinematicWake(unittest.TestCase):
             rigid_contact_max=rigid_contact_max,
             step_layout="single_world",
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=10,
+            sleeping_time_required=10 / 60,
             device=device,
         )
 

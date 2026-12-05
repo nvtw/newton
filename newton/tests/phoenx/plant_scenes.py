@@ -156,7 +156,7 @@ class PlantPhysics:
                 velocity_iterations=1,
                 enable_body_pair_grouping=True,
                 sleeping_velocity_threshold=0.01 if sleeping else 0.0,
-                sleeping_frames_required=1,
+                sleeping_time_required=FRAME_DT / PASSES,
                 sleeping_motion_threshold=0.0002 if sleeping else 0.0,
             )
             if self.solver._sleeping_filter_data is not None:

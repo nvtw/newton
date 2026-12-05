@@ -565,7 +565,7 @@ class SolverPhoenX(SolverBase):
         length_scale: float | None = None,
         sor_boost: float = 1.0,
         sleeping_velocity_threshold: float = 0.0,
-        sleeping_frames_required: int = 30,
+        sleeping_time_required: float = 0.5,
         sleeping_motion_threshold: float = 0.0,
         sleeping_granularity: str = "island",
         prepare_refresh_stride: int | str = "auto",
@@ -766,12 +766,12 @@ class SolverPhoenX(SolverBase):
                 Sleeping bodies are dropped from coloring + the
                 overflow partition and skip gravity / forces; a
                 sleeping-aware broad-phase filter is auto-installed.
-            sleeping_frames_required: Frames an island must stay below
-                threshold before being flagged sleeping. Default 30
-                (~0.5 s @ 60 Hz). Wake-up is always single-frame.
+            sleeping_time_required: Time [s] an island must stay below the
+                threshold before it sleeps, independent of how often :meth:`step`
+                is called. Defaults to 0.5 s. Wake-up takes a single step.
                 Islands with configured servo gains or contacts on surface-velocity
                 meshes stay awake so subsequent drive commands remain responsive.
-                ``0`` recovers single-frame sleep.
+                ``0.0`` sleeps an island after its first quiet step.
             sleeping_motion_threshold: Equivalent material displacement [m]
                 allowed during the approximately 0.2 s settling window.
                 A positive value uses the accumulated translation and
@@ -782,8 +782,8 @@ class SolverPhoenX(SolverBase):
             sleeping_granularity: What sleeps together. ``"island"``
                 (default) sleeps a contact island once all of its bodies are
                 quiet and wakes it as a whole. ``"body"`` sleeps each body
-                once it has been quiet for ``sleeping_frames_required``
-                frames, so the settled part of one large pile sleeps while
+                once it has been quiet for ``sleeping_time_required``,
+                so the settled part of one large pile sleeps while
                 its surface still moves; bodies joined by joints still sleep
                 and wake together. Awake bodies see a sleeper as an
                 immovable support at rest. A sleeper wakes at the end of a
@@ -1481,7 +1481,7 @@ class SolverPhoenX(SolverBase):
             enable_column_timers=enable_column_timers,
             sor_boost=sor_boost,
             sleeping_velocity_threshold=float(sleeping_velocity_threshold),
-            sleeping_frames_required=int(sleeping_frames_required),
+            sleeping_time_required=float(sleeping_time_required),
             sleeping_motion_threshold=float(sleeping_motion_threshold),
             sleeping_granularity=sleeping_granularity,
             prepare_refresh_stride=prepare_refresh_stride,

@@ -95,7 +95,7 @@ class TestRestitution(unittest.TestCase):
                 temporal_iterations=True,
                 solver_iterations=12,
                 sleeping_velocity_threshold=0.01,
-                sleeping_frames_required=60,
+                sleeping_time_required=0.5,
             )
             state, next_state = model.state(), model.state()
             initial = state.body_q.numpy()[:, :3].copy()

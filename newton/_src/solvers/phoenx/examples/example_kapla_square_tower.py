@@ -81,16 +81,15 @@ PLANK_COLORS: tuple[tuple[float, float, float], ...] = (
 # Sleeping bodies render at this fraction of their active brightness.
 SLEEP_COLOR_GAIN: float = 0.55
 
-# Sleeping pipeline tuning. ``frames_required`` counts step() calls, so at
-# fps=120 a value of 60 means ~0.5 s of sustained low motion before a body
-# is allowed to sleep. The island score is ``|v| + 0.5 * diag * |omega|``,
+# Sleeping pipeline tuning. ``SLEEPING_TIME_REQUIRED`` is the sustained
+# low-motion time before a body is allowed to sleep. The island score is ``|v| + 0.5 * diag * |omega|``,
 # taken as the maximum over all bodies in a contact island -- a whole
 # Kapla tower is a single island, so the threshold has to cover the
 # noisiest plank, not the average. 0.15 m/s linear-equivalent lets a
 # settled tower sleep within a few seconds without freezing planks that
 # are still drifting visibly.
 SLEEPING_VELOCITY_THRESHOLD: float = 0.15
-SLEEPING_FRAMES_REQUIRED: int = 10
+SLEEPING_TIME_REQUIRED: float = 10.0 / 120.0
 
 
 @wp.kernel
@@ -311,7 +310,7 @@ class Example:
             mass_splitting_batch_size=8,
             sor_boost=1.0,
             sleeping_velocity_threshold=SLEEPING_VELOCITY_THRESHOLD,
-            sleeping_frames_required=SLEEPING_FRAMES_REQUIRED,
+            sleeping_time_required=SLEEPING_TIME_REQUIRED,
             device=self.device,
         )
 

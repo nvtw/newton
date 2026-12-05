@@ -53,7 +53,7 @@ def _run(parallel: bool, frames: int):
         solver_iterations=8,
         parallel_contact_prepare=parallel,
         sleeping_velocity_threshold=0.05,
-        sleeping_frames_required=10,
+        sleeping_time_required=10 / 60,
     )
     state_0, state_1 = model.state(), model.state()
     control = model.control()

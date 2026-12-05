@@ -185,7 +185,6 @@ class Example:
             enable_body_pair_grouping=True,
             contact_chunk_size=64,
             sleeping_velocity_threshold=0.01,
-            sleeping_frames_required=30 * self.substeps,
         )
         self.state = self.model.state()
         self.contacts = self.pipeline.contacts()

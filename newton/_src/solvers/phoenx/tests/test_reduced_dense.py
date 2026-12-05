@@ -932,7 +932,7 @@ class TestReducedDenseBackend(unittest.TestCase):
             substeps=4,
             solver_iterations=4,
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=10,
+            sleeping_time_required=10 / 60,
         )
         self.assertIsNotNone(solver._reduced_articulation.fused_substep)
         state, output = model.state(), model.state()

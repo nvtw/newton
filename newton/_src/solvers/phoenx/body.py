@@ -340,11 +340,11 @@ class BodyContainer:
     #: :attr:`PhoenXWorld.sleeping_velocity_threshold`. Reset to 0 the
     #: moment any body in the island exceeds the threshold (the
     #: island-level max governs every body in the island). Saturates
-    #: at :attr:`PhoenXWorld.sleeping_frames_required` so it never
+    #: at the steps that span ``sleeping_time_required`` so it never
     #: overflows. :attr:`island_root` is stamped with the island's
-    #: lowest body id once this counter reaches the required frame
-    #: count; with ``sleeping_frames_required == 0`` the body sleeps
-    #: on the first below-threshold frame.
+    #: lowest body id once this counter reaches that step count; with
+    #: ``sleeping_time_required == 0`` the body sleeps on the first
+    #: below-threshold step.
     frames_below_threshold: wp.array[wp.int32]
 
 

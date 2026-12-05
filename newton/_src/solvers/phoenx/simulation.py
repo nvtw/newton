@@ -499,7 +499,7 @@ class PhoenXWorld:
         sor_boost: float = 1.0,
         enable_column_timers: bool = False,
         sleeping_velocity_threshold: float = 0.0,
-        sleeping_frames_required: int = 30,
+        sleeping_time_required: float = 0.5,
         sleeping_motion_threshold: float = 0.0,
         sleeping_granularity: str = "island",
         prepare_refresh_stride: int | str = "auto",
@@ -1490,11 +1490,12 @@ class PhoenXWorld:
         sleeping_threshold = float(sleeping_velocity_threshold)
         if sleeping_threshold < 0.0:
             raise ValueError(f"sleeping_velocity_threshold must be >= 0 (got {sleeping_threshold})")
-        sleeping_frames = int(sleeping_frames_required)
-        if sleeping_frames < 0:
-            raise ValueError(f"sleeping_frames_required must be >= 0 (got {sleeping_frames})")
+        sleeping_time = float(sleeping_time_required)
+        if not math.isfinite(sleeping_time) or sleeping_time < 0.0:
+            raise ValueError(f"sleeping_time_required must be finite and >= 0 (got {sleeping_time})")
         self._sleeping_velocity_threshold: float = sleeping_threshold
-        self._sleeping_frames_required: int = sleeping_frames
+        #: Seconds an island stays quiet before it sleeps; counted in steps of the current ``dt``.
+        self._sleeping_time_required: float = sleeping_time
         self._sleeping_enabled: bool = sleeping_threshold > 0.0
         motion_threshold = float(sleeping_motion_threshold)
         if not math.isfinite(motion_threshold) or motion_threshold < 0.0:
@@ -5105,7 +5106,9 @@ class PhoenXWorld:
                 self._island_max_velocity,
                 wp.float32(self._sleeping_velocity_threshold),
                 self._island_root_per_compact,
-                wp.int32(self._sleeping_frames_required),
+                # Steps of this ``dt`` that span the quiet time (a tiny tolerance keeps
+                # whole multiples of ``dt`` exact).
+                wp.int32(math.ceil(self._sleeping_time_required / self.step_dt - 1.0e-6)),
             ],
             device=self.device,
         )

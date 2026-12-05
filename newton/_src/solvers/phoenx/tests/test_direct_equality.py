@@ -366,7 +366,7 @@ class TestDirectEquality(unittest.TestCase):
             velocity_iterations=0,
             joint_mode="maximal_direct",
             sleeping_velocity_threshold=0.05,
-            sleeping_frames_required=1,
+            sleeping_time_required=1 / 60,
         )
         self.assertTrue(solver.world._skip_all_joint_pgs())
 

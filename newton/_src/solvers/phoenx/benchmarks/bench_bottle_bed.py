@@ -120,7 +120,7 @@ def main():
             velocity_iterations=1,
             step_layout="single_world",
             sleeping_velocity_threshold=0.01,
-            sleeping_frames_required=1,
+            sleeping_time_required=1.0 / _STEP_RATE,
             sleeping_motion_threshold=0.0002,
         )
         state = model.state()
