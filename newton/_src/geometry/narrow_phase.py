@@ -3637,9 +3637,9 @@ class NarrowPhase:
             mode_tasks = self._mesh_mesh_edge_modes.shape[0] if self._mesh_mesh_edge_mode_lists_enabled else 0
             self._mesh_mesh_edge_mode_lists = wp.empty(mode_tasks, dtype=wp.vec2i, device=device)
             self._mesh_mesh_edge_mode_clusters = wp.empty(4 * mode_tasks, dtype=wp.int32, device=device)
-            # One warp per (pair, mode) task, up to 32 one-warp blocks per SM.
+            # One warp per (pair, mode) task, up to 64 one-warp blocks per SM.
             self._mesh_mesh_edge_mode_blocks = (
-                min(device_obj.sm_count * 32, max(2 * self.max_mesh_mesh_pairs, 1)) if device_obj.is_cuda else 0
+                min(device_obj.sm_count * 64, max(2 * self.max_mesh_mesh_pairs, 1)) if device_obj.is_cuda else 0
             )
             self.mesh_mesh_block_offsets = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
             self.mesh_mesh_block_counts = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
