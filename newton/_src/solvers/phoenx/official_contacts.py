@@ -97,6 +97,67 @@ def pack_rigid_contact_prefix_kernel(
     destination_margin1[k] = source_margin1[k]
 
 
+_ORDER_INVALID = wp.constant(wp.uint64(0xFFFFFFFFFFFFFFFF))
+_ORDER_QUANTUM = wp.constant(wp.float32(1048576.0))  # 2^20 per metre, about 1 um
+_ORDER_COORD_MASK = wp.constant(wp.int64(0x1FFFFF))
+
+
+#: Content-sort passes of soft records, least significant first.
+SOFT_ORDER_WITNESS = 0
+SOFT_ORDER_FEATURE_LOW = 1
+SOFT_ORDER_FEATURE_HIGH = 2
+SOFT_ORDER_FEATURE = 3
+
+
+@wp.kernel(enable_backward=False)
+def soft_contact_order_keys_kernel(
+    count: wp.array[wp.int32],
+    soft_indices: wp.array[wp.vec3i],
+    soft_shape: wp.array[wp.int32],
+    soft_body_pos: wp.array[wp.vec3f],
+    sort_pass: wp.int32,
+    first_pass: wp.int32,
+    particle_bits: wp.int32,
+    keys: wp.array[wp.uint64],
+    order: wp.array[wp.int32],
+):
+    """Key one stable pass of the content sort of soft records.
+
+    ``SOFT_ORDER_FEATURE`` packs the shape and the soft feature's particles in
+    one key. When they do not fit in 64 bits, ``FEATURE_LOW`` (last two
+    particles) and ``FEATURE_HIGH`` (shape, first particle) sort them in two
+    passes. ``WITNESS`` orders records of one feature pair by their rigid
+    witness; only meshes and heightfields emit several of those. Equal keys
+    then mean equal records.
+    """
+    j = wp.tid()
+    record = j
+    if first_pass == 0:
+        record = order[j]
+    order[j] = record
+    if record >= wp.min(count[0], soft_indices.shape[0]):
+        keys[j] = _ORDER_INVALID
+        return
+    indices = soft_indices[record]
+    bits = wp.uint64(particle_bits)
+    p0 = wp.uint64(indices[0] + 1)
+    p1 = wp.uint64(indices[1] + 1)
+    p2 = wp.uint64(indices[2] + 1)
+    shape = wp.uint64(soft_shape[record])
+    if sort_pass == SOFT_ORDER_WITNESS:
+        p = soft_body_pos[record] * _ORDER_QUANTUM
+        qx = wp.int64(wp.floor(p[0])) & _ORDER_COORD_MASK
+        qy = wp.int64(wp.floor(p[1])) & _ORDER_COORD_MASK
+        qz = wp.int64(wp.floor(p[2])) & _ORDER_COORD_MASK
+        keys[j] = wp.uint64(qx | (qy << wp.int64(21)) | (qz << wp.int64(42)))
+    elif sort_pass == SOFT_ORDER_FEATURE_LOW:
+        keys[j] = (p1 << bits) | p2
+    elif sort_pass == SOFT_ORDER_FEATURE_HIGH:
+        keys[j] = (shape << bits) | p0
+    else:
+        keys[j] = (((shape << bits) | p0) << (wp.uint64(2) * bits)) | (p1 << bits) | p2
+
+
 @wp.kernel(enable_backward=False)
 def pack_soft_contact_suffix_kernel(
     rigid_count: wp.array[wp.int32],
@@ -113,6 +174,7 @@ def pack_soft_contact_suffix_kernel(
     num_bodies: wp.int32,
     destination_capacity: wp.int32,
     same_records: wp.int32,
+    order: wp.array[wp.int32],
     destination_count: wp.array[wp.int32],
     destination_point0: wp.array[wp.vec3f],
     destination_point1: wp.array[wp.vec3f],
@@ -140,8 +202,10 @@ def pack_soft_contact_suffix_kernel(
     if j >= ns or k >= destination_capacity:
         return
 
-    indices = soft_indices[j]
-    bary = soft_barycentric[j]
+    # Records arrive in atomic order; ``order`` lists them sorted by content.
+    record = order[j]
+    indices = soft_indices[record]
+    bary = soft_barycentric[record]
     p0 = indices[0]
     p1 = indices[1]
     p2 = indices[2]
@@ -161,11 +225,11 @@ def pack_soft_contact_suffix_kernel(
         soft_point = soft_point + bary[2] * particle_position[indices[2]]
         radius = wp.max(radius, particle_radius[indices[2]])
 
-    shape = soft_shape[j]
+    shape = soft_shape[record]
     pseudo_shape = shape_count + j
-    destination_point0[k] = soft_body_pos[j]
+    destination_point0[k] = soft_body_pos[record]
     destination_point1[k] = soft_point
-    destination_normal[k] = soft_normal[j]
+    destination_normal[k] = soft_normal[record]
     destination_shape0[k] = shape
     destination_shape1[k] = pseudo_shape
     destination_match[k] = wp.int32(-1)
@@ -187,11 +251,87 @@ def pack_soft_contact_suffix_kernel(
     destination_shape_type[pseudo_shape] = wp.int32(GeoType.TRIANGLE)
 
 
+@wp.func
+def _self_vertex_triangle_record(
+    collision_pairs: wp.array[wp.int32],
+    slot: wp.int32,
+    tri_indices: wp.array2d[wp.int32],
+    particle_position: wp.array[wp.vec3f],
+    band: wp.float32,
+):
+    """Vertex-triangle self-contact of one detector slot: whether it is in the band,
+    the vertex, the closest point, the normal and its barycentrics."""
+    vertex = collision_pairs[2 * slot]
+    triangle = collision_pairs[2 * slot + 1]
+    x = wp.vec3f(0.0)
+    q = wp.vec3f(0.0)
+    normal = wp.vec3f(0.0, 1.0, 0.0)
+    bary = wp.vec3f(0.0)
+    keep = False
+    if vertex >= 0 and triangle >= 0:
+        a = particle_position[tri_indices[triangle, 0]]
+        b = particle_position[tri_indices[triangle, 1]]
+        c = particle_position[tri_indices[triangle, 2]]
+        x = particle_position[vertex]
+        bary = triangle_closest_point_barycentric(a, b, c, x)
+        q = bary[0] * a + bary[1] * b + bary[2] * c
+        delta = q - x
+        distance = wp.length(delta)
+        keep = distance <= band
+        if distance > wp.float32(1.0e-8):
+            normal = delta / distance
+        else:
+            face_normal = wp.cross(b - a, c - a)
+            face_length = wp.length(face_normal)
+            if face_length > wp.float32(1.0e-8):
+                normal = face_normal / face_length
+    return keep, vertex, triangle, x, q, normal, bary
+
+
+@wp.kernel(enable_backward=False)
+def keep_self_contacts_kernel(
+    vertex_pairs: wp.array[wp.int32],
+    tri_indices: wp.array2d[wp.int32],
+    edge_pairs: wp.array[wp.int32],
+    edge_indices: wp.array2d[wp.int32],
+    particle_position: wp.array[wp.vec3f],
+    band: wp.float32,
+    parallel_epsilon: wp.float32,
+    vertex_slots: wp.int32,
+    keep: wp.array[wp.int32],
+):
+    """Flag the detector slots that become rows: vertex-triangle slots first, then edge-edge."""
+    slot = wp.tid()
+    in_band = False
+    if slot < vertex_slots:
+        in_band, _v, _t, _x, _q, _n, _b = _self_vertex_triangle_record(
+            vertex_pairs, slot, tri_indices, particle_position, band
+        )
+    else:
+        in_band, _e0, _e1, _p, _q2, _u, _w, _n2 = _self_edge_edge_record(
+            edge_pairs, slot - vertex_slots, edge_indices, particle_position, band, parallel_epsilon
+        )
+    keep[slot] = wp.where(in_band, wp.int32(1), wp.int32(0))
+
+
+@wp.kernel(enable_backward=False)
+def advance_contact_count_kernel(
+    keep: wp.array[wp.int32],
+    keep_offsets: wp.array[wp.int32],
+    slot_count: wp.int32,
+    destination_count: wp.array[wp.int32],
+):
+    """Add the scanned number of kept slots once their rows are written."""
+    destination_count[0] = destination_count[0] + keep_offsets[slot_count - 1] + keep[slot_count - 1]
+
+
 @wp.kernel(enable_backward=False)
 def pack_self_vertex_triangle_kernel(
     collision_pairs: wp.array[wp.int32],
     tri_indices: wp.array2d[wp.int32],
     particle_position: wp.array[wp.vec3f],
+    keep_offsets: wp.array[wp.int32],
+    offset_base: wp.int32,
     contact_margin: wp.float32,
     contact_gap: wp.float32,
     shape_base: wp.int32,
@@ -215,34 +355,17 @@ def pack_self_vertex_triangle_kernel(
     destination_bary0: wp.array[wp.vec3f],
     destination_bary1: wp.array[wp.vec3f],
 ):
-    pair = wp.tid()
-    vertex = collision_pairs[2 * pair]
-    triangle = collision_pairs[2 * pair + 1]
-    if vertex < 0 or triangle < 0:
+    slot = wp.tid()
+    keep, vertex, triangle, x, q, normal, bary = _self_vertex_triangle_record(
+        collision_pairs, slot, tri_indices, particle_position, contact_margin + contact_gap
+    )
+    if not keep:
         return
     ta = tri_indices[triangle, 0]
     tb = tri_indices[triangle, 1]
     tc = tri_indices[triangle, 2]
-    x = particle_position[vertex]
-    a = particle_position[ta]
-    b = particle_position[tb]
-    c = particle_position[tc]
-    bary = triangle_closest_point_barycentric(a, b, c, x)
-    q = bary[0] * a + bary[1] * b + bary[2] * c
-    delta = q - x
-    distance = wp.length(delta)
-    if distance > contact_margin + contact_gap:
-        return
-    normal = wp.vec3f(0.0, 1.0, 0.0)
-    if distance > wp.float32(1.0e-8):
-        normal = delta / distance
-    else:
-        face_normal = wp.cross(b - a, c - a)
-        face_length = wp.length(face_normal)
-        if face_length > wp.float32(1.0e-8):
-            normal = face_normal / face_length
-
-    k = wp.atomic_add(destination_count, 0, 1)
+    # Rows follow detector slot order, so packing does not depend on thread timing.
+    k = destination_count[0] + keep_offsets[offset_base + slot]
     if k >= destination_capacity:
         return
     shape0 = shape_base + 2 * k
@@ -276,11 +399,50 @@ def pack_self_vertex_triangle_kernel(
     destination_shape_type[shape1] = wp.int32(GeoType.TRIANGLE)
 
 
+@wp.func
+def _self_edge_edge_record(
+    collision_pairs: wp.array[wp.int32],
+    slot: wp.int32,
+    edge_indices: wp.array2d[wp.int32],
+    particle_position: wp.array[wp.vec3f],
+    band: wp.float32,
+    parallel_epsilon: wp.float32,
+):
+    """Edge-edge self-contact of one detector slot: whether it is in the band,
+    the closest points, their edge parameters and the normal."""
+    edge0 = collision_pairs[2 * slot]
+    edge1 = collision_pairs[2 * slot + 1]
+    p = wp.vec3f(0.0)
+    q = wp.vec3f(0.0)
+    u = wp.float32(0.0)
+    v = wp.float32(0.0)
+    normal = wp.vec3f(0.0)
+    keep = False
+    if edge0 >= 0 and edge1 >= 0 and edge0 < edge1:
+        a0 = particle_position[edge_indices[edge0, 2]]
+        a1 = particle_position[edge_indices[edge0, 3]]
+        b0 = particle_position[edge_indices[edge1, 2]]
+        b1 = particle_position[edge_indices[edge1, 3]]
+        st = wp.closest_point_edge_edge(a0, a1, b0, b1, parallel_epsilon)
+        u = st[0]
+        v = st[1]
+        p = a0 + u * (a1 - a0)
+        q = b0 + v * (b1 - b0)
+        delta = q - p
+        distance = wp.length(delta)
+        keep = distance <= band and distance > wp.float32(1.0e-8)
+        if keep:
+            normal = delta / distance
+    return keep, edge0, edge1, p, q, u, v, normal
+
+
 @wp.kernel(enable_backward=False)
 def pack_self_edge_edge_kernel(
     collision_pairs: wp.array[wp.int32],
     edge_indices: wp.array2d[wp.int32],
     particle_position: wp.array[wp.vec3f],
+    keep_offsets: wp.array[wp.int32],
+    offset_base: wp.int32,
     contact_margin: wp.float32,
     contact_gap: wp.float32,
     parallel_epsilon: wp.float32,
@@ -305,31 +467,18 @@ def pack_self_edge_edge_kernel(
     destination_bary0: wp.array[wp.vec3f],
     destination_bary1: wp.array[wp.vec3f],
 ):
-    pair = wp.tid()
-    edge0 = collision_pairs[2 * pair]
-    edge1 = collision_pairs[2 * pair + 1]
-    if edge0 < 0 or edge1 < 0 or edge0 >= edge1:
+    slot = wp.tid()
+    keep, edge0, edge1, p, q, u, v, normal = _self_edge_edge_record(
+        collision_pairs, slot, edge_indices, particle_position, contact_margin + contact_gap, parallel_epsilon
+    )
+    if not keep:
         return
     a0i = edge_indices[edge0, 2]
     a1i = edge_indices[edge0, 3]
     b0i = edge_indices[edge1, 2]
     b1i = edge_indices[edge1, 3]
-    a0 = particle_position[a0i]
-    a1 = particle_position[a1i]
-    b0 = particle_position[b0i]
-    b1 = particle_position[b1i]
-    st = wp.closest_point_edge_edge(a0, a1, b0, b1, parallel_epsilon)
-    u = st[0]
-    v = st[1]
-    p = a0 + u * (a1 - a0)
-    q = b0 + v * (b1 - b0)
-    delta = q - p
-    distance = wp.length(delta)
-    if distance > contact_margin + contact_gap or distance <= wp.float32(1.0e-8):
-        return
-    normal = delta / distance
-
-    k = wp.atomic_add(destination_count, 0, 1)
+    # Rows follow detector slot order, so packing does not depend on thread timing.
+    k = destination_count[0] + keep_offsets[offset_base + slot]
     if k >= destination_capacity:
         return
     shape0 = shape_base + 2 * k

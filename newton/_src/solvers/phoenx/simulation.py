@@ -210,12 +210,19 @@ from newton._src.solvers.phoenx.mass_splitting.slot_cache import (
 )
 from newton._src.solvers.phoenx.materials import MaterialData
 from newton._src.solvers.phoenx.official_contacts import (
+    SOFT_ORDER_FEATURE,
+    SOFT_ORDER_FEATURE_HIGH,
+    SOFT_ORDER_FEATURE_LOW,
+    SOFT_ORDER_WITNESS,
+    advance_contact_count_kernel,
+    keep_self_contacts_kernel,
     override_soft_contact_column_friction_kernel,
     overwrite_contact_barycentric_kernel,
     pack_rigid_contact_prefix_kernel,
     pack_self_edge_edge_kernel,
     pack_self_vertex_triangle_kernel,
     pack_soft_contact_suffix_kernel,
+    soft_contact_order_keys_kernel,
 )
 from newton._src.solvers.phoenx.particle import ParticleContainer, particle_container_zeros
 from newton._src.solvers.phoenx.penetration_free import PhoenXPenetrationFree
@@ -2761,7 +2768,7 @@ class PhoenXWorld:
             vertex_capacity = int(model.particle_count) * int(detector.vertex_collision_buffer_pre_alloc)
             edge_capacity = int(model.edge_count) * int(detector.edge_collision_buffer_pre_alloc)
         # Two transient feature descriptors are needed for each soft-soft
-        # contact. Index them by canonical row so packing remains atomic and
+        # contact. Index them by canonical row so packing stays deterministic and
         # graph-safe without a second shape-id allocation pass.
         total_shapes = shape_count + soft_capacity + 2 * self.rigid_contact_max
         self._official_contact_model = model
@@ -2769,6 +2776,29 @@ class PhoenXWorld:
         self._official_soft_capacity = soft_capacity
         self._official_self_vertex_capacity = vertex_capacity
         self._official_self_edge_capacity = edge_capacity
+        # Deterministic packing: soft records are content-sorted, self-contact
+        # rows follow detector slots through an exclusive scan.
+        sort_count = max(1, soft_capacity)
+        self._soft_order_keys = wp.empty(2 * sort_count, dtype=wp.uint64, device=self.device)
+        self._soft_order = wp.empty(2 * sort_count, dtype=wp.int32, device=self.device)
+        self._self_keep = wp.zeros(max(1, vertex_capacity + edge_capacity), dtype=wp.int32, device=self.device)
+        self._self_keep_offsets = wp.zeros(max(1, vertex_capacity + edge_capacity), dtype=wp.int32, device=self.device)
+        # Pack (shape, p0, p1, p2) into one key when the bits allow; meshes and
+        # heightfields can emit several records per feature pair, which their
+        # rigid witness then orders.
+        particle_bits = max(1, (int(model.particle_count) + 1).bit_length())
+        feature_bits = max(1, shape_count.bit_length()) + 3 * particle_bits
+        if feature_bits <= 64:
+            passes = [(SOFT_ORDER_FEATURE, feature_bits)]
+        else:
+            passes = [(SOFT_ORDER_FEATURE_LOW, 2 * particle_bits), (SOFT_ORDER_FEATURE_HIGH, 64)]
+        heightfield_pairs = getattr(pipeline, "_soft_heightfield_face_pairs", None)
+        if getattr(pipeline, "_soft_mesh_contact_data", None) is not None or (
+            heightfield_pairs is not None and len(heightfield_pairs) > 0
+        ):
+            passes.insert(0, (SOFT_ORDER_WITNESS, 63))
+        self._soft_order_passes = passes
+        self._soft_order_particle_bits = particle_bits
         self._self_contact_refresh = detector is not None
         self._official_bary0 = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
         self._official_bary1 = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
@@ -2864,6 +2894,26 @@ class PhoenXWorld:
             ],
             device=self.device,
         )
+        sort_count = max(1, self._official_soft_capacity)
+        # A substep refresh repacks the step's soft records, whose order is already sorted.
+        passes = self._soft_order_passes if self._refresh_substep == 0 else []
+        for pass_index, (sort_pass, end_bit) in enumerate(passes):
+            wp.launch(
+                soft_contact_order_keys_kernel,
+                dim=sort_count,
+                inputs=[
+                    contacts.soft_contact_count,
+                    contacts.soft_contact_indices,
+                    contacts.soft_contact_shape,
+                    contacts.soft_contact_body_pos,
+                    wp.int32(sort_pass),
+                    wp.int32(1 if pass_index == 0 else 0),
+                    wp.int32(self._soft_order_particle_bits),
+                ],
+                outputs=[self._soft_order_keys, self._soft_order],
+                device=self.device,
+            )
+            wp.utils.radix_sort_pairs(self._soft_order_keys, self._soft_order, sort_count, end_bit=end_bit)
         wp.launch(
             pack_soft_contact_suffix_kernel,
             dim=max(1, self._official_soft_capacity),
@@ -2882,6 +2932,7 @@ class PhoenXWorld:
                 wp.int32(self.num_bodies),
                 wp.int32(self.rigid_contact_max),
                 refresh,
+                self._soft_order,
             ],
             outputs=[
                 normalized.rigid_contact_count,
@@ -2928,7 +2979,30 @@ class PhoenXWorld:
                 self._official_bary0,
                 self._official_bary1,
             ]
-            if self._official_self_vertex_capacity > 0:
+            margin = float(self._collision_pipeline.soft_self_contact_margin)
+            band = wp.float32(margin + float(self._collision_pipeline.soft_self_contact_gap))
+            vertex_slots = self._official_self_vertex_capacity
+            slot_count = vertex_slots + self._official_self_edge_capacity
+            parallel_epsilon = wp.float32(detector.edge_edge_parallel_epsilon)
+            if slot_count > 0:
+                wp.launch(
+                    keep_self_contacts_kernel,
+                    dim=slot_count,
+                    inputs=[
+                        self_data.vertex_colliding_triangles,
+                        model.tri_indices,
+                        self_data.edge_colliding_edges,
+                        model.edge_indices,
+                        self.particles.position,
+                        band,
+                        parallel_epsilon,
+                        wp.int32(vertex_slots),
+                    ],
+                    outputs=[self._self_keep],
+                    device=self.device,
+                )
+                wp.utils.array_scan(self._self_keep, self._self_keep_offsets, inclusive=False)
+            if vertex_slots > 0:
                 wp.launch(
                     pack_self_vertex_triangle_kernel,
                     dim=self._official_self_vertex_capacity,
@@ -2936,6 +3010,8 @@ class PhoenXWorld:
                         self_data.vertex_colliding_triangles,
                         model.tri_indices,
                         self.particles.position,
+                        self._self_keep_offsets,
+                        wp.int32(0),
                         wp.float32(self._collision_pipeline.soft_self_contact_margin),
                         wp.float32(self._collision_pipeline.soft_self_contact_gap),
                         wp.int32(shape_base),
@@ -2953,6 +3029,8 @@ class PhoenXWorld:
                         self_data.edge_colliding_edges,
                         model.edge_indices,
                         self.particles.position,
+                        self._self_keep_offsets,
+                        wp.int32(vertex_slots),
                         wp.float32(self._collision_pipeline.soft_self_contact_margin),
                         wp.float32(self._collision_pipeline.soft_self_contact_gap),
                         wp.float32(detector.edge_edge_parallel_epsilon),
@@ -2961,6 +3039,14 @@ class PhoenXWorld:
                         wp.int32(self.rigid_contact_max),
                     ],
                     outputs=common_outputs,
+                    device=self.device,
+                )
+            if slot_count > 0:
+                wp.launch(
+                    advance_contact_count_kernel,
+                    dim=1,
+                    inputs=[self._self_keep, self._self_keep_offsets, wp.int32(slot_count)],
+                    outputs=[normalized.rigid_contact_count],
                     device=self.device,
                 )
         return normalized
