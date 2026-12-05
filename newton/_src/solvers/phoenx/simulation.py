@@ -41,6 +41,7 @@ from newton._src.solvers.phoenx.body import (
     MOTION_KINEMATIC,
     BodyContainer,
 )
+from newton._src.solvers.phoenx.cloth_contact_response import ClothContactResponse
 from newton._src.solvers.phoenx.cloth_step import (
     cloth_init_triangle_rows_kernel,
     cloth_predict_kernel,
@@ -919,6 +920,9 @@ class PhoenXWorld:
         self._maximal_contact_schedule: MaximalContactRunSchedule | None = None
         self._direct_contact_response: DirectContactResponse | None = None
         self._direct_contact_schedule: DirectContactRunSchedule | None = None
+        # Cloth-rigid contacts solved through the cloth's response; see
+        # :meth:`enable_cloth_contact_response`.
+        self._cloth_contact_response: ClothContactResponse | None = None
         self._direct_tree_contacts = False
         #: Every dynamic body belongs to an exact tree and each world holds at most
         #: one tree: the trees own every contact, so the colored sweeps skip them.
@@ -2850,6 +2854,34 @@ class PhoenXWorld:
             device=self.device,
         )
 
+    def enable_cloth_contact_response(self, model: Model) -> None:
+        """Solve contacts between cloth and dynamic rigid bodies through the cloth's response.
+
+        A contact row on a cloth particle sees only that particle's mass, so a
+        heavy body pushes through light cloth before Gauss-Seidel moves enough
+        cloth. See :mod:`newton._src.solvers.phoenx.cloth_contact_response`.
+        Applies to single-world CUDA solves of cloth triangles without mass
+        splitting, temporal iterations, sleeping, or contact-owning articulation
+        solvers; other configurations keep the colour-sweep contacts.
+        """
+        if not self.device.is_cuda or self.num_cloth_triangles == 0 or self.max_contact_columns == 0:
+            return
+        if not isinstance(self._dispatcher, SingleWorldDispatcher) or self._dispatcher._island_schedule is not None:
+            return
+        if self.temporal_iterations or self._sleeping_enabled or self.mass_splitting_enabled:
+            return
+        if self._colored_contact_rows or self._colored_contact_headers:
+            return
+        if (
+            self._reduced_articulation is not None
+            or self._direct_contact_schedule is not None
+            or self._maximal_contact_schedule is not None
+        ):
+            return
+        if model.body_count == 0 or not np.any(model.body_inv_mass.numpy() > 0.0):
+            return
+        self._cloth_contact_response = ClothContactResponse(self, model.tri_indices.numpy())
+
     def _normalize_official_contacts(self, contacts: Contacts) -> Contacts:
         normalized = self._normalized_contacts
         model = self._official_contact_model
@@ -4186,6 +4218,8 @@ class PhoenXWorld:
                     cid_of_contact=self._cid_of_contact_cur,
                     device=self.device,
                 )
+        if self._cloth_contact_response is not None and self._ingest_scratch is not None:
+            self._cloth_contact_response.select()
         needs_island_joint_edges = self._island_builder is not None and self.num_joints > 0
         if self._partition_active_this_step or needs_island_joint_edges:
             self._rebuild_elements()

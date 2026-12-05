@@ -1812,6 +1812,7 @@ class SolverPhoenX(SolverBase):
             if pipeline is None:
                 raise RuntimeError("PhoenX deformable contacts require a CollisionPipeline")
             self.world.setup_official_deformable_contacts(model, pipeline)
+            self.world.enable_cloth_contact_response(model)
         self._collision_pipeline = getattr(model, "_collision_pipeline", None)
         if model.shape_count > 0:
             # Rolling cylinders keep their side contacts' witnesses on their axes; runtime

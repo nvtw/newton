@@ -52,6 +52,9 @@ class SingleWorldDispatcher:
             # Contact columns, joint ownership, and sleep states span the native substeps.
             if self._island_schedule is not None and w._current_substep_index == 0:
                 self._island_schedule.build(w)
+            cloth = w._cloth_contact_response
+            if cloth is not None:
+                cloth.begin_substep()
             if w._refresh_prepare_this_substep():
                 prepare_schedule = self._island_schedule if w.parallel_contact_prepare else None
                 if prepare_schedule is None:
@@ -64,6 +67,8 @@ class SingleWorldDispatcher:
                 )
             else:
                 w._run_cached_prepare_bookkeeping(idt)
+            if cloth is not None:
+                cloth.prepare(idt)
             if direct is not None and direct.enabled:
                 w._warm_start_owned_contacts()
                 # Project contact/limit warm starts before the first inequality
@@ -79,6 +84,8 @@ class SingleWorldDispatcher:
                 w._singleworld_head_plus_tail_sweep(
                     iterate_head, iterate_fused, idt, island_schedule=self._island_schedule, iteration=iteration
                 )
+                if cloth is not None:
+                    cloth.iterate(idt)
                 if direct is not None and direct.enabled:
                     w._project_direct_after_sweep(direct, iteration, idt)
                 w._temporal_close_sweep(iteration)
@@ -99,6 +106,8 @@ class SingleWorldDispatcher:
                 if self._island_schedule is None:
                     w._partitioner.begin_sweep()
                 w._singleworld_head_plus_tail_sweep(relax_head, relax_fused, idt, island_schedule=self._island_schedule)
+                if w._cloth_contact_response is not None:
+                    w._cloth_contact_response.iterate(idt, relax=True)
                 if direct is not None and direct.enabled:
                     direct.solve(use_bias=False)
                     direct.resolve_bounded_drives(idt, use_bias=False)

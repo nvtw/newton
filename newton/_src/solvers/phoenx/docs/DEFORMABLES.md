@@ -376,7 +376,7 @@ Observations only; no collision path was changed here.
   particles in one row. That row shares the colour graph with the
   triangle's elastic row.
 
-## Heavy loads on light cloth (open)
+## Heavy loads on light cloth
 
 A ball dropped onto a 1 m, 16 x 16 cloth of 1 kg with its border pinned
 (`tri_ke = tri_ka = 1e4`, 8 substeps x 8 iterations): 1 kg rests with
@@ -396,12 +396,87 @@ mass ratio of about 2400 between the ball and one cloth particle: each
 contact iteration transfers only a particle's worth of momentum, because
 the row sees the particle's mass, not the cloth's response at that point.
 Substeps help because the contact impulses are warm-started across them.
-The fix that keeps the row design is a contact response through the
-cloth's constrained mobility, as articulations already do for their
-contacts (`direct_contact_response.py`): factor the cloth rows once per
-substep and let contact rows on cloth particles use that Schur response.
-`test_cloth_heavy_load.py` (8.4 kg ball, 16 x 16 cloth) is the intended
-regression test; it is not committed while it fails.
+The time series (8.4 kg) shows how: the ball reaches the cloth at about
+1.4 m/s, the contacts deliver up to 1.3 times its weight, but penetration
+grows from 9 mm to 88 mm within six frames, and once the ball's centre
+is past the particles the normals flip.
+
+### Contact response through the cloth (`cloth_contact_response.py`)
+
+Contacts between cloth and a dynamic rigid body are solved through the
+cloth's constrained mobility, as the articulation contact solvers do with
+their mechanisms. The rows stay PGS rows; only their mobility changes.
+
+- **Ownership.** After ingest, every column with one cloth side and one
+  dynamic rigid side (no soft-contact spring) is a candidate and stays out
+  of the colour sweep's iterate and relax passes (`articulation_owner`);
+  the prepare sweep still prepares its geometry, bias and frame. Each
+  substep owns the candidates that can touch within the substep
+  (`gap <= 2 h |v| + 2 mm`) while 128 rows, 64 particles and 8 bodies
+  fit, and hands the others back to the sweep with their warm start.
+- **Response, once per substep.** The triangle rows are linearized at the
+  current positions. For each contacted particle DOF, block-Jacobi
+  preconditioned CG (one block per column, 32 iterations) solves the
+  constraint-space system `(J W J^T + alpha~) y = J W e`; the particles'
+  velocity response is `W (e - J^T y)`, which equals
+  `(M + J^T alpha~^-1 J)^-1 e`. Restricted to the contacted particles
+  this gives the contact-DOF mobility.
+- **Rows, each sweep.** One block runs a projected Gauss-Seidel pass over
+  the owned rows on the contact DOFs (contacted particles and bodies) in
+  shared memory: each row reads the DOF velocities, projects normal and
+  Coulomb friction impulses with the same soft coefficients as the sweep,
+  and updates the DOFs through the mobility. The bodies receive their
+  impulses directly.
+- **Applying the impulses to the cloth.** The triangle multipliers change
+  by `-h y p` and every particle moves by `W (h p + J^T d_lambda)`. The
+  triangle rows then see an unchanged residual, and the particles'
+  momentum changes by exactly the contact impulse however inexact `y` is.
+
+Measured on the scene above (8 substeps x 8 iterations, 2 s); penetration
+is the depth of the deepest particle inside the ball (ball radius plus
+particle radius), sampled every frame:
+
+| Ball | Penetration | Max edge strain |
+| --- | --- | --- |
+| 1 kg | 1.0 mm (12 mm without the response) | 5.2% |
+| 4 kg | 1.2 mm (falls through without) | 11.2% |
+| 8.4 kg | 2.3 mm (falls through without) | 17.1% |
+
+The ball bounces on the undamped membrane (`tri_kd = 0`), so the strain
+peaks at the bottom of each bounce; the 8.4 kg ball oscillates between
+z = -0.07 and +0.08 m.
+
+The CG response matches a dense solve to 1.5e-6 (6 x 6 cloth), and a
+ball thrown into a free cloth without gravity conserves momentum to
+3e-6 relative (`test_cloth_heavy_load.py`). Time per frame on the 16 x 16
+scene with a 1 kg ball, graph replay, two interleaved repeats: 1095,
+1088 ms without and 1019, 1013 ms with the response; this scene's frame
+is dominated by the per-substep self-contact refresh, not by the solve.
+
+Cost on a 64 x 64 cloth (4225 particles, 8192 triangles) with an 8.4 kg
+ball, 64 contacted particles and 92 owned rows: the response columns take
+52 ms per substep at 32 CG iterations (relative error 2.4e-3 against a
+sparse direct solve) and each sweep 0.62 ms, about 460 ms per frame on the
+braked laptop GPU. Too expensive for large cloth; see the region-limited
+response below.
+
+Tried and rejected:
+
+- **Primal response with exact momentum** (CG on
+  `(M + J^T alpha~^-1 J) u = e`, then `d_lambda = -alpha~^-1 J (h U p)` and
+  particles moved by `W (h p + J^T d_lambda)`): held the ball at 8
+  substeps, but the CG error is multiplied by `alpha~^-1`; with 1 substep
+  the cloth exploded. Solving for `y` in constraint space removes the
+  amplification.
+- **Gauss-Seidel on a dense Delassus matrix of the rows** (3 x 128 rows),
+  updated by rank-one corrections from global memory: about 5 us per row
+  on the braked laptop GPU. Working on the contact DOFs instead keeps every
+  row's work in shared memory.
+
+`test_cloth_heavy_load.py` uses 8 substeps. With 1 substep (h = 1/60 s)
+the 8.4 kg ball still falls through: the cloth itself stretches by
+170-280%, because 8 iterations cannot hold the stiff triangle rows at that
+step (see "Stiff materials are iteration-limited").
 
 ## Open items
 
