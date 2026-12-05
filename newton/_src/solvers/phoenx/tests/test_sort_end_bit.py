@@ -8,7 +8,11 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
-from newton._src.geometry.active_prefix_sort import active_prefix_sort_levels, radix_sort_active_prefix
+from newton._src.geometry.active_prefix_sort import (
+    active_prefix_sort_levels,
+    radix_sort_active_prefix,
+    radix_sort_active_prefix_group,
+)
 from newton._src.solvers.phoenx.graph_coloring.warm_start import warm_start_key_end_bit
 from newton._src.solvers.phoenx.helpers.scan_and_sort import sort_variable_length_int64
 
@@ -137,6 +141,59 @@ class TestSortEndBit(unittest.TestCase):
                 np.testing.assert_array_equal(keys.numpy()[:active], source[:active][order])
                 np.testing.assert_array_equal(values.numpy()[:active], order.astype(np.int32))
                 np.testing.assert_array_equal(keys.numpy()[active:capacity], sentinel)
+
+    def test_sort_group_matches_separate_sorts(self):
+        """A sort group orders each of its arrays as a stable sort does, under one branch choice."""
+        capacity = 1 << 18
+        device = "cuda:0"
+        rng = np.random.default_rng(13)
+        wide = rng.integers(0, 1 << 40, capacity, dtype=np.int64)
+        wide[::9] = wide[2]
+        narrow = rng.integers(0, 1 << 12, capacity, dtype=np.int64).astype(np.int32)
+        stages = []
+        group = []
+        for source, dtype, sentinel, end_bit in (
+            (wide, wp.int64, np.iinfo(np.int64).max, 41),
+            (narrow, wp.int32, np.iinfo(np.int32).max, 13),
+        ):
+            keys = wp.zeros(2 * capacity, dtype=dtype, device=device)
+            values = wp.zeros(2 * capacity, dtype=wp.int32, device=device)
+            staged = wp.zeros(capacity, dtype=dtype, device=device)
+            stages.append((source, sentinel, keys, values, staged))
+            group.append((keys, values, end_bit))
+        source_values = wp.array(np.arange(capacity, dtype=np.int32), dtype=wp.int32, device=device)
+        count = wp.zeros(1, dtype=wp.int32, device=device)
+        flags = wp.zeros(active_prefix_sort_levels(capacity), dtype=wp.int32, device=device)
+        depth = [0, 0]
+        capture_if = wp.capture_if
+
+        def nested(condition, **kwargs):
+            depth[0] += 1
+            depth[1] = max(depth)
+            capture_if(condition, **kwargs)
+            depth[0] -= 1
+
+        with mock.patch.object(wp, "capture_if", nested):
+            with wp.ScopedCapture(device=device) as capture:
+                for _, _, keys, values, staged in stages:
+                    wp.copy(keys, staged, count=capacity)
+                    wp.copy(values, source_values, count=capacity)
+                radix_sort_active_prefix_group(group, count, flags)
+        # One tree over the three prefix sizes and the ranked leaf serves both sorts.
+        self.assertEqual(depth[1], 2)
+        for active in (0, 700, 1025, 70000, capacity):
+            with self.subTest(active=active):
+                for source, sentinel, _, _, staged in stages:
+                    padded = source.copy()
+                    padded[active:] = sentinel
+                    staged.assign(padded)
+                count.fill_(active)
+                wp.capture_launch(capture.graph)
+                for source, sentinel, keys, values, _ in stages:
+                    order = np.argsort(source[:active], kind="stable")
+                    np.testing.assert_array_equal(keys.numpy()[:active], source[:active][order])
+                    np.testing.assert_array_equal(values.numpy()[:active], order.astype(np.int32))
+                    np.testing.assert_array_equal(keys.numpy()[active:capacity], sentinel)
 
     def test_active_prefix_sort_takes_one_branch_per_tree_level(self):
         """Ranking few keys is a leaf of the prefix-size tree, not a conditional in front of it."""

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import warp as wp
 
@@ -250,20 +250,39 @@ def radix_sort_active_prefix(
     that dispatch: only ``keys[:prefix]`` is sorted and needs the sentinel behind the
     active entries.
     """
-    count = keys.shape[0] // 2
+    radix_sort_active_prefix_group(((keys, values, end_bit),), active_length, flags, prefix=prefix)
+
+
+def radix_sort_active_prefix_group(
+    sorts: Sequence[tuple[wp.array, wp.array[int], int | None]],
+    active_length: wp.array[int],
+    flags: wp.array[wp.int32],
+    prefix: int | None = None,
+) -> None:
+    """Sort several ``(keys, values, end_bit)`` arrays of one active length as :func:`radix_sort_active_prefix` does.
+
+    All key arrays must have the same length. The size is chosen once for all of them, so
+    a captured graph descends one search tree instead of one per sort.
+    """
+    count = sorts[0][0].shape[0] // 2
+    if any(keys.shape[0] // 2 != count for keys, _, _ in sorts):
+        raise ValueError("all key arrays of a sort group must have the same length")
+    device = sorts[0][0].device
 
     def rank() -> None:
-        wide = keys.dtype == wp.int64
-        for kernel in (
-            _rank_sort_scatter_kernel if wide else _rank_sort_scatter_int_kernel,
-            _rank_sort_gather_kernel if wide else _rank_sort_gather_int_kernel,
-        ):
-            wp.launch(kernel, dim=_RANK_SORT_MAX_ITEMS, inputs=[keys, values, active_length, count], device=keys.device)
+        for keys, values, _ in sorts:
+            wide = keys.dtype == wp.int64
+            for kernel in (
+                _rank_sort_scatter_kernel if wide else _rank_sort_scatter_int_kernel,
+                _rank_sort_gather_kernel if wide else _rank_sort_gather_int_kernel,
+            ):
+                wp.launch(kernel, dim=_RANK_SORT_MAX_ITEMS, inputs=[keys, values, active_length, count], device=device)
 
     def radix(size: int) -> None:
-        radix_sort_prefix(keys, values, size, end_bit)
+        for keys, values, end_bit in sorts:
+            radix_sort_prefix(keys, values, size, end_bit)
 
-    ranked = keys.device.is_cuda and count > _RANK_SORT_MAX_ITEMS
+    ranked = device.is_cuda and count > _RANK_SORT_MAX_ITEMS
     if prefix is None:
         # Ranking is one more leaf of the search tree over the prefix sizes.
         dispatch_active_prefix(
@@ -279,7 +298,7 @@ def radix_sort_active_prefix(
             dim=1,
             inputs=[active_length, prefix, 1, _RANK_SORT_MAX_ITEMS],
             outputs=[few],
-            device=keys.device,
+            device=device,
         )
         wp.capture_if(few, on_true=lambda: radix(prefix), on_false=rank)
 
@@ -289,5 +308,6 @@ __all__ = [
     "active_prefix_sort_levels",
     "dispatch_active_prefix",
     "radix_sort_active_prefix",
+    "radix_sort_active_prefix_group",
     "radix_sort_prefix",
 ]

@@ -17,7 +17,11 @@ Usage::
 import numpy as np
 import warp as wp
 
-from newton._src.geometry.active_prefix_sort import active_prefix_sort_levels, radix_sort_active_prefix
+from newton._src.geometry.active_prefix_sort import (
+    active_prefix_sort_levels,
+    radix_sort_active_prefix,
+    radix_sort_active_prefix_group,
+)
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
     ContactColumnContainer,
     contact_get_contact_count,
@@ -1172,24 +1176,17 @@ class IncrementalContactPartitioner:
             ],
             device=self._overflow_flag.device,
         )
-        self._sort_csr_by_body_locality()
+        # The warm-start pairs sort with the locality keys: one choice of the
+        # active prefix serves both.
+        self._sort_csr_by_body_locality(with_warm_start_pairs=self.enable_warm_start)
         # Persist this build's coloring into the warm-start cache for
         # the next frame. Reuses radix-sort + boundary-scan pipeline
         # similar to mass_splitting's build_interaction_graph.
         if self.enable_warm_start:
-            self._persist_warm_start_cache()
+            self._persist_warm_start_cache(pairs_sorted=True)
 
-    def _persist_warm_start_cache(self) -> None:
-        """Compact ``(body_pair_key, colour)`` pairs into
-        :attr:`_warm_start_cache` for the next frame.
-
-        Pipeline: emit per coloured element (inactive tails get
-        ``INT64_MAX`` keys) -> radix sort by key -> mark first
-        occurrence of each unique key -> exclusive scan -> compact
-        boundary entries into the cache (atomic-max sets
-        ``num_entries``).
-        """
-        # Step 1: emit pairs.
+    def _emit_warm_start_pairs(self) -> None:
+        """Key every coloured element by its body pair; inactive tails get ``INT64_MAX``."""
         wp.launch(
             warm_start_emit_pairs_kernel,
             dim=self.max_num_interactions,
@@ -1203,15 +1200,30 @@ class IncrementalContactPartitioner:
             ],
             device=self._overflow_flag.device,
         )
-        # Step 2: radix sort of the active prefix; the tail already holds
-        # the sentinel. The sort needs 2*N buffers (ping-pong).
-        radix_sort_active_prefix(
-            self._ws_pair_keys,
-            self._ws_pair_values,
-            self._num_elements,
-            self._locality_prefix_flags,
-            end_bit=self._ws_sort_end_bit,
-        )
+
+    def _persist_warm_start_cache(self, pairs_sorted: bool = False) -> None:
+        """Compact ``(body_pair_key, colour)`` pairs into
+        :attr:`_warm_start_cache` for the next frame.
+
+        Pipeline: emit per coloured element (inactive tails get
+        ``INT64_MAX`` keys) -> radix sort by key -> mark first
+        occurrence of each unique key -> exclusive scan -> compact
+        boundary entries into the cache (atomic-max sets
+        ``num_entries``). ``pairs_sorted`` skips the first two steps,
+        which :meth:`_sort_csr_by_body_locality` then ran.
+        """
+        if not pairs_sorted:
+            # Step 1: emit pairs.
+            self._emit_warm_start_pairs()
+            # Step 2: radix sort of the active prefix; the tail already holds
+            # the sentinel. The sort needs 2*N buffers (ping-pong).
+            radix_sort_active_prefix(
+                self._ws_pair_keys,
+                self._ws_pair_values,
+                self._num_elements,
+                self._locality_prefix_flags,
+                end_bit=self._ws_sort_end_bit,
+            )
         # Step 3: mark boundaries.
         wp.launch(
             warm_start_mark_boundaries_kernel,
@@ -1249,9 +1261,12 @@ class IncrementalContactPartitioner:
             device=self._overflow_flag.device,
         )
 
-    def _sort_csr_by_body_locality(self) -> None:
+    def _sort_csr_by_body_locality(self, with_warm_start_pairs: bool = False) -> None:
         """Sort each colour slice of ``element_ids_by_color`` for iterate
         locality.
+
+        ``with_warm_start_pairs`` also emits and sorts the warm-start
+        pairs of :meth:`_persist_warm_start_cache` in the same sort group.
 
         Regular colours use ``(colour, family, body_min, eid)`` so rows
         with the same dispatch path run together while retaining body
@@ -1288,13 +1303,11 @@ class IncrementalContactPartitioner:
             inputs=locality_inputs,
             device=self._overflow_flag.device,
         )
-        radix_sort_active_prefix(
-            self._locality_keys,
-            self._locality_values,
-            self._num_elements,
-            self._locality_prefix_flags,
-            end_bit=end_bit,
-        )
+        sorts = [(self._locality_keys, self._locality_values, end_bit)]
+        if with_warm_start_pairs:
+            self._emit_warm_start_pairs()
+            sorts.append((self._ws_pair_keys, self._ws_pair_values, self._ws_sort_end_bit))
+        radix_sort_active_prefix_group(sorts, self._num_elements, self._locality_prefix_flags)
         wp.launch(
             _locality_writeback_kernel,
             dim=n,

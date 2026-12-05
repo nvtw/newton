@@ -1,0 +1,1 @@
+Speed up PhoenX contact colouring: the body-locality and warm-start sorts share one choice of the active prefix in captured graphs, and the body-pair contact sort no longer masks a tail its key pass already filled; results are unchanged.

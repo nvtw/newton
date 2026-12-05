@@ -1215,6 +1215,9 @@ def ingest_contacts(
                     prefix_flags=scratch.sort_prefix_flags
                     if sort_device.is_cuda and sort_device.is_capturing
                     else None,
+                    # The key kernel wrote the sentinel behind the contacts in use when it
+                    # covered the whole buffer.
+                    tail_masked=rigid_contact_max == scratch.rigid_contact_max,
                 )
             # Build the inverse permutation for the warm-start gather to
             # translate prev-frame Newton-order match indices into
