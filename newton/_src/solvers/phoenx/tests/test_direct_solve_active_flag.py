@@ -74,6 +74,19 @@ class TestDirectSolveActiveFlag(unittest.TestCase):
                     # The last unbiased solve of resting mechanisms has no work.
                     self.assertEqual(int(system.solve_active.numpy()[0]), 0)
 
+    def test_biased_solve_marks_sweep_dirty(self) -> None:
+        """A captured biased solve flags its velocity change for idle sweeps; a quiet unbiased one does not."""
+        _, _, solver = _simulate(0.0, gated=True, steps=1)
+        system = solver._direct_equality_system
+        self.assertIsNone(system._fused_projection)
+        for use_bias, expected in ((True, 1), (False, 0)):
+            with self.subTest(use_bias=use_bias):
+                with wp.ScopedCapture(device=system.model.device) as capture:
+                    system.sweep_dirty.zero_()
+                    system.solve(use_bias=use_bias)
+                wp.capture_launch(capture.graph)
+                self.assertEqual(int(system.sweep_dirty.numpy()[0]), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

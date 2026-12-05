@@ -1454,6 +1454,9 @@ def _build_direct_equality_rhs_kernel(
     gate: wp.array[wp.int32],
 ):
     row = wp.tid()
+    if use_bias and row == wp.int32(0):
+        # A biased solve always changes velocities.
+        sweep_dirty[0] = wp.int32(1)
     if gate[0] == wp.int32(0):
         # Nothing changed since the previous right-hand side, which was negligible.
         return
@@ -3663,9 +3666,8 @@ class DirectEqualitySystem:
             return
         if average_copies and (copy_state is None or not self.fuses_copy_average):
             raise ValueError("average_copies requires copy_state and a fused projection over all dynamic bodies")
-        if self._fused_projection is not None or use_bias:
-            self.sweep_dirty.fill_(1)
         if self._fused_projection is not None:
+            self.sweep_dirty.fill_(1)
             # Each subgroup decides whether its own unbiased correction is
             # negligible, so no global activity flag or conditional node is needed.
             solver = self.solver
