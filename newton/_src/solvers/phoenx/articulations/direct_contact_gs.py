@@ -77,7 +77,12 @@ def _build_direct_contact_candidates_kernel(
     column = wp.tid()
     if reset_owner:
         columns.articulation_owner[column] = wp.int32(-1)
-    if column >= num_columns[0] or columns.articulation_owner[column] >= wp.int32(0):
+    if column >= num_columns[0]:
+        return
+    # The island pass reads the rows of the columns in use; their padding stays -1.
+    interactions[column, 0] = wp.int32(-1)
+    interactions[column, 1] = wp.int32(-1)
+    if columns.articulation_owner[column] >= wp.int32(0):
         return
     body0 = contact_get_body1(columns, column)
     body1 = contact_get_body2(columns, column)
@@ -595,12 +600,18 @@ def _build_direct_contact_endpoint_keys_kernel(
     entries: wp.array[wp.int32],
     entry_count: wp.array[wp.int32],
 ):
-    """Key every manifold endpoint by the basis slot or free body it loads."""
+    """Key every manifold endpoint by the basis slot or free body it loads.
+
+    One thread per scheduled manifold; the threads past the schedule fill the
+    sort's tail with the sentinel.
+    """
     scheduled = wp.tid()
     total = section_end[section_end.shape[0] - 1]
     if scheduled == 0:
         entry_count[0] = wp.int32(2) * total
     if scheduled >= total:
+        keys[wp.int32(2) * scheduled] = wp.int64(_INT64_MAX)
+        keys[wp.int32(2) * scheduled + wp.int32(1)] = wp.int64(_INT64_MAX)
         return
     record = records[scheduled]
     for endpoint in range(2):
@@ -1063,6 +1074,7 @@ class DirectContactRunSchedule:
         self.columns = wp.empty(2 * self.capacity, dtype=wp.int32, device=device)
         mechanism_count = len(response.active_mechanisms)
         self.section_end = wp.zeros(mechanism_count, dtype=wp.int32, device=device)
+        # Mechanism pairs in the first two entries; the island pass reads eight.
         self.interactions = wp.full((self.capacity, 8), -1, dtype=wp.int32, device=device)
         self.num_mechanisms = wp.array([mechanism_count], dtype=wp.int32, device=device)
         self.islands = UnionFindIslandBuilder(mechanism_count, device=device)
@@ -1211,7 +1223,6 @@ class DirectContactRunSchedule:
         self.response.column_mechanism0.fill_(-1)
         self.response.column_mechanism1.fill_(-1)
         self.response.reset_rhs_tasks()
-        self.interactions.fill_(-1)
         wp.launch(
             _build_direct_contact_candidates_kernel,
             dim=self.capacity,
@@ -1293,6 +1304,7 @@ class DirectContactRunSchedule:
             self.endpoint_entries,
             self.endpoint_count,
             end_bit=(self.basis_wrench.shape[0] + self.response.direct.bodies.position.shape[0]).bit_length(),
+            tail_masked=True,
         )
         wp.launch(
             _fill_direct_contact_rhs_tasks_kernel,

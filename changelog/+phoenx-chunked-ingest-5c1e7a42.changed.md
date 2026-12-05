@@ -1,0 +1,1 @@
+Speed up PhoenX contact ingest with ``contact_chunk_size``: columns are split into chunks while they are packed instead of being copied aside and split afterwards, the contact history maps copy only the previous pass's contacts, and the direct-contact schedule no longer refills its whole interaction table; results are unchanged.

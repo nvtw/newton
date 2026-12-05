@@ -98,11 +98,6 @@ from newton._src.solvers.phoenx.constraints.constraint_soft_tetrahedron import (
     SOFT_TET_DWORDS,
     soft_tet_init_rows_kernel,
 )
-from newton._src.solvers.phoenx.constraints.contact_chunks import (
-    ContactChunkScratch,
-    restamp_contact_chunk_owners,
-    split_contact_columns,
-)
 from newton._src.solvers.phoenx.constraints.contact_container import (
     CC_DERIVED_DWORDS_PER_CONTACT,
     CC_DWORDS_PER_CONTACT,
@@ -119,6 +114,7 @@ from newton._src.solvers.phoenx.constraints.contact_ingest import (
     IngestScratch,
     gather_contact_warmstart,
     ingest_contacts,
+    keep_contact_history_maps,
     stamp_forward_contact_map,
 )
 from newton._src.solvers.phoenx.constraints.contact_patch_friction import (
@@ -1449,12 +1445,6 @@ class PhoenXWorld:
             self._reuse_contact_indices = wp.zeros(1, dtype=wp.int32, device=self.device)
             self._cc_valid_count = wp.zeros(1, dtype=wp.int32, device=self.device)
             self._enable_body_pair_grouping = False
-
-        self._contact_chunk_scratch = (
-            ContactChunkScratch(self.max_contact_columns, self._contact_cols, self.device)
-            if self.contact_chunk_size and self.max_contact_columns > 0
-            else None
-        )
 
         self._shape_contact_compliance = None
         self._contact_views: ContactViews | None = None
@@ -4254,18 +4244,14 @@ class PhoenXWorld:
                 self._ingest_scratch.num_contact_columns,
                 device=self.device,
             )
-        wp.copy(self._cc_valid_count, contacts.rigid_contact_count, count=1)
-        wp.copy(
-            self._cid_of_contact_prev,
+        keep_contact_history_maps(
+            self._ingest_scratch,
+            self._cc_valid_count,
             self._cid_of_contact_cur,
-            count=int(self.rigid_contact_max),
+            self._cid_of_contact_prev,
+            device=self.device,
         )
-        if self._enable_body_pair_grouping and self._ingest_scratch.inv_sort_perm is not None:
-            wp.copy(
-                self._ingest_scratch.prev_inv_sort_perm,
-                self._ingest_scratch.inv_sort_perm,
-                count=int(self.rigid_contact_max),
-            )
+        wp.copy(self._cc_valid_count, contacts.rigid_contact_count, count=1)
 
         ingest_contacts(
             contacts=contacts,
@@ -4285,20 +4271,8 @@ class PhoenXWorld:
             num_active_constraints=self._num_active_constraints,
             active_constraint_base=self._contact_offset,
             shape_no_response=self.shape_no_response,
+            chunk_size=self.contact_chunk_size,
         )
-
-        if self._contact_chunk_scratch is not None:
-            split_contact_columns(
-                self._contact_chunk_scratch,
-                self._contact_cols,
-                self._ingest_scratch.num_contact_columns,
-                self._ingest_scratch.pair_source_idx,
-                self.contact_chunk_size,
-                self._contact_offset,
-                self._cid_of_contact_cur,
-                self._num_active_constraints,
-                device=self.device,
-            )
 
         # Compound grouping: views point at PhoenX's sorted scratch.
         # Otherwise: views point at Newton's narrow-phase arrays directly.
@@ -4384,7 +4358,7 @@ class PhoenXWorld:
             cid_of_contact=self._cid_of_contact_cur,
             cc=self._contact_container,
             device=self.device,
-            direct_shape_pair_runs=not self._enable_body_pair_grouping,
+            cid_map_stamped=not self._enable_body_pair_grouping or self.contact_chunk_size > 0,
             reduction_overflow=(
                 source_contacts._reduction_overflow
                 if getattr(source_contacts, "_reduction_overflow", None) is not None
@@ -4470,14 +4444,6 @@ class PhoenXWorld:
                     device=self.device,
                 )
 
-        if self._contact_chunk_scratch is not None:
-            restamp_contact_chunk_owners(
-                self._contact_cols,
-                self._ingest_scratch.num_contact_columns,
-                self._contact_offset,
-                self._cid_of_contact_cur,
-                device=self.device,
-            )
         if self._temporal_contact_state is not None:
             # Cached contact matching must not rewarm a temporal collision step.
             # Retain these multipliers through every substep until the next ingest.
@@ -5207,14 +5173,8 @@ class PhoenXWorld:
         )
         enabled = bool(np.any(coefficients > 0.0))
         count = columns.data.shape[1] if enabled else 0
-        containers = [columns]
-        scratch = getattr(self, "_contact_chunk_scratch", None)
-        if scratch is not None:
-            containers.append(scratch.source)
-        for container in containers:
-            size = container.data.shape[1] if enabled else 0
-            container.angular_friction = wp.zeros(size, dtype=wp.vec2f, device=self.device)
-            container.angular_impulse = wp.zeros(size, dtype=wp.vec3f, device=self.device)
+        columns.angular_friction = wp.zeros(count, dtype=wp.vec2f, device=self.device)
+        columns.angular_impulse = wp.zeros(count, dtype=wp.vec3f, device=self.device)
         columns.shape_angular_friction = (
             wp.array(coefficients, dtype=wp.vec2f, device=self.device)
             if count

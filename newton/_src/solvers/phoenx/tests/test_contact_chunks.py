@@ -10,17 +10,11 @@ import warp as wp
 import newton
 from newton._src.solvers.phoenx.constraints.constraint_contact import (
     ContactColumnContainer,
-    contact_column_container_zeros,
     contact_get_body1,
     contact_get_body2,
     contact_get_contact_count,
     contact_get_contact_first,
-    contact_set_body1,
-    contact_set_body2,
-    contact_set_contact_count,
-    contact_set_contact_first,
 )
-from newton._src.solvers.phoenx.constraints.contact_chunks import ContactChunkScratch, split_contact_columns
 from newton._src.solvers.phoenx.tests.test_contact_coupling import _total_momentum
 
 
@@ -46,16 +40,6 @@ def _read_ranges(cols: ContactColumnContainer, active: wp.array[wp.int32], range
 
 
 @wp.kernel
-def _seed_ranges(cols: ContactColumnContainer, ranges: wp.array2d[wp.int32]):
-    i = wp.tid()
-    contact_set_contact_first(cols, i, ranges[i, 0])
-    contact_set_contact_count(cols, i, ranges[i, 1])
-    contact_set_body1(cols, i, 2 * i)
-    contact_set_body2(cols, i, 2 * i + 1)
-    cols.articulation_owner[i] = i
-
-
-@wp.kernel
 def _read_endpoints(cols: ContactColumnContainer, active: wp.array[wp.int32], endpoints: wp.array2d[wp.int32]):
     i = wp.tid()
     if i < active[0]:
@@ -64,42 +48,63 @@ def _read_endpoints(cols: ContactColumnContainer, active: wp.array[wp.int32], en
 
 
 class TestContactChunks(unittest.TestCase):
-    def test_multiple_pairs_and_recycled_ranges(self):
-        """Retain pair metadata and exact point ownership while columns shrink."""
-        device = "cpu"
-        capacity = 32
-        target = contact_column_container_zeros(capacity, device=device)
-        scratch = ContactChunkScratch(capacity, target, device)
-        target_pair = wp.array([4, 8, 2] + [0] * 29, dtype=wp.int32, device=device)
-        active = wp.array([3], dtype=wp.int32, device=device)
-        cid = wp.full(capacity, -1, dtype=wp.int32, device=device)
-        total_active = wp.zeros(1, dtype=wp.int32, device=device)
-        for ranges, expected_starts, expected_counts, expected_pairs in (
-            ([[0, 13], [13, 2], [15, 8]], [0, 6, 12, 13, 15, 21], [6, 6, 1, 2, 6, 2], [4, 4, 4, 8, 2, 2]),
-            ([[0, 3]], [0], [3], [4]),
-        ):
-            active.assign([len(ranges)])
-            initial = wp.array(ranges, dtype=wp.int32, device=device)
-            wp.launch(_seed_ranges, len(ranges), [target, initial], device=device)
-            split_contact_columns(scratch, target, active, target_pair, 6, 7, cid, total_active, device=device)
-            actual = wp.zeros((capacity, 2), dtype=wp.int32, device=device)
-            wp.launch(_read_ranges, capacity, [target, active, actual], device=device)
-            size = len(expected_starts)
-            self.assertEqual(int(active.numpy()[0]), size)
-            self.assertEqual(int(total_active.numpy()[0]), size + 7)
-            np.testing.assert_array_equal(actual.numpy()[:size, 0], expected_starts)
-            np.testing.assert_array_equal(actual.numpy()[:size, 1], expected_counts)
-            np.testing.assert_array_equal(target_pair.numpy()[:size], expected_pairs)
-            endpoint_map = {4: (0, 1), 8: (2, 3), 2: (4, 5)}
-            endpoints = wp.zeros((capacity, 2), dtype=wp.int32, device=device)
-            wp.launch(_read_endpoints, capacity, [target, active, endpoints], device=device)
-            np.testing.assert_array_equal(endpoints.numpy()[:size], [endpoint_map[pair] for pair in expected_pairs])
-            np.testing.assert_array_equal(
-                target.articulation_owner.numpy()[:size], [endpoint_map[pair][0] // 2 for pair in expected_pairs]
-            )
-
-            expected_cid = np.repeat(np.arange(size) + 7, expected_counts)
-            np.testing.assert_array_equal(cid.numpy()[: len(expected_cid)], expected_cid)
+    def test_uneven_chunks_in_both_ingest_paths(self):
+        """Body-pair and shape-pair ingest split one manifold into point-ordered chunks."""
+        for grouped in (True, False):
+            with self.subTest(grouped=grouped):
+                builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+                cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=0.001)
+                for x in (0.0, 1.0000001):
+                    body = builder.add_body(
+                        mass=1.0,
+                        inertia=wp.mat33(0.2, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.2),
+                        xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+                    )
+                    builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.5, cfg=cfg)
+                    if grouped:
+                        # A second shape per body selects body-pair grouping.
+                        builder.add_shape_sphere(
+                            body, radius=0.01, xform=wp.transform(wp.vec3(0.0, 10.0, 0.0), wp.quat_identity()), cfg=cfg
+                        )
+                model = builder.finalize(device="cuda:0")
+                state = model.state()
+                pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="sticky")
+                contacts = pipeline.contacts()
+                solver = newton.solvers.SolverPhoenX(
+                    model,
+                    collision_pipeline=pipeline,
+                    contact_chunk_size=3,
+                    step_layout="single_world" if grouped else "multi_world",
+                    substeps=1,
+                    solver_iterations=1,
+                    velocity_iterations=0,
+                )
+                world = solver.world
+                self.assertEqual(world._enable_body_pair_grouping, grouped)
+                pipeline.collide(state, contacts)
+                solver.step(state, state, model.control(), contacts, 1e-4)
+                with wp.ScopedCapture() as capture:
+                    solver.step(state, state, model.control(), contacts, 1e-4)
+                wp.capture_launch(capture.graph)
+                points = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreaterEqual(points, 4)
+                expected_counts = [3] * (points // 3) + ([points % 3] if points % 3 else [])
+                active = int(world._ingest_scratch.num_contact_columns.numpy()[0])
+                self.assertEqual(active, len(expected_counts))
+                ranges = wp.zeros((world.max_contact_columns, 2), dtype=wp.int32, device=model.device)
+                wp.launch(
+                    _read_ranges,
+                    world.max_contact_columns,
+                    [world._contact_cols, world._ingest_scratch.num_contact_columns, ranges],
+                    device=model.device,
+                )
+                np.testing.assert_array_equal(ranges.numpy()[:active, 0], np.arange(0, points, 3))
+                np.testing.assert_array_equal(ranges.numpy()[:active, 1], expected_counts)
+                np.testing.assert_array_equal(
+                    world._cid_of_contact_cur.numpy()[:points],
+                    np.repeat(np.arange(active), expected_counts) + world._contact_offset,
+                )
+                self.assertTrue(np.isfinite(state.body_q.numpy()).all())
 
     def test_disabled_and_empty_contact_scratch(self):
         """Opt-in empty scenes allocate no scratch and accept absent contacts."""
@@ -108,7 +113,6 @@ class TestContactChunks(unittest.TestCase):
         model = builder.finalize(device="cpu")
         for chunk_size in (0, 6):
             solver = newton.solvers.SolverPhoenX(model, contact_chunk_size=chunk_size, step_layout="single_world")
-            self.assertIsNone(solver.world._contact_chunk_scratch)
             solver.world._ingest_and_warmstart_contacts(None, None)
             self.assertEqual(int(solver.world._num_active_constraints.numpy()[0]), solver.world._contact_offset)
         for invalid in (-1, True, 1.5, "6"):

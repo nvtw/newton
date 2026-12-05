@@ -73,6 +73,7 @@ __all__ = [
     "IngestScratch",
     "gather_contact_warmstart",
     "ingest_contacts",
+    "keep_contact_history_maps",
     "stamp_forward_contact_map",
 ]
 
@@ -142,7 +143,7 @@ class IngestScratch:
         self.pair_count = wp.zeros(n_pairs_max, dtype=wp.int32, device=device)
         self.pair_shape_a = wp.zeros(n_pairs_max, dtype=wp.int32, device=device)
         self.pair_shape_b = wp.zeros(n_pairs_max, dtype=wp.int32, device=device)
-        # 0/1 per pair: filtered pairs emit zero columns, others emit one.
+        # Columns per pair: zero for filtered pairs, otherwise one or one per chunk.
         self.pair_columns = wp.zeros(n_pairs_max, dtype=wp.int32, device=device)
         self.pair_col_offset = wp.zeros(n_pairs_max, dtype=wp.int32, device=device)
 
@@ -527,6 +528,14 @@ def _body_pair_boundary_kernel(
 
 
 @wp.func
+def _pair_column_count(count: wp.int32, chunk_size: wp.int32) -> wp.int32:
+    """Columns of a responding pair: one, or one per ``chunk_size`` contacts."""
+    if chunk_size <= wp.int32(0):
+        return wp.int32(1)
+    return (count + chunk_size - wp.int32(1)) // chunk_size
+
+
+@wp.func
 def _no_response(shape_no_response: wp.array[wp.int32], shape_a: wp.int32, shape_b: wp.int32) -> wp.bool:
     """Whether either shape only reports overlaps (tracking volumes); empty mask means none."""
     if shape_no_response.shape[0] == 0:
@@ -579,17 +588,23 @@ def _materialize_valid_shape_pair_runs_kernel(
     pair_id: wp.array[wp.int32],
     max_columns: wp.int32,
     cid_base: wp.int32,
+    chunk_size: wp.int32,
     pair_first: wp.array[wp.int32],
     pair_count: wp.array[wp.int32],
     pair_shape_a: wp.array[wp.int32],
     pair_shape_b: wp.array[wp.int32],
+    pair_columns: wp.array[wp.int32],
     pair_source_idx: wp.array[wp.int32],
     cid_of_contact: wp.array[wp.int32],
     num_pairs: wp.array[wp.int32],
     num_contact_columns: wp.array[wp.int32],
     num_active_constraints: wp.array[wp.int32],
 ):
-    """Materialize compact run metadata directly from the valid-boundary scan."""
+    """Materialize compact run metadata directly from the valid-boundary scan.
+
+    With ``chunk_size`` the runs only count their chunks; the pair index and
+    column pack then place and stamp the columns.
+    """
     first = wp.tid()
     count = _clamp_contact_count(rigid_contact_count, rigid_contact_shape0.shape[0])
     if first == wp.int32(0):
@@ -613,6 +628,9 @@ def _materialize_valid_shape_pair_runs_kernel(
     pair_count[column] = end - first
     pair_shape_a[column] = shape_a
     pair_shape_b[column] = shape_b
+    if chunk_size > wp.int32(0):
+        pair_columns[column] = _pair_column_count(end - first, chunk_size)
+        return
     pair_source_idx[column] = column
     cid = cid_base + column
     for contact in range(first, end):
@@ -682,13 +700,14 @@ def _pair_counts_and_columns_kernel(
     pair_shape_b: wp.array[wp.int32],
     shape_filter_id: wp.array[wp.int32],
     shape_no_response: wp.array[wp.int32],
+    chunk_size: wp.int32,
     # out
     pair_count: wp.array[wp.int32],
     pair_columns: wp.array[wp.int32],
 ):
     """Per-pair: derive ``pair_count`` from adjacent ``pair_first`` and
-    emit ``pair_columns = 1`` iff the pair is not self-contact /
-    body-pair-filtered.
+    emit ``pair_columns`` iff the pair is not self-contact /
+    body-pair-filtered: one column, or one per ``chunk_size`` contacts.
 
     ``shape_filter_id[s]`` is the per-shape "filter group" -- shapes
     sharing the same id collide as one body for the self-collision
@@ -719,13 +738,13 @@ def _pair_counts_and_columns_kernel(
         nxt = _clamp_contact_count(rigid_contact_count, rigid_contact_max)
     pair_count[tid] = nxt - cur
 
-    # pair_columns: 1 iff the pair responds and joins distinct filter groups.
+    # pair_columns: nonzero iff the pair responds and joins distinct filter groups.
     sa = pair_shape_a[tid]
     sb = pair_shape_b[tid]
-    if _no_response(shape_no_response, sa, sb):
+    if _no_response(shape_no_response, sa, sb) or shape_filter_id[sa] == shape_filter_id[sb]:
         pair_columns[tid] = wp.int32(0)
         return
-    pair_columns[tid] = wp.int32(shape_filter_id[sa] != shape_filter_id[sb])
+    pair_columns[tid] = _pair_column_count(nxt - cur, chunk_size)
 
 
 # ---------------------------------------------------------------------------
@@ -761,11 +780,9 @@ def _pair_source_idx_kernel(
 
     if tid >= n:
         return
-    if pair_columns[tid] == 0:
-        return
     o = pair_col_offset[tid]
-    if o < max_columns:
-        pair_source_idx[o] = tid
+    for column in range(o, wp.min(o + pair_columns[tid], max_columns)):
+        pair_source_idx[column] = tid
 
 
 # ---------------------------------------------------------------------------
@@ -787,8 +804,12 @@ def _contact_pack_columns_kernel(
     materials: wp.array[MaterialData],
     num_contact_columns: wp.array[wp.int32],
     default_friction: wp.float32,
+    pair_col_offset: wp.array[wp.int32],
+    chunk_size: wp.int32,
+    cid_base: wp.int32,
     # out
     contact_cols: ContactColumnContainer,
+    cid_of_contact: wp.array[wp.int32],
 ):
     """Materialise one contact column -- one thread per output column.
 
@@ -805,6 +826,9 @@ def _contact_pack_columns_kernel(
     column headers live in their own narrow storage so the
     joint-wide :class:`ConstraintContainer` can be sized to just
     ``num_joints``.
+
+    With ``chunk_size`` the column holds the next ``chunk_size``
+    contacts of its pair and stamps them with its cid.
     """
     tid = wp.tid()
     if tid >= num_contact_columns[0]:
@@ -813,6 +837,13 @@ def _contact_pack_columns_kernel(
     p = pair_source_idx[tid]
     count = pair_count[p]
     first = pair_first[p]
+    pair_contact_first = first
+    if chunk_size > wp.int32(0):
+        skipped = (tid - pair_col_offset[p]) * chunk_size
+        first += skipped
+        count = wp.min(chunk_size, count - skipped)
+        for contact in range(first, first + count):
+            cid_of_contact[contact] = cid_base + tid
 
     sa = pair_shape_a[p]
     sb = pair_shape_b[p]
@@ -827,7 +858,7 @@ def _contact_pack_columns_kernel(
     if shape_material.shape[0] > sb:
         mat_b = shape_material[sb]
     mode = contact_pair_friction_mode(contact_cols, sa, sb)
-    friction_scale = _contact_friction_scale(first, contact_friction)
+    friction_scale = _contact_friction_scale(pair_contact_first, contact_friction)
     if mode == int(ShapeFrictionMode.NONE):
         friction_scale = wp.float32(0.0)
     mu_static = resolve_friction_static_in_kernel(materials, mat_a, mat_b, default_friction) * friction_scale
@@ -1079,6 +1110,7 @@ def ingest_contacts(
     num_active_constraints: wp.array[wp.int32] | None = None,
     active_constraint_base: int = 0,
     shape_no_response: wp.array[wp.int32] | None = None,
+    chunk_size: int = 0,
 ) -> None:
     """Materialise contact columns for one step.
 
@@ -1118,6 +1150,10 @@ def ingest_contacts(
         active_constraint_base: Non-contact constraint count.
         shape_no_response: Optional per-shape mask; contacts touching a set shape
             get no column, so they report overlaps without a contact response.
+        chunk_size: If positive, split each pair's contacts into columns of
+            at most this many contacts, in point order. ``max_contact_columns``
+            must then cover one column per contact. The columns stamp
+            ``cid_of_contact`` themselves.
     """
     rigid_contact_max = int(contacts.rigid_contact_max)
     if rigid_contact_max > scratch.rigid_contact_max:
@@ -1290,6 +1326,23 @@ def ingest_contacts(
     filter_id_arr = shape_filter_id if shape_filter_id is not None else shape_body
     if shape_no_response is None:
         shape_no_response = wp.empty(0, dtype=wp.int32, device=device)
+
+    def index(dim: int) -> None:
+        """Give every pair with columns its place in the column list."""
+        wp.launch(
+            kernel=_pair_source_idx_kernel,
+            dim=min(dim, scratch.pair_columns.shape[0]),
+            inputs=[
+                scratch.pair_col_offset,
+                scratch.pair_columns,
+                scratch.num_pairs,
+                int(max_contact_columns),
+                int(active_constraint_base),
+            ],
+            outputs=[scratch.pair_source_idx, scratch.num_contact_columns, num_active_constraints],
+            device=device,
+        )
+
     if not enable_body_pair_grouping:
         wp.launch(
             kernel=_mark_valid_shape_pair_runs_kernel,
@@ -1317,12 +1370,14 @@ def ingest_contacts(
                 scratch.pair_id,
                 int(max_contact_columns),
                 int(active_constraint_base),
+                int(chunk_size),
             ],
             outputs=[
                 scratch.pair_first,
                 scratch.pair_count,
                 scratch.pair_shape_a,
                 scratch.pair_shape_b,
+                scratch.pair_columns,
                 scratch.pair_source_idx,
                 cid_of_contact,
                 scratch.num_pairs,
@@ -1331,6 +1386,9 @@ def ingest_contacts(
             ],
             device=device,
         )
+        if chunk_size > 0:
+            wp.utils.array_scan(scratch.pair_columns, scratch.pair_col_offset, inclusive=False)
+            index(rigid_contact_max)
     else:
 
         def mark(dim: int) -> None:
@@ -1390,6 +1448,7 @@ def ingest_contacts(
                     scratch.pair_shape_b,
                     filter_id_arr,
                     shape_no_response,
+                    int(chunk_size),
                 ],
                 outputs=[scratch.pair_count, scratch.pair_columns],
                 device=device,
@@ -1397,23 +1456,6 @@ def ingest_contacts(
 
         over_active(group)
         wp.utils.array_scan(scratch.pair_columns, scratch.pair_col_offset, inclusive=False)
-
-        def index(dim: int) -> None:
-            """Give every pair with columns its place in the column list."""
-            wp.launch(
-                kernel=_pair_source_idx_kernel,
-                dim=min(dim, scratch.pair_columns.shape[0]),
-                inputs=[
-                    scratch.pair_col_offset,
-                    scratch.pair_columns,
-                    scratch.num_pairs,
-                    int(max_contact_columns),
-                    int(active_constraint_base),
-                ],
-                outputs=[scratch.pair_source_idx, scratch.num_contact_columns, num_active_constraints],
-                device=device,
-            )
-
         over_active(index)
 
     # Step 5: write the contact column headers + ranges.
@@ -1432,8 +1474,56 @@ def ingest_contacts(
             materials,
             scratch.num_contact_columns,
             float(default_friction),
+            scratch.pair_col_offset,
+            int(chunk_size),
+            int(active_constraint_base),
         ],
-        outputs=[contact_cols],
+        outputs=[contact_cols, cid_of_contact],
+        device=device,
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _keep_contact_history_maps_kernel(
+    valid_count: wp.array[wp.int32],
+    cid_of_contact: wp.array[wp.int32],
+    inv_sort_perm: wp.array[wp.int32],
+    prev_cid_of_contact: wp.array[wp.int32],
+    prev_inv_sort_perm: wp.array[wp.int32],
+    sorted_contacts: wp.bool,
+):
+    k = wp.tid()
+    if k >= _clamp_contact_count(valid_count, cid_of_contact.shape[0]):
+        return
+    prev_cid_of_contact[k] = cid_of_contact[k]
+    if sorted_contacts:
+        prev_inv_sort_perm[k] = inv_sort_perm[k]
+
+
+def keep_contact_history_maps(
+    scratch: IngestScratch,
+    valid_count: wp.array[wp.int32],
+    cid_of_contact: wp.array[wp.int32],
+    prev_cid_of_contact: wp.array[wp.int32],
+    device: wp.DeviceLike = None,
+) -> None:
+    """Keep the prior ingest's contact-to-cid map and sort inverse for the next match.
+
+    Match indices only address the prior pass's ``valid_count`` contacts, so the
+    copy skips the rest of the capacity.
+    """
+    sorted_contacts = scratch.inv_sort_perm is not None
+    wp.launch(
+        _keep_contact_history_maps_kernel,
+        dim=int(cid_of_contact.shape[0]),
+        inputs=[
+            valid_count,
+            cid_of_contact,
+            scratch.inv_sort_perm if sorted_contacts else cid_of_contact,
+            prev_cid_of_contact,
+            scratch.prev_inv_sort_perm if sorted_contacts else prev_cid_of_contact,
+            sorted_contacts,
+        ],
         device=device,
     )
 
@@ -1477,7 +1567,7 @@ def gather_contact_warmstart(
     device: wp.DeviceLike = None,
     *,
     carry_impulses: bool = True,
-    direct_shape_pair_runs: bool = False,
+    cid_map_stamped: bool = False,
     reduction_overflow: wp.array[wp.int32] | None = None,
     world_overflow: wp.array[wp.bool] | None = None,
 ) -> None:
@@ -1489,7 +1579,9 @@ def gather_contact_warmstart(
     contact reduction (``reduction_overflow``, the contacts' reducer flag).
 
     Launched contact-major so canonical SOA state is accessed coalesced and
-    stamps the accepted contact-to-column map without a second pass.
+    stamps the accepted contact-to-column map without a second pass, unless
+    the ingest already stamped it (``cid_map_stamped``: shape-pair runs and
+    chunked columns).
     Called after contact history is copied into ``cc.prev_*`` but before
     :func:`contact_prepare_for_iteration_at`. Set ``carry_impulses=False`` to
     reuse matched contact geometry while cold-starting cross-frame impulse
@@ -1516,7 +1608,7 @@ def gather_contact_warmstart(
             bodies,
             contacts,
             wp.int32(cid_base),
-            wp.int32(1 if direct_shape_pair_runs else 0),
+            wp.int32(1 if cid_map_stamped else 0),
             reduction_overflow,
         ],
         outputs=[cid_of_contact, cc, world_overflow],

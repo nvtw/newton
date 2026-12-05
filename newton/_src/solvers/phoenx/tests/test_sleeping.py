@@ -174,7 +174,7 @@ class TestSleepingWarmstart(unittest.TestCase):
                 mapping,
                 cc,
                 device=device,
-                direct_shape_pair_runs=True,
+                cid_map_stamped=True,
             )
             np.testing.assert_array_equal(cc.impulses.numpy()[:, :5], expected[:, :5])
             np.testing.assert_array_equal(contact_tile_rows_numpy(cc, "lambdas")[6:, :5], references[6:, :5])
