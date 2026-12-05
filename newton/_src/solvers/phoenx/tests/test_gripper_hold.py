@@ -253,6 +253,12 @@ class _GripperScene:
         qd = self.state_0.body_qd.numpy().astype(np.float64)
         return qd[self.payload, :3] - qd[self.fingers, :3].mean(axis=1)
 
+    def payload_turn(self) -> np.ndarray:
+        """Rotation angle [rad] of each payload relative to its palm."""
+        q = self.state_0.body_q.numpy().astype(np.float64)
+        dot = np.abs(np.sum(q[self.payload, 3:7] * q[self.palm, 3:7], axis=1))
+        return 2.0 * np.arccos(np.clip(dot, -1.0, 1.0))
+
     def payload_height(self) -> np.ndarray:
         return self.state_0.body_q.numpy()[self.payload, 2].astype(np.float64)
 
@@ -321,6 +327,24 @@ class TestGripperHold(unittest.TestCase):
             with self.subTest(joint_mode=joint_mode, drive=drive):
                 _scene, lift_slip, hold_slip, heights = self._hold(cases, joint_mode=joint_mode, drive=drive)
                 self._assert_held(cases, lift_slip, hold_slip, heights)
+
+    def test_patch_friction_grips_hold_still(self):
+        """Patch friction holds grips in maximal and reduced coordinates without creep or spin.
+
+        A patch replaces its points' tangent rows by one central row. Without a torsion row
+        about the patch normal the payloads turned about the grip axis and slid down.
+        """
+        cases = [("box", 0.5, 0.8, 3.0), ("hull", 2.0, 0.8, 3.0), ("cylinder", 0.5, 0.5, 1.2), ("hull", 0.5, 0.5, 1.2)]
+        for joint_mode in ("maximal_direct", "reduced"):
+            with self.subTest(joint_mode=joint_mode):
+                scene, lift_slip, hold_slip, heights = self._hold(
+                    cases, joint_mode=joint_mode, contact_friction_model="patch"
+                )
+                self._assert_held(cases, lift_slip, hold_slip, heights)
+                turned = scene.payload_turn()
+                for world, case in enumerate(cases):
+                    with self.subTest(case=case):
+                        self.assertLess(turned[world], 1.0e-3)
 
     def test_reduced_grip_with_sleeping_holds_still(self):
         """A payload held by a reduced articulation stays awake with it and does not creep.

@@ -324,6 +324,12 @@ def _phoenx_detect_active_islands_kernel(
 
 
 @wp.func
+def _is_load_bearing(load_bearing: wp.array[wp.int32], body: wp.int32) -> wp.bool:
+    """Whether ``body`` is a link of an actuated reduced articulation; empty without sleeping."""
+    return body < load_bearing.shape[0] and load_bearing[body] != wp.int32(0)
+
+
+@wp.func
 def _reduced_column_body(columns: ContactColumnContainer, column: wp.int32, side: wp.int32) -> wp.int32:
     if side == 0:
         return contact_get_body1(columns, column)
@@ -379,6 +385,7 @@ def _phoenx_inject_reduced_contact_edges_kernel(
     num_bodies: wp.int32,
     island_active: wp.array[wp.int32],
     interaction_capacity: wp.int32,
+    load_bearing: wp.array[wp.int32],
     # inout
     interaction_bodies: wp.array2d[wp.int32],
     uf_num_interactions: wp.array[wp.int32],
@@ -387,8 +394,8 @@ def _phoenx_inject_reduced_contact_edges_kernel(
 
     These columns are solved by the reduced articulation, after the regular
     constraints, so they are not elements; with the endpoint rules of
-    :func:`_phoenx_copy_elements_to_int2d_kernel` a link joins the island of
-    the free body it touches, which then stays awake with the articulation.
+    :func:`_phoenx_copy_elements_to_int2d_kernel` a moving or load-bearing
+    link joins the island of the free body it touches.
     """
     column = wp.tid() + num_active_constraints[0] - contact_offset
     if column >= num_columns[0]:
@@ -403,7 +410,8 @@ def _phoenx_inject_reduced_contact_edges_kernel(
         if mt != MOTION_DYNAMIC and mt != MOTION_KINEMATIC and mt != MOTION_ARTICULATED:
             continue
         if (
-            mt == MOTION_KINEMATIC
+            mt != MOTION_DYNAMIC
+            and not _is_load_bearing(load_bearing, b)
             and wp.length_sq(bodies.velocity[b]) == 0.0
             and wp.length_sq(bodies.angular_velocity[b]) == 0.0
         ):
@@ -491,16 +499,16 @@ def _phoenx_copy_elements_to_int2d_kernel(
     bodies: BodyContainer,
     island_active: wp.array[wp.int32],
     contact_row_start: wp.int32,
+    load_bearing: wp.array[wp.int32],
     interaction_bodies: wp.array2d[wp.int32],
 ):
-    """Pack dynamic and articulated bodies and moving kinematic bodies into each active interaction row.
+    """Pack dynamic bodies and moving kinematic or articulated bodies into each active interaction row.
 
-    A stationary kinematic body is a prescribed support: independent loads on it
-    can sleep separately. A reduced articulation link is not: it carries the load
-    of what it touches, and its articulation never sleeps, so a body it touches
-    joins its island and stays awake with it (see
-    :func:`_phoenx_island_max_velocity_kernel`). A body frozen asleep in a robot's
-    grip would drop its load from the links, which then move against it.
+    Reduced articulations move their links like prescribed movers, so a moving
+    link joins the islands it touches and a stationary one does not, like a
+    kinematic body. A load-bearing link, of an actuated articulation, always
+    joins them: the articulation never sleeps, and a body frozen asleep in a
+    robot's grip would drop its load from the links, which then move against it.
 
     Sleeping (dynamic) bodies whose root is **not** active stay filtered
     (cost nothing in the live UF). Sleeping bodies in **active** islands
@@ -530,7 +538,8 @@ def _phoenx_copy_elements_to_int2d_kernel(
         if mt != MOTION_DYNAMIC and mt != MOTION_KINEMATIC and mt != MOTION_ARTICULATED:
             continue
         if (
-            mt == MOTION_KINEMATIC
+            mt != MOTION_DYNAMIC
+            and not _is_load_bearing(load_bearing, b)
             and wp.length_sq(bodies.velocity[b]) == 0.0
             and wp.length_sq(bodies.angular_velocity[b]) == 0.0
         ):
@@ -572,9 +581,9 @@ def _phoenx_island_max_velocity_kernel(
     dynamic bodies are skipped -- their integration is paused so they
     always score 0; self-wake handles fresh force injection on them.
 
-    ARTICULATED links keep their island awake. KINEMATIC bodies contribute their
-    inferred velocity (set by :func:`_kinematic_prepare_step_kernel` from
-    pose-target delta or user-set body_qd). They have inv_mass==0 so force/torque can't
+    KINEMATIC and ARTICULATED bodies contribute their velocity; kinematic ones their inferred velocity (set by
+    :func:`_kinematic_prepare_step_kernel` from pose-target delta or
+    user-set body_qd). They have inv_mass==0 so force/torque can't
     accelerate them, but a moving kinematic mover (camera collider,
     scripted prop) must lift the island score so the compact island
     containing it wakes the sleeping bodies it's pressing against.
@@ -596,10 +605,6 @@ def _phoenx_island_max_velocity_kernel(
         torque = bodies.torque[b]
         v_pred = bodies.velocity[b] + force * (inv_mass * step_dt)
         w_pred = bodies.angular_velocity[b] + (mat33_from_sym6(bodies.inverse_inertia_world[b]) * torque) * step_dt
-    elif mt == MOTION_ARTICULATED:
-        # Reduced articulations never sleep, so neither does what their links touch.
-        wp.atomic_max(island_max_velocity, island, wp.float32(2.0) * sleeping_velocity_threshold)
-        return
     else:
         # KINEMATIC: inv_mass / inv_inertia are zero so external wrench
         # can't change velocity; use the inferred pose-derivative directly.
@@ -617,6 +622,7 @@ def _phoenx_island_root_and_activity_kernel(
     bodies: BodyContainer,
     set_nr: wp.array[wp.int32],
     activity: wp.array[wp.int32],
+    load_bearing: wp.array[wp.int32],
     threshold: wp.float32,
     island_root_per_compact: wp.array[wp.int32],
     island_max_velocity: wp.array[wp.float32],
@@ -626,13 +632,14 @@ def _phoenx_island_root_and_activity_kernel(
     ``atomic_min(island_root_per_compact[set_nr[b]], b)`` for every awake
     dynamic body; the propagate kernel stamps it as a stable body-id label
     when a body's hysteresis saturates. An active body (driven mechanism or
-    moving surface contact) lifts its island's score to twice the threshold.
+    moving surface contact) lifts its island's score to twice the threshold, and so
+    does a load-bearing articulation link: what it holds stays awake with it.
     """
     b = wp.tid()
     nr = set_nr[b]
     if nr < 0:
         return
-    if activity[b] != 0:
+    if activity[b] != 0 or _is_load_bearing(load_bearing, b):
         wp.atomic_max(island_max_velocity, nr, threshold * 2.0)
     if bodies.motion_type[b] != MOTION_DYNAMIC:
         return

@@ -40,13 +40,15 @@ displacement along the finger axis relative to the palm, with the fingers.
 | maximal_direct | position | point | | 16/16 | < 0.1 um | <= 0.37 mm | 0 |
 | maximal_direct | mimic | point | | 16/16 | < 0.1 um | <= 0.36 mm | 0 |
 | reduced | effort | point | | 16/16 | < 0.1 um | < 1 um | <= 121 mm |
-| reduced | effort | point | sleeping | 16/16 | <= 0.18 mm | <= 0.74 mm | <= 2.5 mm |
+| reduced | effort | point | sleeping, before fix | 16/16 | <= 0.18 mm | <= 0.74 mm | <= 2.5 mm |
+| reduced | effort | point | sleeping, after fix | 16/16 | < 0.1 um | < 1 um | <= 121 mm |
 | reduced | mimic | point | | 16/16 | <= 1.5 um, < 0.1 um fixed | < 1 um | 0 |
 | maximal_pgs | effort | point | | 7/16 | payloads drop | up to 34 mm | runaway |
 | maximal_pgs | mimic | point | | 15/16 | <= 0.28 mm | up to 34 mm | 0 |
 | maximal_direct | effort | patch | before fixes | 15/16 | up to 57 mm, spins 3 rad | <= 2.1 mm | <= 23 mm |
 | maximal_direct | effort | patch | after fixes | 16/16 | < 0.1 um, no spin | <= 0.37 mm | <= 150 mm |
-| reduced | effort | patch | no torsion row | 15/16 | up to 54 mm, spins | <= 1.8 mm | <= 113 mm |
+| reduced | effort | patch | before torsion row | 15/16 | up to 54 mm, spins | <= 1.8 mm | <= 113 mm |
+| reduced | effort | patch | after torsion row | 16/16 | < 0.1 um, no spin | < 1 um | <= 106 mm |
 
 Below the slip threshold (`s = 0.6`) no payload lifts. A firm grip loosened to
 `s = 0.5` or `0.8` in the air slides down at `g (1 - s)` within 10%, and one
@@ -79,7 +81,34 @@ friction anchor.
   axis and slid, and a box spinning on the ground never stopped. Patch columns
   now add a torsion row bounded by `mu * sum(N_i |rho_i|)`, the moment the
   replaced point rows could carry, with its own warm start and an anchor-drift
-  spin bias. Reduced-coordinate patch contacts still lack it.
+  spin bias. Reduced-coordinate patch columns of two or more points add the
+  same row as a generalized row after the page's tangent rows, in the tile and
+  fused substep paths; a single point has no lever and no torsion row. The
+  points carry the patch's torsion as forces about its centroid, so the warm
+  start recovers it from the per-point impulses; each point keeps its twist
+  `(t0 . v, t1 . v, |rho|)`, `v = n x rho`, from the gather, so the bound,
+  bias, warm start and store need no centroid or lever per sweep.
+- **What the reduced torsion row costs.** A first version, a third row for
+  every column in a fused chunk shrunk from 10 to 8 points, cost the G1 patch
+  benchmark (`bench_g1_shared_physics`, 4,096 worlds, reduced, patch) 24% of
+  its throughput (177.5k to 135.6k physics steps/s). Shrinking the chunk was
+  not the cost: with the old chunk size the fused kernels still took 30.6
+  instead of 23.5 ms per step. It came from serial single-lane loops over the
+  page's points (the torsion row gather, the row count and the patch warm
+  start: about 2 ms), the torsion rows' sweep steps (about 1.3 ms), their
+  formation and warm start (about 1 ms), and the products that made the
+  torsion row see its column's tangent change in the same step (about 1.1
+  ms). Registers (168) and occupancy (25%) did not change. Now the page's
+  lanes gather the torsion rows, count them by ballot and warm-start the
+  patches in parallel, the gather's tangent rows are compacted a lane per
+  column, a column's torsion row is solved on its own lane beside its
+  tangents (a Jacobi step between the tangent block and the torsion row,
+  without the products), the column walk that sums the tangent bias also
+  sums the twists, and a patch chunk takes points while their rows fit the
+  32 lanes instead of 10 points: G1 pages of 32 points take 3 chunks instead
+  of 4. G1 patch throughput drops 3.4%, from 177.5k to 171.4k physics
+  steps/s (two interleaved pairs: 177.6k/177.5k before, 171.5k/171.4k
+  after). Point friction scenes are unchanged (bitwise identical hashes).
 - **Effort-driven fingers have an undamped mode.** With equal and opposite
   finger efforts nothing restores the grasp's position along the finger axis.
   The payload's release from the frictional ground gives it 0.3 to 2 mm/s along
@@ -95,7 +124,17 @@ friction anchor.
   16 substeps with 32 iterations also stop the runaway. Marking the lift and
   both finger joints in `direct_joint_mask` holds every payload at 8 iterations
   (lift slip <= 0.34 mm, no creep); marking only the lift joint does not. Use
-  `maximal_direct` (default) or mark the gripper joints.
-- **Sleeping in reduced mode adds creep.** With sleeping enabled the reduced
-  grips creep by up to 0.18 mm over 60 s and slip up to 0.74 mm while lifting;
-  `maximal_direct` with sleeping matches the awake run exactly.
+  `maximal_direct` (default) or mark the gripper joints. This is a known limit
+  of `maximal_pgs`, not changed automatically: no static property of the
+  mechanism predicts the contact-induced mass ratio, and making small
+  mechanisms exact by default would change what every `maximal_pgs` scene
+  computes and costs.
+- **A body held by a reduced articulation fell asleep in its grip (fixed).**
+  Sleeping islands treated still reduced-articulation links as stationary
+  supports, so the payload slept alone and froze. Its weight left the links,
+  the palm drive moved the gripper 0.18 mm against it, and on waking its
+  friction restarted cold: grips crept by up to 0.18 mm over 60 s. Links of an
+  actuated reduced articulation (any DOF with drive gains or a target mode)
+  now join the islands of the bodies they touch and keep them awake, since the
+  articulation never sleeps. Links of passive trees stay supports, so a box
+  resting against a still, unactuated tree still sleeps.

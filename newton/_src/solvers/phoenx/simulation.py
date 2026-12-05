@@ -41,6 +41,7 @@ from newton._src.solvers.phoenx.body import (
     MOTION_KINEMATIC,
     BodyContainer,
 )
+from newton._src.solvers.phoenx.cloth_contact_response import ClothContactResponse
 from newton._src.solvers.phoenx.cloth_step import (
     cloth_init_triangle_rows_kernel,
     cloth_predict_kernel,
@@ -82,6 +83,7 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
 from newton._src.solvers.phoenx.constraints.constraint_joint import (
     JOINT_CONSTRAINT_DWORDS,
     joint_constraint_initialize_kernel,
+    prepare_joint_inequality_impulses_kernel,
 )
 from newton._src.solvers.phoenx.constraints.constraint_soft_hexahedron import (
     SOFT_HEX_DWORDS,
@@ -206,12 +208,19 @@ from newton._src.solvers.phoenx.mass_splitting.slot_cache import (
 )
 from newton._src.solvers.phoenx.materials import MaterialData
 from newton._src.solvers.phoenx.official_contacts import (
+    SOFT_ORDER_FEATURE,
+    SOFT_ORDER_FEATURE_HIGH,
+    SOFT_ORDER_FEATURE_LOW,
+    SOFT_ORDER_WITNESS,
+    advance_contact_count_kernel,
+    keep_self_contacts_kernel,
     override_soft_contact_column_friction_kernel,
     overwrite_contact_barycentric_kernel,
     pack_rigid_contact_prefix_kernel,
     pack_self_edge_edge_kernel,
     pack_self_vertex_triangle_kernel,
     pack_soft_contact_suffix_kernel,
+    soft_contact_order_keys_kernel,
 )
 from newton._src.solvers.phoenx.particle import ParticleContainer, particle_container_zeros
 from newton._src.solvers.phoenx.penetration_free import PhoenXPenetrationFree
@@ -908,6 +917,9 @@ class PhoenXWorld:
         self._maximal_contact_schedule: MaximalContactRunSchedule | None = None
         self._direct_contact_response: DirectContactResponse | None = None
         self._direct_contact_schedule: DirectContactRunSchedule | None = None
+        # Cloth-rigid contacts solved through the cloth's response; see
+        # :meth:`enable_cloth_contact_response`.
+        self._cloth_contact_response: ClothContactResponse | None = None
         self._direct_tree_contacts = False
         #: Every dynamic body belongs to an exact tree and each world holds at most
         #: one tree: the trees own every contact, so the colored sweeps skip them.
@@ -1504,6 +1516,9 @@ class PhoenXWorld:
         self._sleeping_activity = (
             wp.zeros(self.num_bodies, dtype=wp.int32, device=self.device) if self._sleeping_enabled else None
         )
+        # Per body slot: a link of an actuated reduced articulation, which keeps what it touches
+        # awake. Empty until :meth:`set_sleeping_load_bearing` marks links.
+        self._sleeping_load_bearing = wp.zeros(0, dtype=wp.int32, device=self.device)
         # Per island root: the sleeping island touches a surface-velocity mesh.
         self._belt_island = (
             wp.zeros(self.num_bodies, dtype=wp.int32, device=self.device) if self._sleeping_enabled else None
@@ -1649,7 +1664,11 @@ class PhoenXWorld:
         # Allocated last: eligibility depends on flags set throughout construction.
         if self._colored_contact_rows and self._gathered_warm_start_supported():
             self._contact_body_entries = ContactBodyEntries(
-                self._constraint_capacity, self.rigid_contact_max, self.bodies.velocity.shape[0], self.device
+                self._constraint_capacity,
+                self.rigid_contact_max,
+                self.bodies.velocity.shape[0],
+                self.device,
+                joint_capacity=self.num_joints,
             )
         # Temporal warm starts only replay impulses; they need no color-order
         # dependency. Keep other layouts on their existing specialized paths.
@@ -2295,8 +2314,11 @@ class PhoenXWorld:
         valid[valid] &= inv_mass[particle[valid]] > 0.0
         rows = np.broadcast_to(np.arange(num_rows)[:, None], nodes.shape)[valid]
         keys = particle[valid]
-        order = np.lexsort((rows, keys))
-        rows, keys = rows[order], keys[order]
+        # A row can list a particle twice (a boundary hinge repeats its edge
+        # vertex). Unique (particle, row) pairs keep self-loops out of the
+        # conflict graph; the native colouring writes out of bounds on them.
+        incidence = np.unique(np.stack([keys, rows], axis=1), axis=0)
+        keys, rows = incidence[:, 0], incidence[:, 1]
         pairs = []
         for d in range(1, int(np.bincount(keys).max(initial=0))):
             same = keys[d:] == keys[:-d]
@@ -2745,7 +2767,7 @@ class PhoenXWorld:
             vertex_capacity = int(model.particle_count) * int(detector.vertex_collision_buffer_pre_alloc)
             edge_capacity = int(model.edge_count) * int(detector.edge_collision_buffer_pre_alloc)
         # Two transient feature descriptors are needed for each soft-soft
-        # contact. Index them by canonical row so packing remains atomic and
+        # contact. Index them by canonical row so packing stays deterministic and
         # graph-safe without a second shape-id allocation pass.
         total_shapes = shape_count + soft_capacity + 2 * self.rigid_contact_max
         self._official_contact_model = model
@@ -2753,6 +2775,29 @@ class PhoenXWorld:
         self._official_soft_capacity = soft_capacity
         self._official_self_vertex_capacity = vertex_capacity
         self._official_self_edge_capacity = edge_capacity
+        # Deterministic packing: soft records are content-sorted, self-contact
+        # rows follow detector slots through an exclusive scan.
+        sort_count = max(1, soft_capacity)
+        self._soft_order_keys = wp.empty(2 * sort_count, dtype=wp.uint64, device=self.device)
+        self._soft_order = wp.empty(2 * sort_count, dtype=wp.int32, device=self.device)
+        self._self_keep = wp.zeros(max(1, vertex_capacity + edge_capacity), dtype=wp.int32, device=self.device)
+        self._self_keep_offsets = wp.zeros(max(1, vertex_capacity + edge_capacity), dtype=wp.int32, device=self.device)
+        # Pack (shape, p0, p1, p2) into one key when the bits allow; meshes and
+        # heightfields can emit several records per feature pair, which their
+        # rigid witness then orders.
+        particle_bits = max(1, (int(model.particle_count) + 1).bit_length())
+        feature_bits = max(1, shape_count.bit_length()) + 3 * particle_bits
+        if feature_bits <= 64:
+            passes = [(SOFT_ORDER_FEATURE, feature_bits)]
+        else:
+            passes = [(SOFT_ORDER_FEATURE_LOW, 2 * particle_bits), (SOFT_ORDER_FEATURE_HIGH, 64)]
+        heightfield_pairs = getattr(pipeline, "_soft_heightfield_face_pairs", None)
+        if getattr(pipeline, "_soft_mesh_contact_data", None) is not None or (
+            heightfield_pairs is not None and len(heightfield_pairs) > 0
+        ):
+            passes.insert(0, (SOFT_ORDER_WITNESS, 63))
+        self._soft_order_passes = passes
+        self._soft_order_particle_bits = particle_bits
         self._self_contact_refresh = detector is not None
         self._official_bary0 = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
         self._official_bary1 = wp.zeros(self.rigid_contact_max, dtype=wp.vec3f, device=self.device)
@@ -2804,6 +2849,34 @@ class PhoenXWorld:
             device=self.device,
         )
 
+    def enable_cloth_contact_response(self, model: Model) -> None:
+        """Solve contacts between cloth and dynamic rigid bodies through the cloth's response.
+
+        A contact row on a cloth particle sees only that particle's mass, so a
+        heavy body pushes through light cloth before Gauss-Seidel moves enough
+        cloth. See :mod:`newton._src.solvers.phoenx.cloth_contact_response`.
+        Applies to single-world CUDA solves of cloth triangles without mass
+        splitting, temporal iterations, sleeping, or contact-owning articulation
+        solvers; other configurations keep the colour-sweep contacts.
+        """
+        if not self.device.is_cuda or self.num_cloth_triangles == 0 or self.max_contact_columns == 0:
+            return
+        if not isinstance(self._dispatcher, SingleWorldDispatcher) or self._dispatcher._island_schedule is not None:
+            return
+        if self.temporal_iterations or self._sleeping_enabled or self.mass_splitting_enabled:
+            return
+        if self._colored_contact_rows or self._colored_contact_headers:
+            return
+        if (
+            self._reduced_articulation is not None
+            or self._direct_contact_schedule is not None
+            or self._maximal_contact_schedule is not None
+        ):
+            return
+        if model.body_count == 0 or not np.any(model.body_inv_mass.numpy() > 0.0):
+            return
+        self._cloth_contact_response = ClothContactResponse(self, model.tri_indices.numpy())
+
     def _normalize_official_contacts(self, contacts: Contacts) -> Contacts:
         normalized = self._normalized_contacts
         model = self._official_contact_model
@@ -2848,6 +2921,26 @@ class PhoenXWorld:
             ],
             device=self.device,
         )
+        sort_count = max(1, self._official_soft_capacity)
+        # A substep refresh repacks the step's soft records, whose order is already sorted.
+        passes = self._soft_order_passes if self._refresh_substep == 0 else []
+        for pass_index, (sort_pass, end_bit) in enumerate(passes):
+            wp.launch(
+                soft_contact_order_keys_kernel,
+                dim=sort_count,
+                inputs=[
+                    contacts.soft_contact_count,
+                    contacts.soft_contact_indices,
+                    contacts.soft_contact_shape,
+                    contacts.soft_contact_body_pos,
+                    wp.int32(sort_pass),
+                    wp.int32(1 if pass_index == 0 else 0),
+                    wp.int32(self._soft_order_particle_bits),
+                ],
+                outputs=[self._soft_order_keys, self._soft_order],
+                device=self.device,
+            )
+            wp.utils.radix_sort_pairs(self._soft_order_keys, self._soft_order, sort_count, end_bit=end_bit)
         wp.launch(
             pack_soft_contact_suffix_kernel,
             dim=max(1, self._official_soft_capacity),
@@ -2866,6 +2959,7 @@ class PhoenXWorld:
                 wp.int32(self.num_bodies),
                 wp.int32(self.rigid_contact_max),
                 refresh,
+                self._soft_order,
             ],
             outputs=[
                 normalized.rigid_contact_count,
@@ -2912,7 +3006,30 @@ class PhoenXWorld:
                 self._official_bary0,
                 self._official_bary1,
             ]
-            if self._official_self_vertex_capacity > 0:
+            margin = float(self._collision_pipeline.soft_self_contact_margin)
+            band = wp.float32(margin + float(self._collision_pipeline.soft_self_contact_gap))
+            vertex_slots = self._official_self_vertex_capacity
+            slot_count = vertex_slots + self._official_self_edge_capacity
+            parallel_epsilon = wp.float32(detector.edge_edge_parallel_epsilon)
+            if slot_count > 0:
+                wp.launch(
+                    keep_self_contacts_kernel,
+                    dim=slot_count,
+                    inputs=[
+                        self_data.vertex_colliding_triangles,
+                        model.tri_indices,
+                        self_data.edge_colliding_edges,
+                        model.edge_indices,
+                        self.particles.position,
+                        band,
+                        parallel_epsilon,
+                        wp.int32(vertex_slots),
+                    ],
+                    outputs=[self._self_keep],
+                    device=self.device,
+                )
+                wp.utils.array_scan(self._self_keep, self._self_keep_offsets, inclusive=False)
+            if vertex_slots > 0:
                 wp.launch(
                     pack_self_vertex_triangle_kernel,
                     dim=self._official_self_vertex_capacity,
@@ -2920,6 +3037,8 @@ class PhoenXWorld:
                         self_data.vertex_colliding_triangles,
                         model.tri_indices,
                         self.particles.position,
+                        self._self_keep_offsets,
+                        wp.int32(0),
                         wp.float32(self._collision_pipeline.soft_self_contact_margin),
                         wp.float32(self._collision_pipeline.soft_self_contact_gap),
                         wp.int32(shape_base),
@@ -2937,6 +3056,8 @@ class PhoenXWorld:
                         self_data.edge_colliding_edges,
                         model.edge_indices,
                         self.particles.position,
+                        self._self_keep_offsets,
+                        wp.int32(vertex_slots),
                         wp.float32(self._collision_pipeline.soft_self_contact_margin),
                         wp.float32(self._collision_pipeline.soft_self_contact_gap),
                         wp.float32(detector.edge_edge_parallel_epsilon),
@@ -2945,6 +3066,14 @@ class PhoenXWorld:
                         wp.int32(self.rigid_contact_max),
                     ],
                     outputs=common_outputs,
+                    device=self.device,
+                )
+            if slot_count > 0:
+                wp.launch(
+                    advance_contact_count_kernel,
+                    dim=1,
+                    inputs=[self._self_keep, self._self_keep_offsets, wp.int32(slot_count)],
+                    outputs=[normalized.rigid_contact_count],
                     device=self.device,
                 )
         return normalized
@@ -3352,6 +3481,8 @@ class PhoenXWorld:
                 entries.row_linear,
                 entries.row_angular0,
                 entries.row_angular1,
+                entries.joint_linear,
+                entries.joint_angular,
                 wp.int32(local_inputs[0]),
                 *local_inputs[1:],
             ],
@@ -4084,6 +4215,8 @@ class PhoenXWorld:
                     cid_of_contact=self._cid_of_contact_cur,
                     device=self.device,
                 )
+        if self._cloth_contact_response is not None and self._ingest_scratch is not None:
+            self._cloth_contact_response.select()
         needs_island_joint_edges = self._island_builder is not None and self.num_joints > 0
         if self._partition_active_this_step or needs_island_joint_edges:
             self._rebuild_elements()
@@ -4141,6 +4274,7 @@ class PhoenXWorld:
                 self._num_active_constraints,
                 self._contact_offset,
                 self._contact_cols.articulation_owner,
+                constraints=self.constraints if self._gathered_joints() else None,
             )
 
     def _ingest_and_warmstart_contacts(
@@ -4681,6 +4815,15 @@ class PhoenXWorld:
             device=self.device,
         )
 
+    def set_sleeping_load_bearing(self, load_bearing: np.ndarray) -> None:
+        """Mark the body slots of links whose reduced articulation is actuated.
+
+        Such a link carries the load of what it touches and never sleeps, so a
+        body it touches stays awake with it instead of freezing in its grip.
+        """
+        if self._sleeping_enabled and np.any(load_bearing):
+            self._sleeping_load_bearing = wp.array(load_bearing.astype(np.int32), device=self.device)
+
     def _reduced_contact_islands(self) -> bool:
         """Whether reduced-articulation contact columns must join the sleeping islands."""
         return (
@@ -4709,6 +4852,7 @@ class PhoenXWorld:
                 self.bodies,
                 self._island_active,
                 wp.int32(self._sleep_contact_row_start()),
+                self._sleeping_load_bearing,
             ],
             outputs=[self._island_interaction_bodies],
             device=self.device,
@@ -4739,6 +4883,7 @@ class PhoenXWorld:
                         wp.int32(self.num_bodies),
                         self._island_active,
                         wp.int32(self._island_interaction_bodies.shape[0]),
+                        self._sleeping_load_bearing,
                     ],
                     outputs=[self._island_interaction_bodies, self._uf_num_interactions],
                     device=self.device,
@@ -4945,6 +5090,7 @@ class PhoenXWorld:
                 self.bodies,
                 self._island_builder.set_nr,
                 self._sleeping_activity,
+                self._sleeping_load_bearing,
                 wp.float32(self._sleeping_velocity_threshold),
             ],
             outputs=[self._island_root_per_compact, self._island_max_velocity],
@@ -6699,11 +6845,42 @@ class PhoenXWorld:
         )
 
     def _use_gathered_warm_start(self) -> bool:
-        """Whether this step's prepare pass uses the per-body warm start."""
-        return self._contact_body_entries is not None and (self.num_joints == 0 or self._skip_all_joint_pgs())
+        """Whether this step's prepare pass uses the per-body warm start.
+
+        With joints it needs the unrolled overflow-only sweeps.
+        """
+        return self._contact_body_entries is not None and (
+            self.num_joints == 0
+            or self._skip_all_joint_pgs()
+            or (self._singleworld_overflow_only_mass_splitting and self._singleworld_rigid_direct())
+        )
+
+    def _gathered_joints(self) -> bool:
+        """Whether the gathered prepare also prepares joint rows, see :meth:`_prepare_contacts_gathered`."""
+        return self.num_joints > 0 and not self._skip_all_joint_pgs()
 
     def _prepare_contacts_gathered(self, idt: wp.float32) -> None:
-        """Prepare contact rows in parallel, then apply warm starts per body."""
+        """Prepare contact and joint rows in parallel, then apply warm starts per body."""
+        if self._gathered_joints():
+            wp.launch(
+                prepare_joint_inequality_impulses_kernel,
+                dim=self._constraint_capacity,
+                inputs=[
+                    self.constraints,
+                    self.bodies,
+                    self._copy_state,
+                    self._partitioner.element_ids_by_color,
+                    self._num_active_constraints,
+                    self._partitioner.color_starts,
+                    wp.int32(int(self.max_colored_partitions)),
+                    wp.int32(self.num_joints),
+                    self._joint_pgs_enabled,
+                    idt,
+                    self._contact_body_entries.joint_linear,
+                    self._contact_body_entries.joint_angular,
+                ],
+                device=self.device,
+            )
         if self.max_contact_columns:
             wp.launch(
                 get_colored_point_prepare_kernel(self._dispatch_specialization_flags()["has_soft_contact_pd"]),
@@ -6729,7 +6906,7 @@ class PhoenXWorld:
                 ],
                 device=self.device,
             )
-            self._contact_body_entries.apply_warm_start(self._contact_cols_packed, self.bodies)
+        self._contact_body_entries.apply_warm_start(self._contact_cols_packed, self.bodies)
 
     def _gather_colored_contact_rows(self) -> None:
         if not self._colored_contact_rows:

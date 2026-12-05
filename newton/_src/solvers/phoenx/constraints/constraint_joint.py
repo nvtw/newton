@@ -36,7 +36,10 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
     write_quat,
     write_vec3,
 )
-from newton._src.solvers.phoenx.constraints.d6_inequality import prepare_d6_inequalities
+from newton._src.solvers.phoenx.constraints.d6_inequality import (
+    prepare_d6_inequalities,
+    prepare_d6_inequality_impulses,
+)
 from newton._src.solvers.phoenx.constraints.d6_joint_data import D6_AXIS_COUNT
 from newton._src.solvers.phoenx.helpers.data_packing import dword_offset_of, num_dwords
 from newton._src.solvers.phoenx.helpers.math_helpers import (
@@ -73,6 +76,7 @@ __all__ = [
     "joint_constraint_world_error_at",
     "joint_constraint_world_wrench",
     "joint_constraint_world_wrench_at",
+    "prepare_joint_inequality_impulses_kernel",
 ]
 
 
@@ -610,6 +614,73 @@ def _joint_constraint_prepare_inequality_full(
         velocity2,
         angular_velocity2,
     )
+
+
+@wp.kernel(enable_backward=False)
+def prepare_joint_inequality_impulses_kernel(
+    constraints: ConstraintContainer,
+    bodies: BodyContainer,
+    copy_state: CopyStateContainer,
+    element_ids_by_color: wp.array[wp.int32],
+    num_active_constraints: wp.array[wp.int32],
+    color_starts: wp.array[wp.int32],
+    overflow_color: wp.int32,
+    num_joints: wp.int32,
+    joint_pgs_enabled: wp.array[wp.int32],
+    idt: wp.float32,
+    joint_linear: wp.array[wp.vec3f],
+    joint_angular: wp.array[wp.vec3f],
+):
+    """Prepare the D6 rows of every colored joint without coloring.
+
+    Stores each joint's warm-start impulses on its two bodies (entries
+    ``2 * cid`` and ``2 * cid + 1``) for the per-body gather of
+    :class:`~newton._src.solvers.phoenx.constraints.contact_warm_start.ContactBodyEntries`.
+    Rows of overflow joints see the copy-scaled masses of the overflow sweep.
+    """
+    slot = wp.tid()
+    if slot >= num_active_constraints[0]:
+        return
+    cid = element_ids_by_color[slot]
+    if cid >= num_joints:
+        return
+    linear0 = wp.vec3f(0.0)
+    angular0 = wp.vec3f(0.0)
+    linear1 = wp.vec3f(0.0)
+    angular1 = wp.vec3f(0.0)
+    count = wp.int32(0)
+    if constraints.d6.enabled != wp.int32(0) and joint_pgs_enabled[cid] != wp.int32(0):
+        count = constraints.d6.row_count[cid]
+    if count > wp.int32(0):
+        b1 = read_int(constraints, _OFF_BODY1, cid)
+        b2 = read_int(constraints, _OFF_BODY2, cid)
+        body_set_access_mode(bodies, b1, ACCESS_MODE_VELOCITY_LEVEL, idt)
+        body_set_access_mode(bodies, b2, ACCESS_MODE_VELOCITY_LEVEL, idt)
+        factor1 = wp.float32(1.0)
+        factor2 = wp.float32(1.0)
+        if overflow_color >= wp.int32(0) and slot >= color_starts[overflow_color]:
+            if copy_state.highest_index_in_use[0] > wp.int32(0):
+                factor1 = wp.float32(wp.max(copy_state.count_per_node[b1], wp.int32(1)))
+                factor2 = wp.float32(wp.max(copy_state.count_per_node[b2], wp.int32(1)))
+        linear0, angular0, linear1, angular1 = prepare_d6_inequality_impulses(
+            constraints.d6,
+            cid,
+            bodies,
+            b1,
+            b2,
+            bodies.inverse_mass[b1] * factor1,
+            bodies.inverse_mass[b2] * factor2,
+            mat33_from_sym6(bodies.inverse_inertia_world[b1]) * factor1,
+            mat33_from_sym6(bodies.inverse_inertia_world[b2]) * factor2,
+            linear0,
+            angular0,
+            linear1,
+            angular1,
+        )
+    joint_linear[2 * cid] = linear0
+    joint_angular[2 * cid] = angular0
+    joint_linear[2 * cid + 1] = linear1
+    joint_angular[2 * cid + 1] = angular1
 
 
 @wp.func

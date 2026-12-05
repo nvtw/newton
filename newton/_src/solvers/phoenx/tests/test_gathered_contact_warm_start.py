@@ -11,9 +11,12 @@ from types import SimpleNamespace
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.phoenx.simulation import PhoenXWorld
+from newton._src.solvers.phoenx.solver_config import PHOENX_CONTACT_MATCHING
 from newton._src.solvers.phoenx.tests.test_stacking import _PhoenXScene
 from newton.examples.phoenx import example_phoenx_ragdoll_pile as scene
+from newton.examples.phoenx._rigid_solver import make_colored_solver
 from newton.viewer import ViewerNull
 
 
@@ -28,6 +31,62 @@ def _make_example(gathered: bool):
         )
     finally:
         PhoenXWorld._gathered_warm_start_supported = original
+
+
+def _make_hinged_stack(gathered: bool) -> SimpleNamespace:
+    """Box stack with two boxes hanging beside it on limited hinges, with Kapla's colored solver.
+
+    Gravity holds each hinge at its limit, so the D6 limit rows carry
+    warm-start impulses beside the contacts of the stack.
+    """
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for level in range(3):
+        for i in range(3):
+            for j in range(3):
+                frame = wp.transform(wp.vec3(0.21 * i, 0.21 * j, 0.1 + 0.2 * level), wp.quat_identity())
+                body = builder.add_body(xform=frame)
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    for j in (0, 2):
+        # The hinge sits on the box's inner edge, so the box hangs outward on it.
+        frame = wp.transform(wp.vec3(0.64, 0.21 * j, 0.5), wp.quat_identity())
+        body = builder.add_link(xform=frame)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        joint = builder.add_joint_revolute(
+            parent=-1,
+            child=body,
+            parent_xform=wp.transform(wp.vec3(0.54, 0.21 * j, 0.5), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
+            axis=(0.0, 1.0, 0.0),
+            limit_lower=-0.002,
+            limit_upper=0.002,
+        )
+        builder.add_articulation([joint])
+    model = builder.finalize()
+    pipeline = newton.CollisionPipeline(model, contact_matching=PHOENX_CONTACT_MATCHING)
+    original = PhoenXWorld._gathered_warm_start_supported
+    if not gathered:
+        PhoenXWorld._gathered_warm_start_supported = lambda self: False
+    try:
+        solver = make_colored_solver(model, pipeline, model.device, substeps=4, solver_iterations=6)
+    finally:
+        PhoenXWorld._gathered_warm_start_supported = original
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    return SimpleNamespace(
+        model=model,
+        pipeline=pipeline,
+        contacts=pipeline.contacts(),
+        solver=solver,
+        state=state,
+        control=model.control(),
+    )
+
+
+def _step_hinged_stack(scene: SimpleNamespace) -> None:
+    for _ in range(2):
+        scene.pipeline.collide(scene.state, scene.contacts)
+        scene.solver.step(scene.state, scene.state, scene.control, scene.contacts, 1.0 / 120.0)
 
 
 def _make_box_stack(gathered: bool) -> _PhoenXScene:
@@ -83,6 +142,35 @@ class TestGatheredContactWarmStart(unittest.TestCase):
                     atol=tolerance,
                     err_msg=f"{name} at frame {frame}",
                 )
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA required")
+    def test_joint_limits_join_the_gathered_warm_start(self):
+        """D6 limit rows prepare row-parallel and warm-start per body beside the contacts."""
+        colored = _make_hinged_stack(False)
+        gathered = _make_hinged_stack(True)
+        self.assertIsNone(colored.solver.world._contact_body_entries)
+        world = gathered.solver.world
+        self.assertGreater(world.num_joints, 0)
+        self.assertTrue(world._use_gathered_warm_start())
+        self.assertTrue(world._gathered_joints())
+        # As in the joint-free stack, rounding can later switch a support point.
+        for frame in range(1, 7):
+            _step_hinged_stack(colored)
+            _step_hinged_stack(gathered)
+            np.testing.assert_allclose(
+                gathered.state.body_qd.numpy(),
+                colored.state.body_qd.numpy(),
+                rtol=0.0,
+                atol=1.0e-4,
+                err_msg=f"velocities at frame {frame}",
+            )
+            np.testing.assert_allclose(
+                gathered.state.body_q.numpy(), colored.state.body_q.numpy(), rtol=0.0, atol=1.0e-5
+            )
+        # The hinges hold the hanging boxes at their limits with warm-started impulses.
+        self.assertGreater(np.abs(world._contact_body_entries.joint_angular.numpy()).max(), 0.0)
+        heights = gathered.state.body_q.numpy()[-2:, 2]
+        np.testing.assert_allclose(heights, 0.5, atol=2.0e-3)
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA required")
     def test_captured_trajectory_matches_colored_prepare(self):

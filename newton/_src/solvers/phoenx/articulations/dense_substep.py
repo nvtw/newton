@@ -98,11 +98,16 @@ from newton._src.solvers.phoenx.articulations.reduced_contact_block import (
     _combine_shared_external_kernel,
     _gather_packed_contact_points,
     _gather_packed_patch_points,
+    _gather_patch_torsion_rows,
     _load_point_sweep_state,
+    _patch_has_torsion,
     _patch_normal_row_update,
     _patch_tangent_rows_update,
+    _patch_torsion_update,
+    _patch_warm_impulse,
     _PointSweepState,
     _solve_point_sweep,
+    _store_patch_point_impulses,
     _store_point_row_effective_mass,
 )
 from newton._src.solvers.phoenx.body import EXTERNAL_SHARED, BodyContainer, DenseTreeData, mat33_from_sym6
@@ -159,8 +164,20 @@ trees in a block the shared memory that lets sm_86 run as many blocks per SM as 
 registers allow.
 """
 
-PATCH_CHUNK_POINTS = 10
-"""Contact points one chunk solves at once with patch friction, whose rows take one lane each."""
+PATCH_CHUNK_POINTS = 16
+"""Most contact points one chunk solves at once with patch friction, whose rows take one lane each.
+
+A patch chunk takes the page's next points while their rows fit the lanes: a point's normal
+row, and the two tangent rows and the torsion row of each column that starts at it. Points
+of single-point columns take three lanes each, ten to a chunk; points of two-point columns
+with torsion five lanes per two.
+"""
+_PATCH_CHUNK_ROWS = 32
+"""Rows of a patch chunk: one per lane."""
+_PATCH_MAX_CHUNKS = (_POINTS_PER_PAGE + 6) // 7
+"""Most patch chunks of a page: a full chunk holds more than 28 rows, at most 4 per point."""
+_chunk_bounds_vector = wp.types.vector(length=_PATCH_MAX_CHUNKS + 1, dtype=wp.int32)
+
 _BLOCKS_PER_SM = 11
 """Most blocks per SM the fused kernels are compiled for; more add little, see PERF_NOTES."""
 
@@ -300,27 +317,54 @@ def _load_tree_joint(
     return tree
 
 
-@wp.func
-def warm_patch_impulses(
-    cc: ContactContainer,
-    packed_articulation: wp.int32,
-    point_total: wp.int32,
-    point_contact: wp.array2d[wp.int32],
-    point_column: wp.array2d[wp.int32],
-    patch_lambda: wp.array2d[wp.vec2],
-):
-    """Set each patch's tangent impulse to the sum of its points' accumulated impulses."""
-    point = wp.int32(0)
-    ordinal = wp.int32(0)
-    while point < point_total:
-        patch_column = point_column[packed_articulation, point]
-        lambda_t = wp.vec2(0.0)
-        while point < point_total and point_column[packed_articulation, point] == patch_column:
-            contact = point_contact[packed_articulation, point]
-            lambda_t += wp.vec2(cc_get_tangent1_lambda(cc, contact), cc_get_tangent2_lambda(cc, contact))
-            point += wp.int32(1)
-        patch_lambda[packed_articulation, ordinal] = lambda_t
-        ordinal += wp.int32(1)
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    return __popc((unsigned int)bits);
+#else
+    unsigned int value = (unsigned int)bits;
+    int count = 0;
+    while (value) { value &= value - 1u; ++count; }
+    return count;
+#endif
+""")
+def _bit_count(bits: wp.int32) -> wp.int32:
+    """Return the number of set bits of ``bits``."""
+    ...
+
+
+@wp.func_native("""
+    unsigned int value = (unsigned int)bits;
+    for (int skip = 0; skip < n; ++skip) value &= value - 1u;
+#if defined(__CUDA_ARCH__)
+    return __ffs(value) - 1;
+#else
+    int bit = 0;
+    if (!value) return -1;
+    while (!(value & 1u)) { value >>= 1; ++bit; }
+    return bit;
+#endif
+""")
+def _nth_set_bit(bits: wp.int32, n: wp.int32) -> wp.int32:
+    """Return the position of the ``n``-th set bit of ``bits``, counted from 0, or -1."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    int total = value;
+    const int lane = threadIdx.x & 31;
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const int other = __shfl_up_sync(0xffffffffu, total, offset);
+        if (lane >= offset) total += other;
+    }
+    return total;
+#else
+    return value;
+#endif
+""")
+def _subgroup_inclusive_sum_int(value: wp.int32) -> wp.int32:
+    """Return the sum of ``value`` over the warp's lanes up to and including the caller's."""
+    ...
 
 
 @wp.func
@@ -583,7 +627,9 @@ def make_dense_substep_kernel(
     # addresses. A row against a free rigid body carries that body's six whitened components
     # after its path. A point takes a lane.
     chunk_capacity = PATCH_CHUNK_POINTS if patch else (CHUNK_POINTS if trees == 1 else PACKED_CHUNK_POINTS)
-    page_rows = 3 * chunk_capacity
+    # Patch rows: a point's normal, a column's two tangents, and the torsion of a column of two
+    # or more points, as many as the lanes.
+    page_rows = _PATCH_CHUNK_ROWS if patch else 3 * chunk_capacity
     # A point's normal and tangent rows share their body: in trees that run two to a warp, whose
     # chunks often have more rows than lanes, each point's lane then forms its three rows as one
     # group. Elsewhere, and for patch rows, a lane forms a row.
@@ -600,11 +646,12 @@ def make_dense_substep_kernel(
     byte_rows = page_rows if patch else chunk_capacity
     row_words = page_rows * z_positions
     byte_words = (byte_rows * z_positions + 3) // 4
-    contact_words = row_words + byte_words + 2 * page_rows + chunk_capacity
+    # Patch points also keep their normal loads times their levers about the column centroids.
+    contact_words = row_words + byte_words + 2 * page_rows + (2 if patch else 1) * chunk_capacity
     # A chunk's formed rows, their DOF bytes, start velocities and z . z, which a chunk that
     # does not fit beside the others keeps in global memory between its visits of a kernel.
     row_cache_words = row_words + byte_words + 2 * page_rows
-    row_cache_slots = (_POINTS_PER_PAGE + chunk_capacity - 1) // chunk_capacity
+    row_cache_slots = _PATCH_MAX_CHUNKS if patch else (_POINTS_PER_PAGE + chunk_capacity - 1) // chunk_capacity
     qd_offset = max(tree_words, contact_words, _INERTIA_STRIDE * joint_capacity)
     scratch_words = qd_offset + 2 * max_dofs + 1 + external_dofs
     # The broadcast words are loaded as float4 words.
@@ -632,6 +679,7 @@ def make_dense_substep_kernel(
     start_velocity_base = z_base + row_words + byte_words
     row_mass_base = start_velocity_base + page_rows
     point_load_base = row_mass_base + page_rows
+    point_moment_base = point_load_base + chunk_capacity
     gather = _gather_packed_patch_points if patch else _gather_packed_contact_points
     qd_base = layout.scratch + qd_offset
     rhs_base = qd_base + max_dofs
@@ -1050,13 +1098,16 @@ def make_dense_substep_kernel(
         return velocity
 
     @wp.func
-    def packed_row(chunk: wp.vec4i, point_total: wp.int32, local: wp.int32) -> wp.int32:
+    def packed_row(chunk: wp.vec4i, torsion: wp.vec2i, point_total: wp.int32, local: wp.int32) -> wp.int32:
         """Return the gathered row of a chunk's local row ``local``."""
         if wp.static(patch):
             chunk_points = chunk[1] - chunk[0]
             if local < chunk_points:
                 return chunk[0] + local
-            return point_total + wp.int32(2) * chunk[2] + local - chunk_points
+            tangent = local - chunk_points
+            if tangent < wp.int32(2) * (chunk[3] - chunk[2]):
+                return point_total + wp.int32(2) * chunk[2] + tangent
+            return torsion[0] + tangent - wp.int32(2) * (chunk[3] - chunk[2])
         return wp.int32(3) * chunk[0] + local
 
     @wp.func
@@ -1066,6 +1117,7 @@ def make_dense_substep_kernel(
         lane: wp.int32,
         page: wp.int32,
         chunk: wp.vec4i,
+        torsion: wp.vec2i,
         joint_start: wp.int32,
         dof_start: wp.int32,
         n: wp.int32,
@@ -1090,8 +1142,9 @@ def make_dense_substep_kernel(
         row_body_pair: wp.array2d[wp.int32],
         row_wrench_pair: wp.array2d[wp.spatial_vector],
         row_velocity: wp.array2d[wp.float32],
-        patch_lambda: wp.array2d[wp.vec2],
+        patch_lambda: wp.array2d[wp.vec3],
         normal_load: wp.array2d[wp.float32],
+        point_twist: wp.array2d[wp.vec3],
         joint_qd: wp.array[wp.float32],
         point_coupling: wp.array2d[wp.vec3],
         first_visit: wp.bool,
@@ -1103,14 +1156,15 @@ def make_dense_substep_kernel(
         """Sweep one chunk of gathered contact rows and add its velocity change to the shared and global rates.
 
         A chunk holds the points ``chunk[0]`` to ``chunk[1]`` and, with patch friction,
-        the columns ``chunk[2]`` to ``chunk[3]`` that start among them. Lane ``r`` forms
-        local row ``r`` and lane ``q`` projects the chunk's point ``q``. The sweep keeps
+        the columns ``chunk[2]`` to ``chunk[3]`` that start among them, whose torsion rows
+        are the ``torsion[1]`` gathered rows from ``torsion[0]``. Lane ``r`` forms local
+        row ``r`` and lane ``q`` projects the chunk's point ``q``. The sweep keeps
         ``w = sum_r lambda_r z_r`` by DOF, so a row's velocity is its start velocity
         plus ``z_r . w`` and ``M^-1 J^T lambda = L^-1 w`` needs no matrix. Point friction
         rows are each point's normal and tangents; patch friction rows are one normal
-        per point and two tangents per column, projected after the normals as in the
-        articulated patch tile. ``warm_start`` applies the accumulated impulses first,
-        which the following velocity change includes, and ``prepare`` marks the first
+        per point, two tangents per column and a torsion row per column of several
+        points, projected after the normals as in the articulated patch tile.
+        ``warm_start`` applies the accumulated impulses first, which the following velocity change includes, and ``prepare`` marks the first
         sweep of the chunk's rows, which scales their biases once.
         """
         packed_articulation = articulation * wp.int32(_CACHED_PAGE_COUNT) + wp.min(
@@ -1119,8 +1173,10 @@ def make_dense_substep_kernel(
         point_total = point_count[packed_articulation]
         chunk_points = chunk[1] - chunk[0]
         row_count = wp.int32(3) * chunk_points
+        torsion_lane = row_count
         if wp.static(patch):
-            row_count = chunk_points + wp.int32(2) * (chunk[3] - chunk[2])
+            torsion_lane = chunk_points + wp.int32(2) * (chunk[3] - chunk[2])
+            row_count = torsion_lane + torsion[1]
         contact = wp.int32(0)
         column = wp.int32(0)
         point_normal = wp.vec3(0.0)
@@ -1146,11 +1202,19 @@ def make_dense_substep_kernel(
         friction = wp.float32(0.0)
         friction_dynamic = wp.float32(0.0)
         lambda_t = wp.vec2f(0.0, 0.0)
+        # A column's first tangent lane reads its torsion impulse and spin bias, if it has a
+        # torsion row, for that row's lane; a point's lane keeps its lever about the centroid.
+        column_torsion = wp.bool(False)
+        lambda_tau = wp.float32(0.0)
+        torsion_bias = wp.float32(0.0)
+        inv_lever_sq = wp.float32(0.0)
+        point_lever = wp.float32(0.0)
         if wp.static(patch):
             if lane < chunk_points:
                 bias_n = cc_get_bias(cc, contact)
                 lambda_n = cc_get_normal_lambda(cc, contact)
                 row_column = column
+                point_lever = point_twist[packed_articulation, chunk[0] + lane][2]
                 if wp.static(external):
                     row_point = point0[packed_articulation, chunk[0] + lane]
             elif lane < row_count and (wp.static(external) or ((lane - chunk_points) & wp.int32(1)) == wp.int32(0)):
@@ -1169,11 +1233,19 @@ def make_dense_substep_kernel(
                         walk += wp.int32(1)
                 column_first = walk
                 patch_column = point_column[packed_articulation, walk]
+                # The walk also sums the points' twists: the torsion bias and 1 / sum |rho|^2.
+                torsion_moment = wp.float32(0.0)
+                lever_sq = wp.float32(0.0)
                 while walk < point_total and point_column[packed_articulation, walk] == patch_column:
+                    twist = point_twist[packed_articulation, walk]
+                    lever_sq += twist[2] * twist[2]
                     if use_bias:
                         column_contact = point_contact[packed_articulation, walk]
-                        bias_t[0] += cc_get_bias_t1(cc, column_contact)
-                        bias_t[1] += cc_get_bias_t2(cc, column_contact)
+                        bias_t1 = cc_get_bias_t1(cc, column_contact)
+                        bias_t2 = cc_get_bias_t2(cc, column_contact)
+                        bias_t[0] += bias_t1
+                        bias_t[1] += bias_t2
+                        torsion_moment += bias_t1 * twist[0] + bias_t2 * twist[1]
                     if wp.static(external):
                         row_point += point0[packed_articulation, walk]
                     column_points += wp.int32(1)
@@ -1183,7 +1255,39 @@ def make_dense_substep_kernel(
                 row_column = patch_column
                 friction = contact_get_friction(columns, patch_column)
                 friction_dynamic = contact_get_friction_dynamic(columns, patch_column)
-                lambda_t = patch_lambda[packed_articulation, column_ordinal]
+                patch_impulse = patch_lambda[packed_articulation, column_ordinal]
+                lambda_t = wp.vec2f(patch_impulse[0], patch_impulse[1])
+                lambda_tau = patch_impulse[2]
+                column_torsion = column_owner and _patch_has_torsion(
+                    packed_articulation, column_first, point_total, point_column
+                )
+                if column_torsion and lever_sq > wp.float32(1.0e-12):
+                    inv_lever_sq = wp.float32(1.0) / lever_sq
+                    torsion_bias = torsion_moment * inv_lever_sq
+        # The chunk's columns with a torsion row, by their first tangent lane; a torsion row's
+        # lane takes its column's points, friction, impulse and bias from there.
+        torsion_mask = wp.int32(0)
+        if wp.static(patch):
+            torsion_mask = subgroup_ballot(column_torsion, wp.int32(width))
+            torsion_owner = wp.int32(0)
+            if lane >= torsion_lane and lane < row_count:
+                torsion_owner = _nth_set_bit(torsion_mask, lane - torsion_lane)
+            # A torsion row's lane solves it beside its column's tangents and keeps its state.
+            owner_column = subgroup_shuffle_int(row_column, torsion_owner, wp.int32(width))
+            owner_first = subgroup_shuffle_int(column_first, torsion_owner, wp.int32(width))
+            owner_points = subgroup_shuffle_int(column_points, torsion_owner, wp.int32(width))
+            owner_lambda = subgroup_shuffle_float(lambda_tau, torsion_owner, wp.int32(width))
+            owner_bias = subgroup_shuffle_float(torsion_bias, torsion_owner, wp.int32(width))
+            owner_friction = subgroup_shuffle_float(friction, torsion_owner, wp.int32(width))
+            owner_friction_dynamic = subgroup_shuffle_float(friction_dynamic, torsion_owner, wp.int32(width))
+            if lane >= torsion_lane and lane < row_count:
+                row_column = owner_column
+                column_first = owner_first
+                column_points = owner_points
+                lambda_tau = owner_lambda
+                torsion_bias = owner_bias
+                friction = owner_friction
+                friction_dynamic = owner_friction_dynamic
 
         # The free rigid body that a lane's point touches, if this tree solves it, with its half
         # when two trees share it: with patch friction the body of the lane's row, which may be
@@ -1256,7 +1360,7 @@ def make_dense_substep_kernel(
                 group_external = subgroup_shuffle_int(point_external, source, wp.int32(width))
                 group_half = subgroup_shuffle_int(point_half, source, wp.int32(width))
                 group_external_slot = subgroup_shuffle_int(external_slot, source, wp.int32(width))
-            gathered_row = packed_row(chunk, point_total, first_row)
+            gathered_row = packed_row(chunk, torsion, point_total, first_row)
             if group < group_count:
                 body = row_body[packed_articulation, gathered_row]
                 wrench0 = row_wrench[packed_articulation, gathered_row]
@@ -1366,6 +1470,10 @@ def make_dense_substep_kernel(
                             if group_external >= wp.int32(0):
                                 direction = -wp.spatial_top(wrench)
                                 moment = wp.cross(row_point - bodies.position[group_external], direction)
+                                if wp.static(patch):
+                                    if first_row >= torsion_lane:
+                                        # A torsion row: a pure couple about the patch normal.
+                                        moment = -wp.spatial_bottom(wrench)
                                 linear_velocity = bodies.velocity[group_external]
                                 angular_velocity = bodies.angular_velocity[group_external]
                                 whitening = wp.float32(1.0)
@@ -1479,11 +1587,13 @@ def make_dense_substep_kernel(
                 lambda_row = wp.float32(0.0)
                 if lane < chunk_points:
                     lambda_row = cc_get_normal_lambda(cc, contact)
-                elif lane < row_count:
+                elif lane < torsion_lane:
                     tangent = lane - chunk_points
                     lambda_row = patch_lambda[packed_articulation, chunk[2] + (tangent >> wp.int32(1))][
                         tangent & wp.int32(1)
                     ]
+                elif lane < row_count:
+                    lambda_row = lambda_tau
                 for r in range(row_count):
                     w += lane_float(lambda_row, r) * row_entries(shared, r, positions, dofs)
             else:
@@ -1611,6 +1721,7 @@ def make_dense_substep_kernel(
                         delta_n = update[0]
                         lambda_n = update[1]
                         _store(shared, wp.int32(point_load_base) + point, update[2])
+                        _store(shared, wp.int32(point_moment_base) + point, update[2] * point_lever)
                         # Columns that continue in another chunk read the load from there.
                         normal_load[packed_articulation, chunk[0] + point] = update[2]
                     w += lane_float(delta_n, point) * entries
@@ -1646,57 +1757,103 @@ def make_dense_substep_kernel(
                     )
             if wp.static(patch):
                 # The chunk's columns' tangent rows, after the normals; they read the normal loads.
+                # A column's torsion row is solved beside its tangents, on its own lane, from the
+                # same velocities: the tangent block and the torsion row form a Jacobi step.
                 for column_offset in range(chunk[3] - chunk[2]):
                     row = chunk_points + wp.int32(2) * wp.int32(column_offset)
+                    twisting = ((torsion_mask >> row) & wp.int32(1)) != wp.int32(0)
+                    torsion_row = row
+                    if twisting:
+                        torsion_row = torsion_lane + _bit_count(torsion_mask & ((wp.int32(1) << row) - wp.int32(1)))
                     delta_t = wp.vec2f(0.0, 0.0)
+                    delta_tau = wp.float32(0.0)
                     entries_t0 = row_entries(shared, row, positions, dofs)
                     entries_t1 = row_entries(shared, row + wp.int32(1), positions, dofs)
                     change_t = wp.vec2f(group_sum(wp.dot(entries_t0, w)), group_sum(wp.dot(entries_t1, w)))
-                    if lane == row:
+                    entries_tau = lane_vector()
+                    change_tau = wp.float32(0.0)
+                    if twisting:
+                        entries_tau = row_entries(shared, torsion_row, positions, dofs)
+                        change_tau = group_sum(wp.dot(entries_tau, w))
+                    if lane == row or (twisting and lane == torsion_row):
                         load_sum = wp.float32(0.0)
                         for offset in range(column_points):
                             column_point = column_first + wp.int32(offset)
                             if column_point < chunk[1]:
-                                load_sum += _load(shared, wp.int32(point_load_base) + column_point - chunk[0])
+                                if lane == row:
+                                    load_sum += _load(shared, wp.int32(point_load_base) + column_point - chunk[0])
+                                else:
+                                    load_sum += _load(shared, wp.int32(point_moment_base) + column_point - chunk[0])
                             else:
-                                load_sum += normal_load[packed_articulation, column_point]
-                        tangent_update = _patch_tangent_rows_update(
-                            lambda_t,
-                            wp.vec2f(
-                                _load(shared, wp.int32(start_velocity_base) + row) + change_t[0],
-                                _load(shared, wp.int32(start_velocity_base) + row + wp.int32(1)) + change_t[1],
-                            ),
-                            bias_t,
-                            wp.vec3(
-                                _load(shared, wp.int32(row_mass_base) + row),
-                                coupling[0],
-                                _load(shared, wp.int32(row_mass_base) + row + wp.int32(1)),
-                            ),
-                            load_sum,
-                            friction,
-                            friction_dynamic,
-                            sor_boost,
-                        )
-                        delta_t = tangent_update.delta
-                        lambda_t = tangent_update.lambda_new
+                                load = normal_load[packed_articulation, column_point]
+                                if lane != row:
+                                    load *= point_twist[packed_articulation, column_point][2]
+                                load_sum += load
+                        if lane == row:
+                            tangent_update = _patch_tangent_rows_update(
+                                lambda_t,
+                                wp.vec2f(
+                                    _load(shared, wp.int32(start_velocity_base) + row) + change_t[0],
+                                    _load(shared, wp.int32(start_velocity_base) + row + wp.int32(1)) + change_t[1],
+                                ),
+                                bias_t,
+                                wp.vec3(
+                                    _load(shared, wp.int32(row_mass_base) + row),
+                                    coupling[0],
+                                    _load(shared, wp.int32(row_mass_base) + row + wp.int32(1)),
+                                ),
+                                load_sum,
+                                friction,
+                                friction_dynamic,
+                                sor_boost,
+                            )
+                            delta_t = tangent_update.delta
+                            lambda_t = tangent_update.lambda_new
+                        else:
+                            torsion_impulse = _patch_torsion_update(
+                                lambda_tau,
+                                _load(shared, wp.int32(start_velocity_base) + torsion_row) + change_tau,
+                                torsion_bias,
+                                _load(shared, wp.int32(row_mass_base) + torsion_row),
+                                load_sum,
+                                friction,
+                                friction_dynamic,
+                            )
+                            delta_tau = torsion_impulse - lambda_tau
+                            lambda_tau = torsion_impulse
                     w += lane_float(delta_t[0], row) * entries_t0 + lane_float(delta_t[1], row) * entries_t1
+                    if twisting:
+                        w += lane_float(delta_tau, torsion_row) * entries_tau
         if wp.static(not patch):
             if lane < chunk_points and sweeps > wp.int32(0) and point_state.skip == wp.int32(0):
                 cc_set_normal_lambda(cc, contact, point_lam[0])
                 cc_set_tangent1_lambda(cc, contact, point_lam[1])
                 cc_set_tangent2_lambda(cc, contact, point_lam[2])
         if wp.static(patch):
-            # Store the swept impulses; a patch shares its impulse evenly among its points.
+            # Store the swept impulses: a patch shares its tangent impulse evenly among its
+            # points, which carry its torsion as forces about its centroid.
             if sweeps > wp.int32(0):
+                own_torsion_lane = torsion_lane + _bit_count(torsion_mask & ((wp.int32(1) << lane) - wp.int32(1)))
+                swept_tau = subgroup_shuffle_float(
+                    lambda_tau, wp.min(own_torsion_lane, wp.int32(width - 1)), wp.int32(width)
+                )
+                if column_torsion:
+                    lambda_tau = swept_tau
                 if lane < chunk_points:
                     cc_set_normal_lambda(cc, contact, lambda_n)
                 elif column_owner:
-                    patch_lambda[packed_articulation, column_ordinal] = lambda_t
-                    point_lambda = lambda_t * (wp.float32(1.0) / wp.float32(column_points))
-                    for offset in range(column_points):
-                        column_contact = point_contact[packed_articulation, column_first + wp.int32(offset)]
-                        cc_set_tangent1_lambda(cc, column_contact, point_lambda[0])
-                        cc_set_tangent2_lambda(cc, column_contact, point_lambda[1])
+                    patch_impulse = wp.vec3(lambda_t[0], lambda_t[1], lambda_tau)
+                    patch_lambda[packed_articulation, column_ordinal] = patch_impulse
+                    _store_patch_point_impulses(
+                        cc,
+                        packed_articulation,
+                        column_first,
+                        column_points,
+                        point_contact,
+                        point_twist,
+                        patch_impulse,
+                        inv_lever_sq,
+                    )
 
         # M^-1 J^T lambda = L^-1 w.
         if dofs[0] >= wp.int32(0):
@@ -1928,8 +2085,9 @@ def make_dense_substep_kernel(
         row_body_pair: wp.array2d[wp.int32],
         row_wrench_pair: wp.array2d[wp.spatial_vector],
         row_velocity: wp.array2d[wp.float32],
-        patch_lambda: wp.array2d[wp.vec2],
+        patch_lambda: wp.array2d[wp.vec3],
         normal_load: wp.array2d[wp.float32],
+        point_twist: wp.array2d[wp.vec3],
         point_coupling: wp.array2d[wp.vec3],
         row_cache: wp.array2d[wp.float32],
         dof_parameters: wp.array2d[wp.float32],
@@ -2249,18 +2407,90 @@ def make_dense_substep_kernel(
                 )
                 page_points = point_count[packed_articulation]
                 column_start = wp.bool(False)
+                torsion_start = wp.bool(False)
+                torsion_base = wp.int32(0)
                 if wp.static(patch):
                     if lane < page_points:
-                        column_start = lane == wp.int32(0) or (
-                            point_column[packed_articulation, lane] != point_column[packed_articulation, lane - 1]
+                        column_start = lane == wp.int32(0)
+                        if lane > wp.int32(0):
+                            column_start = (
+                                point_column[packed_articulation, lane] != point_column[packed_articulation, lane - 1]
+                            )
+                        if column_start:
+                            torsion_start = _patch_has_torsion(packed_articulation, lane, page_points, point_column)
+                    column_mask = subgroup_ballot(column_start, wp.int32(width))
+                    # The page's torsion rows follow its points' normals and columns' tangents.
+                    torsion_base = page_points + wp.int32(2) * _bit_count(column_mask)
+                    if not gathered:
+                        _gather_patch_torsion_rows(
+                            articulation,
+                            lane,
+                            wp.int32(width),
+                            page,
+                            wp.bool(False),
+                            columns,
+                            bodies,
+                            point_count,
+                            row_count,
+                            point_column,
+                            point0,
+                            normal,
+                            tangent0,
+                            point_twist,
+                            row_body,
+                            row_wrench,
+                            row_body_pair,
+                            row_wrench_pair,
+                            row_velocity,
                         )
-                    if wp.static(not relax) and lane == wp.int32(0):
-                        warm_patch_impulses(
-                            cc, packed_articulation, page_points, point_contact, point_column, patch_lambda
-                        )
+                        torsion_rows = _bit_count(subgroup_ballot(torsion_start, wp.int32(width)))
+                        sync_group()
+                        if lane == wp.int32(0):
+                            row_count[packed_articulation] = torsion_base + torsion_rows
+                    if wp.static(not relax):
+                        # Each column's first lane sets the column's patch impulse from its points'.
+                        if column_start:
+                            end = lane + wp.int32(1)
+                            while end < page_points and (
+                                point_column[packed_articulation, end] == point_column[packed_articulation, lane]
+                            ):
+                                end += wp.int32(1)
+                            patch_lambda[
+                                packed_articulation, _bit_count(column_mask & ((wp.int32(1) << lane) - wp.int32(1)))
+                            ] = _patch_warm_impulse(
+                                cc, packed_articulation, lane, end - lane, point_contact, point_twist
+                            )
                     sync_group()
                 # Chunks of rows that fit the lanes; several chunks alternate within each sweep.
                 chunks = (page_points + wp.int32(chunk_capacity - 1)) // wp.int32(chunk_capacity)
+                chunk_bounds = _chunk_bounds_vector()
+                if wp.static(patch):
+                    # Each patch chunk takes the next points while their rows fit the lanes.
+                    point_rows = wp.int32(0)
+                    if lane < page_points:
+                        point_rows = wp.int32(1)
+                        if column_start:
+                            point_rows += wp.int32(2)
+                        if torsion_start:
+                            point_rows += wp.int32(1)
+                    rows_through = _subgroup_inclusive_sum_int(point_rows)
+                    chunks = wp.int32(0)
+                    chunk_start = wp.int32(0)
+                    while chunk_start < page_points:
+                        rows_before = subgroup_shuffle_int(
+                            rows_through, wp.max(chunk_start - wp.int32(1), wp.int32(0)), wp.int32(width)
+                        )
+                        if chunk_start == wp.int32(0):
+                            rows_before = wp.int32(0)
+                        fits = (
+                            lane >= chunk_start
+                            and lane < page_points
+                            and lane < chunk_start + wp.int32(chunk_capacity)
+                            and rows_through - rows_before <= wp.int32(_PATCH_CHUNK_ROWS)
+                        )
+                        chunk_start += _bit_count(subgroup_ballot(fits, wp.int32(width)))
+                        chunks += wp.int32(1)
+                        chunk_bounds[chunks] = chunk_start
                 # Several chunks first apply every chunk's accumulated impulses, then sweep in turn.
                 rounds = wp.int32(1)
                 sweeps = iterations
@@ -2287,18 +2517,32 @@ def make_dense_substep_kernel(
                             chunk_index = chunks - wp.int32(1) - wp.int32(chunk_offset)
                         first = wp.int32(chunk_capacity) * chunk_index
                         last = wp.min(first + wp.int32(chunk_capacity), page_points)
+                        if wp.static(patch):
+                            first = chunk_bounds[chunk_index]
+                            last = chunk_bounds[chunk_index + wp.int32(1)]
                         chunk = wp.vec4i(
                             first,
                             last,
                             subgroup_sum_int(wp.where(column_start and lane < first, 1, 0), wp.int32(width)),
                             subgroup_sum_int(wp.where(column_start and lane < last, 1, 0), wp.int32(width)),
                         )
+                        chunk_torsion = wp.vec2i(0, 0)
+                        if wp.static(patch):
+                            torsion_first = subgroup_sum_int(
+                                wp.where(torsion_start and lane < first, 1, 0), wp.int32(width)
+                            )
+                            chunk_torsion = wp.vec2i(
+                                torsion_base + torsion_first,
+                                subgroup_sum_int(wp.where(torsion_start and lane < last, 1, 0), wp.int32(width))
+                                - torsion_first,
+                            )
                         solve_chunk(
                             shared,
                             articulation,
                             lane,
                             page,
                             chunk,
+                            chunk_torsion,
                             joint_start,
                             dof_start,
                             n,
@@ -2326,6 +2570,7 @@ def make_dense_substep_kernel(
                             row_velocity,
                             patch_lambda,
                             normal_load,
+                            point_twist,
                             joint_qd,
                             point_coupling,
                             round_offset == wp.int32(0),
@@ -2888,6 +3133,7 @@ class DenseSubstep:
                     contact.row_velocity,
                     contact.patch_lambda,
                     contact.normal_load,
+                    contact.point_twist,
                     contact.point_coupling,
                     self._row_cache(bucket, kernel.row_cache_shape),
                     self._dof_parameters,

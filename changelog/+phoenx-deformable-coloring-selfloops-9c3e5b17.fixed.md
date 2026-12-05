@@ -1,0 +1,1 @@
+Fix intermittent access-violation crashes when creating ``SolverPhoenX`` for cloth with bending edges. The host colouring of deformable rows passed self-loops from boundary hinges to the native graph colouring, which wrote out of bounds.

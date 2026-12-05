@@ -372,6 +372,34 @@ def _select_articulations(model: Model, selection: Sequence[int] | Sequence[str]
     return mask
 
 
+def _actuated_reduced_link_slots(model: Model, owned_joint_mask: np.ndarray) -> np.ndarray:
+    """Return a per body slot mask of the links of reduced articulations with an actuated DOF.
+
+    A DOF is actuated when it has drive gains or a target mode, effort included.
+    """
+    joint_count = int(model.joint_count)
+    slots = np.zeros(int(model.body_count) + 1, dtype=np.int32)
+    if joint_count == 0 or model.joint_articulation is None:
+        return slots
+    owned = np.zeros(joint_count, dtype=bool)
+    owned[: len(owned_joint_mask)] = np.asarray(owned_joint_mask, dtype=bool)[:joint_count]
+    dof_start = model.joint_qd_start.numpy()
+    ke = model.joint_target_ke.numpy()
+    kd = model.joint_target_kd.numpy()
+    mode = model.joint_target_mode.numpy() if model.joint_target_mode is not None else np.zeros_like(ke, dtype=np.int32)
+    actuated_dof = (ke > 0.0) | (kd > 0.0) | (mode != int(newton.JointTargetMode.NONE))
+    articulation = model.joint_articulation.numpy()
+    child = model.joint_child.numpy()
+    actuated_articulations = set()
+    for joint in np.flatnonzero(owned):
+        if np.any(actuated_dof[dof_start[joint] : dof_start[joint + 1]]):
+            actuated_articulations.add(int(articulation[joint]))
+    for joint in np.flatnonzero(owned):
+        if int(articulation[joint]) in actuated_articulations and child[joint] >= 0:
+            slots[child[joint] + 1] = 1
+    return slots
+
+
 class SolverPhoenX(SolverBase):
     """Newton :class:`SolverBase` wrapper around :class:`PhoenXWorld`.
 
@@ -1636,6 +1664,10 @@ class SolverPhoenX(SolverBase):
                         "a CUDA device, reduced_backend 'auto' or 'dense', and a scene it can run"
                     )
                 self.world.set_reduced_articulation(self._reduced_articulation, joint_pgs_enabled)
+                if self._sleeping_enabled:
+                    self.world.set_sleeping_load_bearing(
+                        _actuated_reduced_link_slots(model, self._reduced_articulation.owned_joint_mask_np)
+                    )
                 if dynamic_capacity is not None and dynamic_capacity.body_count:
                     # Reserved rows are static until filled; runtime bodies need gravity and integration.
                     self.world._has_maximal_dynamic_bodies = True
@@ -1781,6 +1813,7 @@ class SolverPhoenX(SolverBase):
             if pipeline is None:
                 raise RuntimeError("PhoenX deformable contacts require a CollisionPipeline")
             self.world.setup_official_deformable_contacts(model, pipeline)
+            self.world.enable_cloth_contact_response(model)
         self._collision_pipeline = getattr(model, "_collision_pipeline", None)
         if model.shape_count > 0:
             # Rolling cylinders keep their side contacts' witnesses on their axes; runtime

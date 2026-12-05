@@ -20,6 +20,7 @@ from newton._src.geometry.active_prefix_sort import (
 from newton._src.geometry.flags import ShapeFlags
 from newton._src.sim import Model
 from newton._src.solvers.phoenx.articulations.reduced_contact import (
+    _deferred_link_delta_twist,
     _deferred_point_velocity,
     _external_owner,
     _point_velocity,
@@ -85,7 +86,10 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
     cc_set_tangent1_lambda,
     cc_set_tangent2_lambda,
 )
-from newton._src.solvers.phoenx.constraints.contact_patch_friction import contact_patch_project_velocity_update
+from newton._src.solvers.phoenx.constraints.contact_patch_friction import (
+    contact_patch_project_torsion,
+    contact_patch_project_velocity_update,
+)
 from newton._src.solvers.phoenx.constraints.contact_projection import (
     contact_project_coupled_velocity_update_no_soft_pd,
     contact_project_friction_metric,
@@ -1197,6 +1201,187 @@ def _gather_reduced_contact_blocks_kernel(
 
 
 @wp.func
+def _deferred_angular_velocity(bodies: BodyContainer, body: wp.int32) -> wp.vec3:
+    """Angular velocity of a body, with a link's pending generalized change."""
+    omega = bodies.angular_velocity[body]
+    if bodies.reduced.body_articulation[body] >= wp.int32(0):
+        omega += wp.spatial_bottom(_deferred_link_delta_twist(bodies, body))
+    return omega
+
+
+@wp.func
+def _patch_spin_velocity(
+    bodies: BodyContainer, body0: wp.int32, body1: wp.int32, axis: wp.vec3, link_velocity: wp.bool
+) -> wp.float32:
+    """Start velocity of a patch torsion row: the spin of ``body1`` against ``body0`` about ``axis``.
+
+    Without ``link_velocity`` it leaves out the articulations' links and the free bodies
+    a fused substep solves, as the point rows do.
+    """
+    spin = wp.vec3(0.0)
+    if link_velocity:
+        spin = _deferred_angular_velocity(bodies, body1) - _deferred_angular_velocity(bodies, body0)
+    else:
+        if bodies.reduced.body_articulation[body1] < wp.int32(0) and _external_owner(bodies, body1) == wp.int32(-1):
+            spin += bodies.angular_velocity[body1]
+        if bodies.reduced.body_articulation[body0] < wp.int32(0) and _external_owner(bodies, body0) == wp.int32(-1):
+            spin -= bodies.angular_velocity[body0]
+    return wp.dot(spin, axis)
+
+
+@wp.func
+def _patch_twists(
+    packed_articulation: wp.int32,
+    first: wp.int32,
+    count: wp.int32,
+    point0: wp.array2d[wp.vec3],
+    normal: wp.array2d[wp.vec3],
+    tangent0: wp.array2d[wp.vec3],
+    point_twist: wp.array2d[wp.vec3],
+) -> wp.vec3:
+    """Store the twist of each of a column's points and return the column's mean unit normal.
+
+    A point's twist is ``(t0 . v, t1 . v, |rho|)`` with ``v = a x rho``, its lever ``rho``
+    about the centroid in the plane of the mean normal ``a``: a couple ``tau`` about ``a``
+    spreads over the points as the forces ``tau v / sum |rho|^2``, and the points' tangent
+    impulses ``(l0, l1)`` add up to the couple ``sum l0 t0 . v + l1 t1 . v``.
+    """
+    center = wp.vec3(0.0)
+    axis = wp.vec3(0.0)
+    for offset in range(count):
+        center += point0[packed_articulation, first + offset]
+        axis += normal[packed_articulation, first + offset]
+    center = center / wp.float32(count)
+    length = wp.length(axis)
+    if length > wp.float32(0.0):
+        axis = axis / length
+    for offset in range(count):
+        point = first + offset
+        lever = point0[packed_articulation, point] - center
+        lever = lever - wp.dot(lever, axis) * axis
+        twist = wp.cross(axis, lever)
+        tangent_0 = tangent0[packed_articulation, point]
+        tangent_1 = wp.cross(normal[packed_articulation, point], tangent_0)
+        point_twist[packed_articulation, point] = wp.vec3(
+            wp.dot(tangent_0, twist), wp.dot(tangent_1, twist), wp.length(lever)
+        )
+    return axis
+
+
+@wp.func
+def _patch_has_torsion(
+    packed_articulation: wp.int32, point: wp.int32, point_total: wp.int32, point_column: wp.array2d[wp.int32]
+) -> wp.bool:
+    """Return whether the column that starts at ``point`` has a torsion row: whether it has a
+    second point in the page. A single point has no lever about its patch's centroid."""
+    result = wp.bool(False)
+    if point + wp.int32(1) < point_total:
+        result = point_column[packed_articulation, point + wp.int32(1)] == point_column[packed_articulation, point]
+    return result
+
+
+@wp.func
+def _patch_warm_impulse(
+    cc: ContactContainer,
+    packed_articulation: wp.int32,
+    first: wp.int32,
+    count: wp.int32,
+    point_contact: wp.array2d[wp.int32],
+    point_twist: wp.array2d[wp.vec3],
+) -> wp.vec3:
+    """Return a column's patch impulse ``(tangent0, tangent1, torsion)`` from its points' accumulated impulses.
+
+    The points share the tangent impulse evenly and carry the torsion as forces about the
+    centroid, see :func:`_store_patch_point_impulses`.
+    """
+    result = wp.vec3(0.0)
+    for offset in range(count):
+        point = first + offset
+        contact = point_contact[packed_articulation, point]
+        lambda1 = cc_get_tangent1_lambda(cc, contact)
+        lambda2 = cc_get_tangent2_lambda(cc, contact)
+        twist = point_twist[packed_articulation, point]
+        result += wp.vec3(lambda1, lambda2, lambda1 * twist[0] + lambda2 * twist[1])
+    return result
+
+
+@wp.func
+def _store_patch_point_impulses(
+    cc: ContactContainer,
+    packed_articulation: wp.int32,
+    first: wp.int32,
+    count: wp.int32,
+    point_contact: wp.array2d[wp.int32],
+    point_twist: wp.array2d[wp.vec3],
+    patch_impulse: wp.vec3,
+    inv_lever_sq: wp.float32,
+):
+    """Spread a column's patch impulse over its points: the tangent impulse evenly and the couple
+    ``tau`` as the forces ``tau v_i / sum |rho|^2`` of the points' twists, given ``1 / sum |rho|^2``
+    (zero for a column without a torsion row).
+    """
+    inv_count = wp.float32(1.0) / wp.float32(count)
+    spread = patch_impulse[2] * inv_lever_sq
+    torsion = inv_lever_sq > wp.float32(0.0)
+    for offset in range(count):
+        point = first + offset
+        contact = point_contact[packed_articulation, point]
+        lambda1 = patch_impulse[0] * inv_count
+        lambda2 = patch_impulse[1] * inv_count
+        if torsion:
+            twist = point_twist[packed_articulation, point]
+            lambda1 += spread * twist[0]
+            lambda2 += spread * twist[1]
+        cc_set_tangent1_lambda(cc, contact, lambda1)
+        cc_set_tangent2_lambda(cc, contact, lambda2)
+
+
+@wp.func
+def _patch_torsion_terms(
+    cc: ContactContainer,
+    packed_articulation: wp.int32,
+    first: wp.int32,
+    count: wp.int32,
+    point_contact: wp.array2d[wp.int32],
+    point_twist: wp.array2d[wp.vec3],
+    use_bias: wp.bool,
+) -> wp.vec2:
+    """Return a column's torsion bias, the spin that recovers its points' tangent drift
+    about the centroid, and ``1 / sum |rho|^2``."""
+    moment = wp.float32(0.0)
+    lever_sq = wp.float32(0.0)
+    for offset in range(count):
+        point = first + offset
+        twist = point_twist[packed_articulation, point]
+        if use_bias:
+            contact = point_contact[packed_articulation, point]
+            moment += cc_get_bias_t1(cc, contact) * twist[0] + cc_get_bias_t2(cc, contact) * twist[1]
+        lever_sq += twist[2] * twist[2]
+    if lever_sq > wp.float32(1.0e-12):
+        inv_lever_sq = wp.float32(1.0) / lever_sq
+        return wp.vec2(moment * inv_lever_sq, inv_lever_sq)
+    return wp.vec2(0.0)
+
+
+@wp.func
+def _patch_torsion_update(
+    torsion_old: wp.float32,
+    velocity: wp.float32,
+    bias: wp.float32,
+    inverse_mass: wp.float32,
+    load_lever: wp.float32,
+    friction: wp.float32,
+    friction_dynamic: wp.float32,
+) -> wp.float32:
+    """Solve a patch torsion row; ``load_lever`` is ``sum(N_i |rho_i|)`` of the column's points."""
+    if not (inverse_mass > wp.float32(1.0e-12)):
+        return torsion_old
+    return contact_patch_project_torsion(
+        torsion_old, velocity + bias, wp.float32(1.0) / inverse_mass, load_lever, friction, friction_dynamic
+    )
+
+
+@wp.func
 def _gather_packed_patch_points(
     articulation: wp.int32,
     lane: wp.int32,
@@ -1231,7 +1416,8 @@ def _gather_packed_patch_points(
     """Gather one page of an articulation's contact points into normal rows and per-column tangent rows.
 
     Pages hold ``page_points`` points; ``lane_count`` lanes stride over them. Each
-    column's two tangent rows average its points' tangent wrenches and velocities.
+    column's two tangent rows average its points' tangent wrenches and velocities;
+    :func:`_gather_patch_torsion_rows` adds the columns' torsion rows after them.
     Without ``link_velocity``, row velocities leave out the articulation's links,
     which callers add from the generalized rates.
     """
@@ -1394,7 +1580,68 @@ def _gather_packed_patch_points(
             point_offset = column_end
 
     sync_lanes()
-    if active and lane == wp.int32(0):
+    if lane_count >= page_points:
+        # A lane per point: each column's first lane sums its points' scratch rows, and every
+        # lane has read them before any writes the column rows over them.
+        column_first = active and lane < count
+        if column_first and lane > wp.int32(0):
+            column_first = point_column[packed_articulation, lane] != point_column[packed_articulation, lane - 1]
+        tangent1_sum = wp.spatial_vector()
+        tangent2_sum = wp.spatial_vector()
+        pair1_sum = wp.spatial_vector()
+        pair2_sum = wp.spatial_vector()
+        velocity1_sum = wp.float32(0.0)
+        velocity2_sum = wp.float32(0.0)
+        column_ordinal = wp.int32(0)
+        column_total = wp.int32(0)
+        inv_count = wp.float32(0.0)
+        source = wp.int32(_POINTS_PER_PAGE) + wp.int32(2) * lane
+        body1 = wp.int32(0)
+        body2 = wp.int32(0)
+        body_pair = wp.int32(0)
+        for earlier in range(count):
+            starts = earlier == 0
+            if earlier > 0:
+                starts = (
+                    point_column[packed_articulation, earlier]
+                    != point_column[packed_articulation, earlier - wp.int32(1)]
+                )
+            if starts:
+                column_total += wp.int32(1)
+                if earlier < lane:
+                    column_ordinal += wp.int32(1)
+        if column_first:
+            column = point_column[packed_articulation, lane]
+            point = lane
+            while point < count and point_column[packed_articulation, point] == column:
+                scratch = wp.int32(_POINTS_PER_PAGE) + wp.int32(2) * point
+                tangent1_sum += row_wrench[packed_articulation, scratch]
+                tangent2_sum += row_wrench[packed_articulation, scratch + wp.int32(1)]
+                pair1_sum += row_wrench_pair[packed_articulation, scratch]
+                pair2_sum += row_wrench_pair[packed_articulation, scratch + wp.int32(1)]
+                velocity1_sum += row_velocity[packed_articulation, scratch]
+                velocity2_sum += row_velocity[packed_articulation, scratch + wp.int32(1)]
+                point += wp.int32(1)
+            inv_count = wp.float32(1.0) / wp.float32(point - lane)
+            body1 = row_body[packed_articulation, source]
+            body2 = row_body[packed_articulation, source + wp.int32(1)]
+            body_pair = row_body_pair[packed_articulation, source]
+        sync_lanes()
+        if column_first:
+            target = count + wp.int32(2) * column_ordinal
+            row_body[packed_articulation, target] = body1
+            row_wrench[packed_articulation, target] = tangent1_sum * inv_count
+            row_body_pair[packed_articulation, target] = body_pair
+            row_wrench_pair[packed_articulation, target] = pair1_sum * inv_count
+            row_body_pair[packed_articulation, target + wp.int32(1)] = body_pair
+            row_wrench_pair[packed_articulation, target + wp.int32(1)] = pair2_sum * inv_count
+            row_velocity[packed_articulation, target] = velocity1_sum * inv_count
+            row_body[packed_articulation, target + wp.int32(1)] = body2
+            row_wrench[packed_articulation, target + wp.int32(1)] = tangent2_sum * inv_count
+            row_velocity[packed_articulation, target + wp.int32(1)] = velocity2_sum * inv_count
+        if active and lane == wp.int32(0):
+            row_count[packed_articulation] = count + wp.int32(2) * column_total
+    elif active and lane == wp.int32(0):
         point = wp.int32(0)
         column_ordinal = wp.int32(0)
         while point < count:
@@ -1432,6 +1679,110 @@ def _gather_packed_patch_points(
         row_count[packed_articulation] = count + wp.int32(2) * column_ordinal
 
 
+@wp.func
+def _gather_patch_torsion_rows(
+    articulation: wp.int32,
+    lane: wp.int32,
+    lane_count: wp.int32,
+    page: wp.int32,
+    link_velocity: wp.bool,
+    columns: ContactColumnContainer,
+    bodies: BodyContainer,
+    point_count: wp.array[wp.int32],
+    row_count: wp.array[wp.int32],
+    point_column: wp.array2d[wp.int32],
+    point0: wp.array2d[wp.vec3],
+    normal: wp.array2d[wp.vec3],
+    tangent0: wp.array2d[wp.vec3],
+    point_twist: wp.array2d[wp.vec3],
+    row_body: wp.array2d[wp.int32],
+    row_wrench: wp.array2d[wp.spatial_vector],
+    row_body_pair: wp.array2d[wp.int32],
+    row_wrench_pair: wp.array2d[wp.spatial_vector],
+    row_velocity: wp.array2d[wp.float32],
+):
+    """Add a gathered page's torsion rows after its tangent rows, one per column of two or more points.
+
+    A torsion row is the couple about the column's mean normal on the articulated link (and its
+    pair link), with the spin of the bodies as start velocity. The columns' points keep their
+    twists, see :func:`_patch_twists`. ``lane_count`` lanes call this after the page's gather,
+    each for the columns that start at its points; then one lane adds the rows to the page's row
+    count with :func:`_count_patch_torsion_rows`.
+    """
+    packed_articulation = articulation * wp.int32(_CACHED_PAGE_COUNT) + wp.min(page, wp.int32(_CACHED_PAGE_COUNT - 1))
+    count = point_count[packed_articulation]
+    base = row_count[packed_articulation]
+    point = lane
+    while point < count:
+        first_in_column = point == wp.int32(0)
+        if point > wp.int32(0):
+            first_in_column = (
+                point_column[packed_articulation, point] != point_column[packed_articulation, point - wp.int32(1)]
+            )
+        if first_in_column:
+            if not _patch_has_torsion(packed_articulation, point, count, point_column):
+                point_twist[packed_articulation, point] = wp.vec3(0.0)
+            else:
+                column = point_column[packed_articulation, point]
+                # The row follows those of the columns with torsion that start earlier.
+                row = base
+                for earlier in range(point):
+                    if earlier == 0 or (
+                        point_column[packed_articulation, earlier]
+                        != point_column[packed_articulation, earlier - wp.int32(1)]
+                    ):
+                        if _patch_has_torsion(packed_articulation, earlier, count, point_column):
+                            row += wp.int32(1)
+                end = point + wp.int32(1)
+                while end < count and point_column[packed_articulation, end] == column:
+                    end += wp.int32(1)
+                axis = _patch_twists(packed_articulation, point, end - point, point0, normal, tangent0, point_twist)
+                body0 = contact_get_body1(columns, column)
+                body1 = contact_get_body2(columns, column)
+                # As the point rows: the couple acts reversed on the articulated link when it is the
+                # column's first body, and forward on the second link of a pair within one tree.
+                articulation_body = body0
+                sign = wp.float32(-1.0)
+                if bodies.reduced.body_articulation[body0] < wp.int32(0):
+                    articulation_body = body1
+                    sign = wp.float32(1.0)
+                pair_body = wp.int32(-1)
+                pair_scale = wp.float32(0.0)
+                if (
+                    bodies.reduced.body_articulation[body0] >= wp.int32(0)
+                    and bodies.reduced.body_articulation[body0] == bodies.reduced.body_articulation[body1]
+                ):
+                    pair_body = body1 - wp.int32(1)
+                    pair_scale = wp.float32(1.0)
+                row_body[packed_articulation, row] = articulation_body - wp.int32(1)
+                row_wrench[packed_articulation, row] = wp.spatial_vector(wp.vec3(0.0), sign * axis)
+                row_body_pair[packed_articulation, row] = pair_body
+                row_wrench_pair[packed_articulation, row] = wp.spatial_vector(wp.vec3(0.0), pair_scale * axis)
+                row_velocity[packed_articulation, row] = _patch_spin_velocity(bodies, body0, body1, axis, link_velocity)
+        point += lane_count
+
+
+@wp.func
+def _count_patch_torsion_rows(
+    articulation: wp.int32,
+    page: wp.int32,
+    point_count: wp.array[wp.int32],
+    row_count: wp.array[wp.int32],
+    point_column: wp.array2d[wp.int32],
+):
+    """Add a page's torsion rows to its row count, after :func:`_gather_patch_torsion_rows`."""
+    packed_articulation = articulation * wp.int32(_CACHED_PAGE_COUNT) + wp.min(page, wp.int32(_CACHED_PAGE_COUNT - 1))
+    count = point_count[packed_articulation]
+    rows = row_count[packed_articulation]
+    for point in range(count):
+        if point == 0 or (
+            point_column[packed_articulation, point] != point_column[packed_articulation, point - wp.int32(1)]
+        ):
+            if _patch_has_torsion(packed_articulation, point, count, point_column):
+                rows += wp.int32(1)
+    row_count[packed_articulation] = rows
+
+
 @wp.kernel(enable_backward=False, module="reduced_contact_gather_patch_packed")
 def _gather_reduced_contact_patch_blocks_packed_kernel(
     schedule_section_end: wp.array[wp.int32],
@@ -1458,6 +1809,7 @@ def _gather_reduced_contact_patch_blocks_packed_kernel(
     row_body_pair: wp.array2d[wp.int32],
     row_wrench_pair: wp.array2d[wp.spatial_vector],
     row_velocity: wp.array2d[wp.float32],
+    point_twist: wp.array2d[wp.vec3],
 ):
     articulation, lane = wp.tid()
     _gather_packed_patch_points(
@@ -1491,6 +1843,32 @@ def _gather_reduced_contact_patch_blocks_packed_kernel(
         row_wrench_pair,
         row_velocity,
     )
+    sync_lanes()
+    _gather_patch_torsion_rows(
+        articulation,
+        lane,
+        wp.int32(_PACKED_GATHER_TILE_WIDTH),
+        page_index[0],
+        wp.bool(True),
+        columns,
+        bodies,
+        point_count,
+        row_count,
+        point_column,
+        point0,
+        normal,
+        tangent0,
+        point_twist,
+        row_body,
+        row_wrench,
+        row_body_pair,
+        row_wrench_pair,
+        row_velocity,
+    )
+    # The page's torsion rows follow its tangent rows once every lane has read their count.
+    sync_lanes()
+    if lane == wp.int32(0):
+        _count_patch_torsion_rows(articulation, page_index[0], point_count, row_count, point_column)
 
 
 @wp.func
@@ -1825,25 +2203,43 @@ def _finalize_reduced_contact_patch_rows_kernel(
         row_velocity[packed_articulation, scratch] = wp.dot(relative, t0)
         row_velocity[packed_articulation, scratch + wp.int32(1)] = wp.dot(relative, wp.cross(n, t0))
 
+    has_torsion = first_in_column and _patch_has_torsion(packed_articulation, point, active_count, point_column)
+    torsion_counts = _warp_bool_prefix_count(has_torsion)
     sync_lanes()
-    if not first_in_column:
-        return
-
-    column = point_column[packed_articulation, point]
     velocity1_sum = wp.float32(0.0)
     velocity2_sum = wp.float32(0.0)
+    spin = wp.float32(0.0)
     column_points = wp.int32(0)
-    column_point = point
-    while column_point < active_count and point_column[packed_articulation, column_point] == column:
-        scratch = wp.int32(_POINTS_PER_PAGE) + wp.int32(2) * column_point
-        velocity1_sum += row_velocity[packed_articulation, scratch]
-        velocity2_sum += row_velocity[packed_articulation, scratch + wp.int32(1)]
-        column_points += wp.int32(1)
-        column_point += wp.int32(1)
-    target = active_count + wp.int32(2) * column_counts[0]
-    inv_count = wp.float32(1.0) / wp.float32(column_points)
-    row_velocity[packed_articulation, target] = velocity1_sum * inv_count
-    row_velocity[packed_articulation, target + wp.int32(1)] = velocity2_sum * inv_count
+    if first_in_column:
+        column = point_column[packed_articulation, point]
+        column_point = point
+        while column_point < active_count and point_column[packed_articulation, column_point] == column:
+            scratch = wp.int32(_POINTS_PER_PAGE) + wp.int32(2) * column_point
+            velocity1_sum += row_velocity[packed_articulation, scratch]
+            velocity2_sum += row_velocity[packed_articulation, scratch + wp.int32(1)]
+            column_points += wp.int32(1)
+            column_point += wp.int32(1)
+        if has_torsion:
+            axis = wp.vec3(0.0)
+            for offset in range(column_points):
+                axis += normal[packed_articulation, point + offset]
+            spin = _patch_spin_velocity(
+                bodies,
+                contact_get_body1(columns, column),
+                contact_get_body2(columns, column),
+                wp.normalize(axis),
+                wp.bool(True),
+            )
+    # The column rows overwrite the points' scratch rows: every lane has read them first.
+    sync_lanes()
+    if first_in_column:
+        target = active_count + wp.int32(2) * column_counts[0]
+        inv_count = wp.float32(1.0) / wp.float32(column_points)
+        row_velocity[packed_articulation, target] = velocity1_sum * inv_count
+        row_velocity[packed_articulation, target + wp.int32(1)] = velocity2_sum * inv_count
+        if has_torsion:
+            torsion_row = active_count + wp.int32(2) * column_counts[1] + torsion_counts[0]
+            row_velocity[packed_articulation, torsion_row] = spin
 
 
 @wp.kernel(enable_backward=False)
@@ -3355,7 +3751,7 @@ def _solve_patch_tangent_rows(
     point_contact: wp.array2d[wp.int32],
     point_column: wp.array2d[wp.int32],
     normal_load: wp.array2d[wp.float32],
-    patch_lambda: wp.array2d[wp.vec2],
+    patch_lambda: wp.array2d[wp.vec3],
     velocity: wp.vec2f,
     inverse_mass: wp.vec3,
     use_bias: wp.bool,
@@ -3363,8 +3759,7 @@ def _solve_patch_tangent_rows(
 ) -> wp.vec2f:
     """Project the two tangent rows of the friction patch whose points start at ``point``.
 
-    ``inverse_mass`` holds the tangent block ``J M^-1 J^T`` as ``(k00, k01, k11)``. The
-    patch impulse is shared evenly by its points' accumulated tangent impulses.
+    ``inverse_mass`` holds the tangent block ``J M^-1 J^T`` as ``(k00, k01, k11)``.
     Returns the impulse increments along both tangents.
     """
     normal_load_sum = wp.float32(0.0)
@@ -3381,8 +3776,9 @@ def _solve_patch_tangent_rows(
         column_point += wp.int32(1)
     inv_count = wp.float32(1.0) / wp.float32(column_points)
     bias_t *= inv_count
+    patch_impulse = patch_lambda[packed_articulation, column_ordinal]
     tangent_update = _patch_tangent_rows_update(
-        patch_lambda[packed_articulation, column_ordinal],
+        wp.vec2f(patch_impulse[0], patch_impulse[1]),
         velocity,
         bias_t,
         inverse_mass,
@@ -3391,13 +3787,71 @@ def _solve_patch_tangent_rows(
         contact_get_friction_dynamic(columns, column),
         sor_boost,
     )
-    patch_lambda[packed_articulation, column_ordinal] = tangent_update.lambda_new
-    point_lambda = tangent_update.lambda_new * inv_count
-    for column_point_offset in range(column_points):
-        contact = point_contact[packed_articulation, point + wp.int32(column_point_offset)]
-        cc_set_tangent1_lambda(cc, contact, point_lambda[0])
-        cc_set_tangent2_lambda(cc, contact, point_lambda[1])
+    patch_lambda[packed_articulation, column_ordinal] = wp.vec3(
+        tangent_update.lambda_new[0], tangent_update.lambda_new[1], patch_impulse[2]
+    )
+    if not _patch_has_torsion(packed_articulation, point, active_point_count, point_column):
+        # A column without a torsion row stores its points' impulses here, others in that row's solve.
+        point_lambda = tangent_update.lambda_new * inv_count
+        for column_point_offset in range(column_points):
+            contact = point_contact[packed_articulation, point + wp.int32(column_point_offset)]
+            cc_set_tangent1_lambda(cc, contact, point_lambda[0])
+            cc_set_tangent2_lambda(cc, contact, point_lambda[1])
     return tangent_update.delta
+
+
+@wp.func
+def _solve_patch_torsion_row(
+    columns: ContactColumnContainer,
+    cc: ContactContainer,
+    column: wp.int32,
+    point: wp.int32,
+    active_point_count: wp.int32,
+    packed_articulation: wp.int32,
+    column_ordinal: wp.int32,
+    point_contact: wp.array2d[wp.int32],
+    point_column: wp.array2d[wp.int32],
+    point_twist: wp.array2d[wp.vec3],
+    normal_load: wp.array2d[wp.float32],
+    patch_lambda: wp.array2d[wp.vec3],
+    velocity: wp.float32,
+    inverse_mass: wp.float32,
+    use_bias: wp.bool,
+) -> wp.float32:
+    """Project the torsion row of the friction patch whose points start at ``point``.
+
+    It is bounded by ``mu * sum(N_i |rho_i|)``, the moment the column's point rows could
+    carry, and stores the patch impulse on the points. Returns the torsion increment.
+    """
+    column_points = wp.int32(0)
+    load_lever = wp.float32(0.0)
+    while (
+        point + column_points < active_point_count
+        and point_column[packed_articulation, point + column_points] == column
+    ):
+        load_lever += (
+            normal_load[packed_articulation, point + column_points]
+            * point_twist[packed_articulation, point + column_points][2]
+        )
+        column_points += wp.int32(1)
+    terms = _patch_torsion_terms(cc, packed_articulation, point, column_points, point_contact, point_twist, use_bias)
+    patch_impulse = patch_lambda[packed_articulation, column_ordinal]
+    torsion = _patch_torsion_update(
+        patch_impulse[2],
+        velocity,
+        terms[0],
+        inverse_mass,
+        load_lever,
+        contact_get_friction(columns, column),
+        contact_get_friction_dynamic(columns, column),
+    )
+    delta = torsion - patch_impulse[2]
+    patch_impulse[2] = torsion
+    patch_lambda[packed_articulation, column_ordinal] = patch_impulse
+    _store_patch_point_impulses(
+        cc, packed_articulation, point, column_points, point_contact, point_twist, patch_impulse, terms[1]
+    )
+    return delta
 
 
 @functools.cache
@@ -3425,8 +3879,9 @@ def _make_solve_patch_contact_tile_kernel(
         page_index: wp.array[wp.int32],
         packed_jacobian: wp.array2d[wp.float32],
         packed_response: wp.array2d[wp.float32],
-        patch_lambda: wp.array2d[wp.vec2],
+        patch_lambda: wp.array2d[wp.vec3],
         normal_load: wp.array2d[wp.float32],
+        point_twist: wp.array2d[wp.vec3],
         row_body_cache: wp.array2d[wp.int32],
         row_cross_mass_cache: wp.array2d[wp.spatial_vector],
         bodies: BodyContainer,
@@ -3455,6 +3910,15 @@ def _make_solve_patch_contact_tile_kernel(
         )
         active_point_count = point_count[packed_articulation]
         generalized_delta = wp.tile_zeros(shape=packed_width, dtype=wp.float32, storage="register")
+        # The columns' torsion rows follow all their tangent rows.
+        column_total = wp.int32(0)
+        for point_offset in range(active_point_count):
+            if point_offset == 0 or (
+                point_column[packed_articulation, point_offset]
+                != point_column[packed_articulation, point_offset - wp.int32(1)]
+            ):
+                column_total += wp.int32(1)
+        torsion_base = active_point_count + wp.int32(2) * column_total
 
         if warmstart:
             for point_offset in range(active_point_count):
@@ -3475,18 +3939,20 @@ def _make_solve_patch_contact_tile_kernel(
 
             point = wp.int32(0)
             column_ordinal = wp.int32(0)
+            torsion_row = torsion_base
             while point < active_point_count:
                 column = point_column[packed_articulation, point]
-                lambda_t = wp.vec2f(0.0, 0.0)
+                has_torsion = _patch_has_torsion(packed_articulation, point, active_point_count, point_column)
+                lambda_t = wp.vec3(0.0)
                 if lane == wp.int32(0):
                     column_point = point
                     while (
                         column_point < active_point_count and point_column[packed_articulation, column_point] == column
                     ):
-                        contact = point_contact[packed_articulation, column_point]
-                        lambda_t[0] += cc_get_tangent1_lambda(cc, contact)
-                        lambda_t[1] += cc_get_tangent2_lambda(cc, contact)
                         column_point += wp.int32(1)
+                    lambda_t = _patch_warm_impulse(
+                        cc, packed_articulation, point, column_point - point, point_contact, point_twist
+                    )
                     patch_lambda[packed_articulation, column_ordinal] = lambda_t
                 row = active_point_count + wp.int32(2) * column_ordinal
                 packed_row = storage_page * wp.int32(_MAX_ROWS) + row
@@ -3504,8 +3970,18 @@ def _make_solve_patch_contact_tile_kernel(
                 )
                 lambda_t[0] = shuffle_lane_float(lambda_t[0], 0)
                 lambda_t[1] = shuffle_lane_float(lambda_t[1], 0)
+                lambda_t[2] = shuffle_lane_float(lambda_t[2], 0)
                 generalized_delta += response1 * lambda_t[0]
                 generalized_delta += response2 * lambda_t[1]
+                if has_torsion:
+                    response3 = wp.tile_load(
+                        packed_response[storage_page * wp.int32(_MAX_ROWS) + torsion_row],
+                        shape=packed_width,
+                        offset=dof_start_articulation,
+                        storage="register",
+                    )
+                    generalized_delta += response3 * lambda_t[2]
+                    torsion_row += wp.int32(1)
                 column_ordinal += wp.int32(1)
                 while point < active_point_count and point_column[packed_articulation, point] == column:
                     point += wp.int32(1)
@@ -3568,6 +4044,7 @@ def _make_solve_patch_contact_tile_kernel(
 
             point = wp.int32(0)
             column_ordinal = wp.int32(0)
+            torsion_row = torsion_base
             while point < active_point_count:
                 column = point_column[packed_articulation, point]
                 row = active_point_count + wp.int32(2) * column_ordinal
@@ -3650,6 +4127,58 @@ def _make_solve_patch_contact_tile_kernel(
                 delta_t[1] = shuffle_lane_float(delta_t[1], 0)
                 generalized_delta += response1 * delta_t[0]
                 generalized_delta += response2 * delta_t[1]
+
+                # The torsion row about the patch normal, after the tangents, if the column has one.
+                if _patch_has_torsion(packed_articulation, point, active_point_count, point_column):
+                    packed_torsion_row = storage_page * wp.int32(_MAX_ROWS) + torsion_row
+                    jacobian3 = wp.tile_load(
+                        packed_jacobian[packed_torsion_row],
+                        shape=packed_width,
+                        offset=dof_start_articulation,
+                        storage="register",
+                    )
+                    jacobian3 = jacobian3 * own_dofs
+                    response3 = wp.tile_load(
+                        packed_response[packed_torsion_row],
+                        shape=packed_width,
+                        offset=dof_start_articulation,
+                        storage="register",
+                    )
+                    jv3 = row_velocity[packed_articulation, torsion_row] + wp.tile_extract(
+                        wp.tile_sum(jacobian3 * generalized_delta), 0
+                    )
+                    k22 = wp.float32(0.0)
+                    if wp.static(build_rows):
+                        if iteration == wp.int32(0):
+                            k22 = wp.tile_extract(wp.tile_sum(jacobian3 * response3), 0)
+                            if lane == wp.int32(0):
+                                row_body_cache[packed_articulation, torsion_row] = reinterpret_float_as_int(k22)
+                        elif lane == wp.int32(0):
+                            k22 = reinterpret_int_as_float(row_body_cache[packed_articulation, torsion_row])
+                    elif lane == wp.int32(0):
+                        k22 = reinterpret_int_as_float(row_body_cache[packed_articulation, torsion_row])
+                    delta_tau = wp.float32(0.0)
+                    if lane == wp.int32(0):
+                        delta_tau = _solve_patch_torsion_row(
+                            columns,
+                            cc,
+                            column,
+                            point,
+                            active_point_count,
+                            packed_articulation,
+                            column_ordinal,
+                            point_contact,
+                            point_column,
+                            point_twist,
+                            normal_load,
+                            patch_lambda,
+                            jv3,
+                            k22,
+                            use_bias,
+                        )
+                    delta_tau = shuffle_lane_float(delta_tau, 0)
+                    generalized_delta += response3 * delta_tau
+                    torsion_row += wp.int32(1)
                 column_ordinal += wp.int32(1)
                 while point < active_point_count and point_column[packed_articulation, point] == column:
                     point += wp.int32(1)
@@ -3930,7 +4459,9 @@ class ReducedContactBlockSystem:
         self.tangent0 = wp.zeros_like(self.point0)
         self.row_body = wp.zeros((packed_articulation_count, _MAX_ROWS), dtype=wp.int32, device=self.device)
         self.row_body_pair = wp.full_like(self.row_body, value=-1)
-        self.patch_lambda = wp.zeros((packed_articulation_count, _POINTS_PER_PAGE), dtype=wp.vec2, device=self.device)
+        self.patch_lambda = wp.zeros((packed_articulation_count, _POINTS_PER_PAGE), dtype=wp.vec3, device=self.device)
+        #: Each patch point's twist ``(t0 . v, t1 . v, |rho|)`` about its column's centroid, see :func:`_patch_twists`.
+        self.point_twist = wp.zeros_like(self.point0)
         self.normal_load = wp.zeros((packed_articulation_count, _POINTS_PER_PAGE), dtype=wp.float32, device=self.device)
         #: Products between the rows of each point, kept from a chunk's first visit in a solve.
         self.point_coupling = wp.zeros_like(self.point0)
@@ -4644,6 +5175,7 @@ class ReducedContactBlockSystem:
                         self.packed_response,
                         self.patch_lambda,
                         self.normal_load,
+                        self.point_twist,
                         self.row_body,
                         self.row_wrench,
                         bodies,
@@ -4746,6 +5278,7 @@ class ReducedContactBlockSystem:
                             self.row_body_pair,
                             self.row_wrench_pair,
                             self.row_velocity,
+                            *([self.point_twist] if self.patch_rows else []),
                         ],
                         device=self.device,
                     )

@@ -1,0 +1,1 @@
+Fix heavy rigid bodies falling through light cloth in `SolverPhoenX`: contacts between cloth and dynamic rigid bodies are now solved through the cloth's constrained response, so an 8.4 kg ball rests on a 1 kg, 16 x 16 pinned cloth with about 2 mm of penetration instead of falling through. No configuration changes are required.

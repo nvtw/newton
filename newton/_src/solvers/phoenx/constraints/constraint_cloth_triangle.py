@@ -59,10 +59,14 @@ __all__ = [
     "CLOTH_TRIANGLE_DWORDS",
     "CLOTH_TRIANGLE_HINGE0_OFFSET",
     "ClothTriangleData",
+    "ClothTriangleLinearization",
     "cloth_lame_from_youngs_poisson_plane_stress",
+    "cloth_triangle_add_multipliers",
     "cloth_triangle_clear_hinges",
     "cloth_triangle_hinge",
     "cloth_triangle_iterate_at",
+    "cloth_triangle_linearize",
+    "cloth_triangle_particles",
     "cloth_triangle_prepare_for_iteration_at",
     "cloth_triangle_set_alpha_lambda",
     "cloth_triangle_set_alpha_mu",
@@ -626,3 +630,120 @@ def cloth_triangle_iterate_at(
     write_float(constraints, _OFF_ROTATION, cid, rotation)
     _write_lambda_sum_lambda(constraints, cid, lambda_sum_lambda)
     _write_lambda_sum_mu(constraints, cid, lambda_sum_mu)
+
+
+@wp.struct
+class ClothTriangleLinearization:
+    """World-space gradients of a triangle's area and strain rows, and their compliances."""
+
+    grad_lambda_a: wp.vec3f
+    grad_lambda_b: wp.vec3f
+    grad_lambda_c: wp.vec3f
+    grad_mu_a: wp.vec3f
+    grad_mu_b: wp.vec3f
+    grad_mu_c: wp.vec3f
+    alpha_lambda: wp.float32
+    alpha_mu: wp.float32
+
+
+@wp.func
+def cloth_triangle_linearize(
+    constraints: ConstraintContainer,
+    cid: wp.int32,
+    x_a: wp.vec3f,
+    x_b: wp.vec3f,
+    x_c: wp.vec3f,
+) -> ClothTriangleLinearization:
+    """Gradients of the area and strain rows of triangle ``cid`` at the given positions.
+
+    Same rows as :func:`cloth_triangle_iterate_at`, with the strain row's
+    rotation taken as the closest rotation of the current deformation.
+    """
+    rest_area = read_float(constraints, _OFF_REST_AREA, cid)
+    inv_rest = read_mat22(constraints, _OFF_INV_REST, cid)
+    x_axis, y_axis = _build_projector(x_a, x_b, x_c)
+    xab2 = _project_to_2d(x_axis, y_axis, x_b - x_a)
+    xac2 = _project_to_2d(x_axis, y_axis, x_c - x_a)
+    f00 = inv_rest[0, 0] * xab2[0] + inv_rest[1, 0] * xac2[0]
+    f01 = inv_rest[0, 1] * xab2[0] + inv_rest[1, 1] * xac2[0]
+    f10 = inv_rest[0, 0] * xab2[1] + inv_rest[1, 0] * xac2[1]
+    f11 = inv_rest[0, 1] * xab2[1] + inv_rest[1, 1] * xac2[1]
+    rotation = _extract_rotation_2d(f00, f01, f10, f11, read_float(constraints, _OFF_ROTATION, cid))
+    q = inv_rest[0, 0] + inv_rest[1, 0]
+    t = inv_rest[0, 1] + inv_rest[1, 1]
+
+    out = ClothTriangleLinearization()
+    out.grad_lambda_a = _project_to_3d(
+        x_axis, y_axis, wp.vec2f((-q * f11 + t * f10) * rest_area, (-t * f00 + q * f01) * rest_area)
+    )
+    out.grad_lambda_b = _project_to_3d(
+        x_axis,
+        y_axis,
+        wp.vec2f(
+            (inv_rest[0, 0] * f11 - f10 * inv_rest[0, 1]) * rest_area,
+            (inv_rest[0, 1] * f00 - f01 * inv_rest[0, 0]) * rest_area,
+        ),
+    )
+    out.grad_lambda_c = _project_to_3d(
+        x_axis,
+        y_axis,
+        wp.vec2f(
+            (inv_rest[1, 0] * f11 - f10 * inv_rest[1, 1]) * rest_area,
+            (inv_rest[1, 1] * f00 - f01 * inv_rest[1, 0]) * rest_area,
+        ),
+    )
+    cr = wp.cos(rotation)
+    sr = wp.sin(rotation)
+    df = f00 - cr
+    dh = f01 + sr
+    dm = f10 - sr
+    dq = f11 - cr
+    du_sq = df * df + dm * dm + dh * dh + dq * dq
+    out.grad_mu_a = wp.vec3f(0.0)
+    out.grad_mu_b = wp.vec3f(0.0)
+    out.grad_mu_c = wp.vec3f(0.0)
+    if du_sq > _DET_F_EPS:
+        shear_scale = rest_area / wp.max(_DET_F_EPS, wp.float32(2.0) * wp.sqrt(du_sq))
+        out.grad_mu_a = _project_to_3d(
+            x_axis,
+            y_axis,
+            wp.vec2f(wp.float32(-2.0) * (df * q + dh * t), wp.float32(-2.0) * (dm * q + dq * t)) * shear_scale,
+        )
+        out.grad_mu_b = _project_to_3d(
+            x_axis,
+            y_axis,
+            wp.vec2f(
+                wp.float32(2.0) * (df * inv_rest[0, 0] + dh * inv_rest[0, 1]),
+                wp.float32(2.0) * (dm * inv_rest[0, 0] + dq * inv_rest[0, 1]),
+            )
+            * shear_scale,
+        )
+        out.grad_mu_c = _project_to_3d(
+            x_axis,
+            y_axis,
+            wp.vec2f(
+                wp.float32(2.0) * (df * inv_rest[1, 0] + dh * inv_rest[1, 1]),
+                wp.float32(2.0) * (dm * inv_rest[1, 0] + dq * inv_rest[1, 1]),
+            )
+            * shear_scale,
+        )
+    out.alpha_lambda = read_float(constraints, _OFF_ALPHA_LAMBDA, cid)
+    out.alpha_mu = read_float(constraints, _OFF_ALPHA_MU, cid)
+    return out
+
+
+@wp.func
+def cloth_triangle_add_multipliers(constraints: ConstraintContainer, cid: wp.int32, d_lambda: wp.vec2f):
+    """Add ``d_lambda`` to the triangle's accumulated area and strain multipliers."""
+    _write_lambda_sum_lambda(constraints, cid, _read_lambda_sum_lambda(constraints, cid) + d_lambda[0])
+    _write_lambda_sum_mu(constraints, cid, _read_lambda_sum_mu(constraints, cid) + d_lambda[1])
+
+
+@wp.func
+def cloth_triangle_particles(constraints: ConstraintContainer, cid: wp.int32) -> wp.vec3i:
+    """Unified body-or-particle indices of the triangle's three nodes."""
+    return wp.vec3i(
+        read_int(constraints, _OFF_BODY1, cid),
+        read_int(constraints, _OFF_BODY2, cid),
+        read_int(constraints, _OFF_BODY3, cid),
+    )

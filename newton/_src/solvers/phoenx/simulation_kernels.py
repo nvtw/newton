@@ -53,6 +53,8 @@ from newton._src.solvers.phoenx.constraints.constraint_contact import (
     contact_get_side0_nodes_extra,
     contact_get_side1_kind,
     contact_get_side1_nodes_extra,
+    contact_get_slot1,
+    contact_get_slot2,
     contact_iterate_multi,
     contact_iterate_multi_no_soft_pd,
     contact_owned_elsewhere,
@@ -160,7 +162,10 @@ from newton._src.solvers.phoenx.helpers.grid_barrier import grid_last_block, gri
 from newton._src.solvers.phoenx.helpers.lane_collectives import sync_block, sync_lane_mask, sync_lanes
 from newton._src.solvers.phoenx.helpers.math_helpers import rotate_inertia
 from newton._src.solvers.phoenx.mass_splitting.copy_state import CopyStateContainer
-from newton._src.solvers.phoenx.mass_splitting.kernels import initialize_rigid_overflow_copy
+from newton._src.solvers.phoenx.mass_splitting.kernels import (
+    initialize_rigid_overflow_copy,
+    initialize_rigid_overflow_velocity_copy,
+)
 from newton._src.solvers.phoenx.particle import ParticleContainer
 from newton._src.solvers.phoenx.solver_config import FUSE_TAIL_BLOCK_DIM
 from newton._src.solvers.phoenx.timer import elapsed_us, read_global_timer_ns
@@ -4686,9 +4691,22 @@ def _make_singleworld_head_color_func(
                                 contact_cid = start + t_slot
                             body1 = contact_get_body1(contact_cols, contact_cid)
                             body2 = contact_get_body2(contact_cols, contact_cid)
-                        dt = wp.float32(1.0) / idt
-                        initialize_rigid_overflow_copy(copy_state, bodies, body1, parallel_id, dt)
-                        initialize_rigid_overflow_copy(copy_state, bodies, body2, parallel_id, dt)
+                        if wp.static(has_joints or is_prepare or is_cached_prepare):
+                            dt = wp.float32(1.0) / idt
+                            initialize_rigid_overflow_copy(copy_state, bodies, body1, parallel_id, dt)
+                            initialize_rigid_overflow_copy(copy_state, bodies, body2, parallel_id, dt)
+                        else:
+                            # Without joints every overflow element is a contact column, whose
+                            # sweep reads only the copy velocities at the slots stamped on it.
+                            contact_cid = cid - num_joints
+                            if wp.static(packed_contact_headers):
+                                contact_cid = start + t_slot
+                            initialize_rigid_overflow_velocity_copy(
+                                copy_state, bodies, body1, contact_get_slot1(contact_cols, contact_cid)
+                            )
+                            initialize_rigid_overflow_velocity_copy(
+                                copy_state, bodies, body2, contact_get_slot2(contact_cols, contact_cid)
+                            )
                 _dispatch_one_cid(
                     constraints,
                     contact_cols,
