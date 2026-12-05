@@ -606,7 +606,7 @@ class SolverPhoenX(SolverBase):
                 Requires CUDA, maximal rigid worlds, ``step_layout="single_world"``,
                 ``joint_mode="maximal_pgs"``,
                 mass splitting with color groups, one solver iteration, prepare
-                stride 1, SOR 1, physical ``substep_end`` velocity readout,
+                stride 1 (which ``"auto"`` selects), SOR 1, physical ``substep_end`` velocity readout,
                 no contact chunks, sleeping, partition reuse or unrolled dispatch.
                 Restitution, soft contacts, armature and bounded drives are unsupported.
                 Requested contact forces include persistent-anchor friction and torque,
@@ -982,6 +982,9 @@ class SolverPhoenX(SolverBase):
         if mass_splitting_overflow_only and has_constraint_joints and joint_solver != "block_pgs":
             raise ValueError("mass_splitting_overflow_only requires joint_mode='maximal_pgs' when joints are present")
         if solver_scheme == "tgs":
+            if prepare_refresh_stride == "auto":
+                # Temporal substeps prepare their rows every substep.
+                prepare_refresh_stride = 1
             if (
                 not model.device.is_cuda
                 or step_layout != "single_world"

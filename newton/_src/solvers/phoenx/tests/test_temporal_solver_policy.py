@@ -22,8 +22,9 @@ class TestTemporalSolverPolicy(unittest.TestCase):
             solver_scheme="tgs",
             mass_splitting=True,
             mass_splitting_color_group_size=4,
-            prepare_refresh_stride=1,
         )
+        # The default refresh stride resolves to the per-substep preparation TGS needs.
+        self.assertEqual(solver.world.prepare_refresh_stride, 1)
         state = model.state()
         control = model.control()
         control.joint_target_q.assign([1.0])
