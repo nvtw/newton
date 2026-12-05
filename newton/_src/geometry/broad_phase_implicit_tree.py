@@ -124,12 +124,20 @@ def _segment(shape_world: wp.array[int], shape1: int, shape2: int) -> wp.int32:
     return wp.where(shape_world[shape1] == -1 and shape_world[shape2] == -1, wp.int32(1), wp.int32(0))
 
 
-def _make_pair_kernels(filter_func: Any, filter_data_type: Any, passive_shape: Any = None, reuse: bool = False):
+def _make_pair_kernels(
+    filter_func: Any,
+    filter_data_type: Any,
+    passive_shape: Any = None,
+    reuse: bool = False,
+    static_pair_filter: Any = None,
+):
     process_pair = _make_sap_process_pair_func(filter_func)
     module = f"implicit_tree_{filter_func.__name__}_{filter_data_type.__name__}"
 
     if passive_shape is not None:
         module += f"_{passive_shape.__name__}"
+    if static_pair_filter is not None:
+        module += f"_{static_pair_filter.__name__}"
     if reuse:
         module += "_reuse"
 
@@ -251,13 +259,12 @@ def _make_pair_kernels(filter_func: Any, filter_data_type: Any, passive_shape: A
                 elif wp.static(reuse) and keep != 0:
                     # Keep every pair of overlapping reuse bounds; ``reuse_pairs`` tests them on each pass.
                     shape2 = tree.leaf_item[node - tree.leaf_base]
-                    if not is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
-                        write_pair(
-                            wp.vec2i(wp.min(shape1, shape2), wp.max(shape1, shape2)),
-                            candidate_pair,
-                            candidate_pair_count,
-                            max_candidate_pair,
-                        )
+                    pair = wp.vec2i(wp.min(shape1, shape2), wp.max(shape1, shape2))
+                    keep_pair = not is_shape_pair_same_body_filtered(shape1, shape2, shape_body)
+                    if wp.static(static_pair_filter is not None):
+                        keep_pair = keep_pair and static_pair_filter(pair, filter_data) != 0
+                    if keep_pair:
+                        write_pair(pair, candidate_pair, candidate_pair_count, max_candidate_pair)
                     node = implicit_bvh_next_subtree(node)
                 else:
                     shape2 = tree.leaf_item[node - tree.leaf_base]
@@ -467,6 +474,7 @@ class BroadPhaseImplicitTree:
         dynamic_rows: np.ndarray | None = None,
         passive_shape: Any | None = None,
         pair_reuse_slack: float | None = None,
+        static_pair_filter: Any | None = None,
     ) -> None:
         """
         Args:
@@ -481,6 +489,9 @@ class BroadPhaseImplicitTree:
             passive_shape: Optional Warp predicate taking a shape index and the pair filter's data.
                 Passive shapes are visible to active queries. The pair filter must reject all
                 pairs of passive shapes.
+            static_pair_filter: Optional Warp function with the pair filter's signature that
+                returns zero for pairs whose rejection by the pair filter never changes. Pair
+                reuse does not keep them, so later launches do not test them again.
             dynamic_rows: Mask of the shapes whose flags change at runtime. They always have a
                 leaf, which overlaps nothing while ``shape_flags``, then a device array that
                 is read on every launch, does not let the shape collide.
@@ -538,17 +549,26 @@ class BroadPhaseImplicitTree:
         self._escaped = wp.zeros(int(valid.max()) + 1 if len(valid) else 1, dtype=wp.int32, device=device)
         self._escapers = wp.empty(_MAX_ESCAPERS, dtype=wp.int32, device=device)
         self._escaper_count = wp.zeros(1, dtype=wp.int32, device=device)
-        self._set_filter_kernels(filter_func, filter_data_type, passive_shape=passive_shape)
+        self._set_filter_kernels(
+            filter_func, filter_data_type, passive_shape=passive_shape, static_pair_filter=static_pair_filter
+        )
 
     def _set_filter_kernels(
-        self, filter_func: Any | None, filter_data_type: Any | None, *, passive_shape: Any | None = None
+        self,
+        filter_func: Any | None,
+        filter_data_type: Any | None,
+        *,
+        passive_shape: Any | None = None,
+        static_pair_filter: Any | None = None,
     ) -> None:
         if passive_shape is not None and filter_func is None:
             raise ValueError("passive_shape requires a pair filter")
+        if static_pair_filter is not None and filter_func is None:
+            raise ValueError("static_pair_filter requires a pair filter")
         self._has_custom_filter = filter_func is not None
         reuse = self._pair_reuse_slack is not None
         self._kernels = (
-            _make_pair_kernels(filter_func, filter_data_type, passive_shape, reuse)
+            _make_pair_kernels(filter_func, filter_data_type, passive_shape, reuse, static_pair_filter)
             if self._has_custom_filter
             else (_make_pair_kernels(keep_all_filter, EmptyFilterData, reuse=True) if reuse else _DEFAULT_KERNELS)
         )

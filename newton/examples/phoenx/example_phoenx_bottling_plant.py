@@ -180,7 +180,8 @@ def _passive_shape(shape: int, data: _PlantFilter) -> bool:
 
 
 @wp.func
-def _filter_pair(pair: wp.vec2i, data: _PlantFilter) -> wp.int32:
+def _static_filter_pair(pair: wp.vec2i, data: _PlantFilter) -> wp.int32:
+    """Return zero for the pairs that the plant never lets collide."""
     a, b = pair[0], pair[1]
     if (data.collision_membership[a] & data.collision_filtered[b]) != wp.uint64(0) or (
         data.collision_membership[b] & data.collision_filtered[a]
@@ -193,6 +194,14 @@ def _filter_pair(pair: wp.vec2i, data: _PlantFilter) -> wp.int32:
     group = data.articulation[a]
     if group > 0 and group == data.articulation[b]:
         return 0
+    return 1
+
+
+@wp.func
+def _filter_pair(pair: wp.vec2i, data: _PlantFilter) -> wp.int32:
+    if _static_filter_pair(pair, data) == 0:
+        return 0
+    a, b = pair[0], pair[1]
     ba, bb = data.shape_body[a], data.shape_body[b]
     if ba >= 0 and bb >= 0:
         if data.held_by[ba] == bb + 1 or data.held_by[bb] == ba + 1:
@@ -357,6 +366,8 @@ class Example:
                 pair_reuse_slack=0.001,
                 filter_func=_filter_pair,
                 filter_data_type=_PlantFilter,
+                # Bottle bases against other bottles are a third of the kept pairs.
+                static_pair_filter=_static_filter_pair,
                 device=self.model.device,
             )
         self.pipeline.set_broad_phase_filter_data(self.filter_data)

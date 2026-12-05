@@ -30,6 +30,16 @@ def _has_active_endpoint(pair: wp.vec2i, data: _ShapeActivity) -> int:
     return int(not (_passive(pair[0], data) and _passive(pair[1], data)))
 
 
+@wp.func
+def _unless_both_multiples_of_three(pair: wp.vec2i, data: _ShapeActivity) -> int:
+    return int(pair[0] % 3 != 0 or pair[1] % 3 != 0)
+
+
+@wp.func
+def _active_unless_both_multiples_of_three(pair: wp.vec2i, data: _ShapeActivity) -> int:
+    return _has_active_endpoint(pair, data) * _unless_both_multiples_of_three(pair, data)
+
+
 class TestBroadPhaseImplicitTree(unittest.TestCase):
     def test_active_shape_finds_passive_neighbors_of_any_size(self):
         """Keep mixed pairs when the active endpoint changes or the filter is removed."""
@@ -367,6 +377,80 @@ class TestBroadPhaseImplicitTree(unittest.TestCase):
                 centers[neighbor] = centers[5] + 0.01
             step(False)
             step(False, eager=True)
+
+    def test_static_pair_filter_drops_kept_pairs(self):
+        """Pairs the static filter rejects are not kept, and the candidates stay exact."""
+        if not wp.is_cuda_available():
+            self.skipTest("CUDA graph capture requires a CUDA device")
+        device = wp.get_device("cuda:0")
+        rng = np.random.default_rng(11)
+        n = 600
+        world = wp.zeros(n, dtype=wp.int32, device=device)
+        group = wp.ones(n, dtype=wp.int32, device=device)
+        centers = rng.uniform(-1.0, 1.0, (n, 3)).astype(np.float32)
+        half = rng.uniform(0.02, 0.12, (n, 3)).astype(np.float32)
+        velocity = rng.uniform(-0.5, 0.5, (n, 3)).astype(np.float32)
+        lower = wp.empty(n, dtype=wp.vec3, device=device)
+        upper = wp.empty(n, dtype=wp.vec3, device=device)
+        displacement = wp.empty(n, dtype=wp.vec3, device=device)
+        data = _ShapeActivity()
+        data.active = wp.array((rng.uniform(size=n) < 0.7).astype(np.int32), dtype=wp.int32, device=device)
+        active = data.active.numpy()
+        trees = [
+            BroadPhaseImplicitTree(
+                world,
+                device=device,
+                filter_func=_active_unless_both_multiples_of_three,
+                filter_data_type=_ShapeActivity,
+                passive_shape=_passive,
+                pair_reuse_slack=0.001,
+                static_pair_filter=static_filter,
+            )
+            for static_filter in (None, _unless_both_multiples_of_three)
+        ]
+        oracle = BroadPhaseAllPairs(world, device=device)
+        oracle_pairs = wp.empty(n * 64, dtype=wp.vec2i, device=device)
+        oracle_count = wp.zeros(1, dtype=wp.int32, device=device)
+        outputs = [
+            (wp.empty(n * 64, dtype=wp.vec2i, device=device), wp.zeros(1, dtype=wp.int32, device=device)) for _ in trees
+        ]
+        captures = []
+        for tree, (pairs, count) in zip(trees, outputs, strict=True):
+            with wp.ScopedCapture(device=device) as capture:
+                tree.launch(
+                    lower, upper, None, group, world, n, pairs, count, device=device,
+                    shape_displacement=displacement, filter_data=data,
+                )  # fmt: skip
+            captures.append(capture)
+        dt = 0.01
+        for _ in range(6):
+            lower.assign(centers - half)
+            upper.assign(centers + half)
+            displacement.assign(velocity * dt)
+            for capture in captures:
+                wp.capture_launch(capture.graph)
+            oracle.launch(
+                lower, upper, None, group, world, n, oracle_pairs, oracle_count, device=device,
+                shape_displacement=displacement,
+            )  # fmt: skip
+            expected = {
+                tuple(p)
+                for p in oracle_pairs.numpy()[: int(oracle_count.numpy()[0])]
+                if (active[p[0]] or active[p[1]]) and (p[0] % 3 != 0 or p[1] % 3 != 0)
+            }
+            self.assertGreater(len(expected), 200)
+            for pairs, count in outputs:
+                size = int(count.numpy()[0])
+                found = {tuple(p) for p in pairs.numpy()[:size]}
+                self.assertEqual(len(found), size)
+                self.assertEqual(found, expected)
+            centers += velocity * dt
+        kept = [trees[i]._kept_pairs.numpy()[: int(trees[i]._kept_pair_count.numpy()[0])] for i in range(2)]
+        self.assertFalse(np.any((kept[1][:, 0] % 3 == 0) & (kept[1][:, 1] % 3 == 0)))
+        self.assertGreater(np.count_nonzero((kept[0][:, 0] % 3 == 0) & (kept[0][:, 1] % 3 == 0)), 20)
+        self.assertEqual(
+            len(kept[0]) - len(kept[1]), np.count_nonzero((kept[0][:, 0] % 3 == 0) & (kept[0][:, 1] % 3 == 0))
+        )
 
     def test_kept_pair_overflow_runs_the_full_query(self):
         """Kept pairs past their capacity fall back to the full query and lose no pair."""
