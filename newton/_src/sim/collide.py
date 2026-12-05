@@ -3119,6 +3119,9 @@ class CollisionPipeline:
                 _group_reduction=group_reduction,
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
+            if has_meshes and model._texture_sdf_cell_bounds is not None:
+                self.narrow_phase._texture_sdf_cell_bounds = model._texture_sdf_cell_bounds
+                self.narrow_phase._mesh_edge_cluster_extents = model._mesh_edge_cluster_extents
         if rigid_contact_max_estimated:
             self.narrow_phase.contact_max_estimated_neighbors = _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE
 

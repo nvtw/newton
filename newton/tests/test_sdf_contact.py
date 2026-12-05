@@ -27,7 +27,13 @@ from newton._src.geometry.sdf_contact import (
     mesh_sdf_contact_search_precision,
     start_mesh_edge_tree_query,
 )
-from newton._src.geometry.sdf_texture import TextureSDFData
+from newton._src.geometry.sdf_texture import (
+    SLOT_LINEAR,
+    TextureSDFData,
+    _locate_cell_coords,
+    compute_texture_sdf_cell_min,
+    texture_sample_sdf_hw,
+)
 from newton._src.utils.heightfield import HeightfieldData
 from newton._src.utils.mesh import create_mesh_sphere
 from newton.sensors import SensorContact
@@ -1776,6 +1782,70 @@ add_function_test(
     TestSDFContact,
     "test_mesh_edge_modes_keep_contacts",
     test_mesh_edge_modes_keep_contacts,
+    devices=get_cuda_test_devices(),
+)
+
+
+@wp.kernel(enable_backward=False)
+def _cell_min_violations_kernel(
+    sdf: TextureSDFData,
+    cell_min: wp.array3d[float],
+    points: wp.array[wp.vec3],
+    violations: wp.array[wp.int32],
+    cells: wp.array[wp.int32],
+):
+    i = wp.tid()
+    p = wp.min(wp.max(points[i], sdf.sdf_box_lower), sdf.sdf_box_upper)
+    cell = _locate_cell_coords(sdf, wp.cw_mul(p - sdf.sdf_box_lower, sdf.inv_sdf_dx))
+    cells[i] = (cell.z_base * cell_min.shape[1] + cell.y_base) * cell_min.shape[0] + cell.x_base
+    if texture_sample_sdf_hw(sdf, p) < cell_min[cell.x_base, cell.y_base, cell.z_base]:
+        wp.atomic_add(violations, 0, 1)
+
+
+def test_texture_sdf_cell_min_bounds_samples(test, device):
+    """Every hardware-filtered sample in a coarse cell stays at or above the cell's bound."""
+    torus = _torus_mesh(0.12, 0.04)
+    # Wide margins and narrow bands put narrow-band blocks next to coarse-only cells (seams);
+    # the box also has blocks demoted to coarse interpolation.
+    torus.build_sdf(max_resolution=64, margin=0.08, narrow_band_range=(-0.01, 0.01))
+    box = newton.Mesh.create_box(0.05, 0.02, 0.03, duplicate_vertices=False)
+    box.build_sdf(max_resolution=64, margin=0.05, narrow_band_range=(-0.005, 0.005))
+    rng = np.random.default_rng(3)
+    for mesh in (torus, box):
+        sdf = mesh.sdf.texture_data
+        cell_min_wp = compute_texture_sdf_cell_min(sdf, device)
+        cell_min = cell_min_wp.numpy()
+        test.assertEqual(cell_min.shape, sdf.subgrid_start_slots.shape)
+        slots = sdf.subgrid_start_slots.numpy()
+        test.assertTrue(bool((slots < int(SLOT_LINEAR)).any()) and bool((slots >= int(SLOT_LINEAR)).any()))
+        lower = np.array(sdf.sdf_box_lower)
+        upper = np.array(sdf.sdf_box_upper)
+        cell_size = np.array(sdf.voxel_size) * sdf.subgrid_size
+        # Dense random points, plus points on and just around every coarse-cell boundary.
+        random_points = rng.uniform(lower, upper, size=(400000, 3))
+        seams = lower + cell_size * rng.integers(0, np.array(cell_min.shape) + 1, size=(100000, 3))
+        seams += rng.choice([-1.0e-6, 0.0, 1.0e-6], size=seams.shape) * cell_size
+        seams = np.where(rng.random(seams.shape) < 0.5, seams, random_points[:100000])
+        points = wp.array(np.concatenate([random_points, seams]).astype(np.float32), dtype=wp.vec3, device=device)
+        violations = wp.zeros(1, dtype=wp.int32, device=device)
+        cells = wp.empty(points.shape[0], dtype=wp.int32, device=device)
+        wp.launch(
+            _cell_min_violations_kernel,
+            dim=points.shape[0],
+            inputs=[sdf, cell_min_wp, points, violations, cells],
+            device=device,
+        )
+        test.assertEqual(int(violations.numpy()[0]), 0)
+        # The samples reach every cell, and the bound is tight enough to cull: some cells
+        # lie entirely above the surface.
+        test.assertEqual(len(np.unique(cells.numpy())), cell_min.size)
+        test.assertGreater(float(cell_min.max()), 0.0)
+
+
+add_function_test(
+    TestSDFContact,
+    "test_texture_sdf_cell_min_bounds_samples",
+    test_texture_sdf_cell_min_bounds_samples,
     devices=get_cuda_test_devices(),
 )
 

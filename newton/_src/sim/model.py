@@ -674,6 +674,7 @@ class Model:
         "_mesh_edge_centers": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "_mesh_edge_halves": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "_mesh_edge_trees": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
+        "_mesh_edge_cluster_extents": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "mesh_edge_indices": AttributeSpec(
             AttributeFrequency.ONCE, alias_of="_mesh_edge_indices", deprecated=True, compaction_policy="passthrough"
         ),
@@ -1305,6 +1306,12 @@ class Model:
         Built for edge sets with at least ``MESH_EDGE_TREE_MIN_EDGES`` edges so mesh-SDF
         contacts visit only the edges near the SDF shape.
         """
+        self._mesh_edge_cluster_extents: wp.array[wp.vec4] | None = None
+        """Edge-cluster box half-extents (xyz) and largest edge half-lengths (w), shape [total_edge_count].
+
+        Parallel to the cluster bounds of :attr:`_mesh_edge_trees`; see
+        ``build_mesh_edge_trees``.
+        """
         self._mesh_edge_tree_keep_alive: list = []
         """ImplicitBvh objects referenced by :attr:`_mesh_edge_trees`, kept alive for the model's lifetime."""
         self._shape_edge_range: wp.array[wp.vec2i] | None = None
@@ -1339,6 +1346,10 @@ class Model:
         """Subgrid 3D textures matching _texture_sdf_data by index. Kept for reference counting."""
         self._texture_sdf_subgrid_start_slots: list = []
         """Subgrid start slot arrays matching _texture_sdf_data by index. Kept for reference counting."""
+        self._texture_sdf_cell_bounds = None
+        """Per-cell sample bounds matching _texture_sdf_data by index, shape [num_sdfs]."""
+        self._texture_sdf_cell_min: list = []
+        """Arrays referenced by _texture_sdf_cell_bounds. Kept for reference counting."""
 
         # Local AABB and voxel grid for contact reduction
         # Note: These are stored in Model (not Contacts) because they are static geometry properties

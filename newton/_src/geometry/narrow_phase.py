@@ -94,7 +94,7 @@ from ..geometry.sdf_planar_recovery import (
     empty_mesh_recovery,
     get_compute_planar_recovery_contacts,
 )
-from ..geometry.sdf_texture import TextureSDFData
+from ..geometry.sdf_texture import TextureSDFCellBounds, TextureSDFData
 from ..geometry.simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale, create_solve_closest_distance
 from ..geometry.support_function import (
     AcceleratedSupportMapDataProvider,
@@ -3528,6 +3528,10 @@ class NarrowPhase:
             self._empty_edge_centers = wp.zeros(1, dtype=wp.vec4, device=device)
             self._empty_edge_halves = wp.zeros(1, dtype=wp.vec4, device=device)
             self._empty_edge_trees = empty_mesh_edge_trees(device)
+            # Per-SDF cell bounds and per-cluster extents for the mark pass's cluster cull; a
+            # pipeline sets its model's.
+            self._texture_sdf_cell_bounds = wp.zeros(0, dtype=TextureSDFCellBounds, device=device)
+            self._mesh_edge_cluster_extents = wp.zeros(0, dtype=wp.vec4, device=device)
             self._empty_edge_modes = wp.empty(0, dtype=wp.int32, device=device)
             self._empty_edge_mode_lists = wp.empty(0, dtype=wp.vec2i, device=device)
             self._empty_edge_range = wp.full(max(num_shapes, 1), (-1, 0), dtype=wp.vec2i, device=device)
@@ -4562,6 +4566,8 @@ class NarrowPhase:
                                 shape_source,
                                 shape_gap,
                                 texture_sdf_data,
+                                self._texture_sdf_cell_bounds,
+                                self._mesh_edge_cluster_extents,
                                 shape_sdf_index,
                                 mesh_edge_centers,
                                 shape_edge_range,

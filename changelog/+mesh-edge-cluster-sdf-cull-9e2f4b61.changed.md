@@ -1,0 +1,1 @@
+Speed up mesh-versus-texture-SDF contacts in large piles of meshes: texture SDFs now store a lower bound of their samples per coarse cell, and the pass that drops pair directions without an accepted edge skips edge clusters that the bound puts out of contact reach; contacts are unchanged.

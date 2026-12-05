@@ -17781,7 +17781,9 @@ class ModelBuilder:
 
             from ..geometry.sdf_texture import (  # noqa: PLC0415
                 QuantizationMode,
+                TextureSDFCellBounds,
                 TextureSDFData,
+                compute_texture_sdf_cell_min,
                 create_empty_texture_sdf_data,
                 create_texture_sdf_from_mesh,
                 create_texture_sdf_from_primitive,
@@ -18073,6 +18075,13 @@ class ModelBuilder:
             m._texture_sdf_coarse_textures = compact_texture_sdf_coarse_textures
             m._texture_sdf_subgrid_textures = compact_texture_sdf_subgrid_textures
             m._texture_sdf_subgrid_start_slots = compact_texture_sdf_subgrid_start_slots
+            cell_bounds = []
+            for texture_sdf in compact_texture_sdf_data:
+                bounds = TextureSDFCellBounds()
+                bounds.cell_min = compute_texture_sdf_cell_min(texture_sdf, device)
+                cell_bounds.append(bounds)
+            m._texture_sdf_cell_bounds = wp.array(cell_bounds, dtype=TextureSDFCellBounds, device=device)
+            m._texture_sdf_cell_min = [bounds.cell_min for bounds in cell_bounds]
 
             # ---------------------
             # heightfield collision data
@@ -18230,7 +18239,7 @@ class ModelBuilder:
                 if edge_offset > 0
                 else wp.zeros(1, dtype=wp.vec4, device=device)
             )
-            m._mesh_edge_trees, m._mesh_edge_tree_keep_alive = build_mesh_edge_trees(
+            m._mesh_edge_trees, m._mesh_edge_cluster_extents, m._mesh_edge_tree_keep_alive = build_mesh_edge_trees(
                 edge_tree_sets, edge_offset, device
             )
 

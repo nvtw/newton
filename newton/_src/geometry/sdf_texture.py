@@ -2630,6 +2630,85 @@ def create_sparse_sdf_textures(
     return sdf_params, coarse_tex, subgrid_tex
 
 
+@wp.struct
+class TextureSDFCellBounds:
+    """Per-cell sample bounds of one texture SDF, kept apart from :class:`TextureSDFData`.
+
+    Kept in a table parallel to the texture SDF table, so kernels that read the SDF data do
+    not load it.
+    """
+
+    cell_min: wp.array3d[float]
+    """Lower bound of the hardware-filtered samples inside each coarse cell; empty when not built.
+
+    See :func:`compute_texture_sdf_cell_min`.
+    """
+
+
+@wp.kernel(enable_backward=False)
+def _texture_sdf_cell_min_kernel(sdf: TextureSDFData, cell_min: wp.array3d[float]):
+    """Store a lower bound of every hardware-filtered sample of coarse cell ``(x, y, z)``.
+
+    The sampler resolves a point to one coarse cell and filters either the cell's subgrid
+    block (its ``subgrid_size + 1`` texels per axis) or the coarse texels at the cell's
+    corners. A filtered value is a convex combination of those texels, so their minimum,
+    lowered by a relative margin for the filter's rounding, bounds it from below.
+    """
+    x, y, z = wp.tid()
+    slot = sdf.subgrid_start_slots[x, y, z]
+    lowest = float(1.0e30)
+    largest = float(0.0)
+    if slot >= SLOT_LINEAR:
+        for corner in range(8):
+            uvw = wp.vec3f(
+                float(x + (corner & 1)) + 0.5, float(y + ((corner >> 1) & 1)) + 0.5, float(z + (corner >> 2)) + 0.5
+            )
+            value = _texture_sample_sdf_x0(sdf.coarse_texture, uvw, sdf.paired_samples)
+            lowest = wp.min(lowest, value)
+            largest = wp.max(largest, wp.abs(value))
+    else:
+        block = wp.vec3f(
+            float(slot & wp.uint32(0x3FF)),
+            float((slot >> wp.uint32(10)) & wp.uint32(0x3FF)),
+            float((slot >> wp.uint32(20)) & wp.uint32(0x3FF)),
+        )
+        origin = block * sdf.subgrid_samples_f + wp.vec3f(0.5)
+        samples = sdf.subgrid_size + 1
+        for texel in range(samples * samples * samples):
+            uvw = origin + wp.vec3f(
+                float(texel % samples), float((texel // samples) % samples), float(texel // (samples * samples))
+            )
+            raw = _texture_sample_sdf_x0(sdf.subgrid_texture, uvw, sdf.paired_samples)
+            value = raw * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
+            lowest = wp.min(lowest, value)
+            largest = wp.max(largest, wp.abs(value) + wp.abs(sdf.subgrids_sdf_value_range))
+    cell_min[x, y, z] = lowest - 1.0e-4 * largest
+
+
+def compute_texture_sdf_cell_min(sdf: TextureSDFData, device: wp.DeviceLike = None) -> wp.array3d[float]:
+    """Return a lower bound of the hardware-filtered SDF samples in each coarse cell.
+
+    The bound holds for :func:`texture_sample_sdf_hw` and its clamped variants at any point
+    the sampler resolves to the cell. It only holds when the sampler's cell lookup is exact,
+    which needs a power-of-two subgrid size; otherwise, and for an SDF without data, the
+    returned array is empty and the bound is unavailable.
+
+    Args:
+        sdf: Texture SDF with its textures and subgrid slots set.
+        device: Device of the SDF.
+
+    Returns:
+        Bounds of shape ``subgrid_start_slots.shape``, or an empty array.
+    """
+    size = sdf.subgrid_size
+    slots = sdf.subgrid_start_slots
+    if slots is None or slots.size == 0 or size <= 0 or (size & (size - 1)) != 0:
+        return wp.empty((0, 0, 0), dtype=float, device=device)
+    cell_min = wp.empty(slots.shape, dtype=float, device=device)
+    wp.launch(_texture_sdf_cell_min_kernel, dim=slots.shape, inputs=[sdf, cell_min], device=device)
+    return cell_min
+
+
 def _create_texture_sdf_from_source(
     min_ext: np.ndarray,
     max_ext: np.ndarray,

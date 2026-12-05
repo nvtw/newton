@@ -10,7 +10,9 @@ import warp as wp
 
 from ..geometry.contact_data import SHAPE_PAIR_HFIELD_BIT, SHAPE_PAIR_INDEX_MASK, ContactData, mesh_search_envelope
 from ..geometry.sdf_texture import (
+    TextureSDFCellBounds,
     TextureSDFData,
+    _locate_cell_coords,
     _texture_sample_sdf_hw_clamped,
     _texture_sample_sdf_hw_pair,
     _texture_sdf_cell_radius,
@@ -205,7 +207,8 @@ class MeshEdgeTree:
     ``[k * MESH_EDGE_CLUSTER_SIZE, (k + 1) * MESH_EDGE_CLUSTER_SIZE)``. Its unscaled bounding
     sphere, which contains every bounding sphere of its edges, is
     ``cluster_bounds[edge_start + k * MESH_EDGE_CLUSTER_SIZE]`` (center xyz, radius w). Both
-    arrays are shared by all sets and run parallel to the packed edge arrays.
+    arrays are shared by all sets and run parallel to the packed edge arrays, as do the cluster
+    extents :func:`build_mesh_edge_trees` returns beside the table.
     """
 
     tree: ImplicitBvhData
@@ -243,21 +246,23 @@ def _morton_code(points: np.ndarray) -> np.ndarray:
     return spread(q[:, 0]) | (spread(q[:, 1]) << 1) | (spread(q[:, 2]) << 2)
 
 
-def mesh_edge_clusters(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def mesh_edge_clusters(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Group the edges of one set into clusters of :data:`MESH_EDGE_CLUSTER_SIZE` edges along a Morton curve.
 
     Args:
         centers: Unscaled edge centers (xyz) and half-lengths (w) [m], shape ``[count, 4]``.
 
     Returns:
-        The set-relative edge order, shape ``[count]``, and the cluster bounds at the positions
-        of the first edge of each cluster, shape ``[count, 4]`` (other rows are zero): the
-        bounding-box center of the cluster's edge centers and the largest distance from it
-        to a point of an edge's bounding sphere.
+        The set-relative edge order, shape ``[count]``, and two arrays of shape ``[count, 4]``
+        whose rows at the position of the first edge of each cluster describe it (other rows
+        are zero). The bounds hold the bounding-box center of the cluster's edge centers and
+        the largest distance from it to a point of an edge's bounding sphere; the extents hold
+        the half-extents of that box around the stored center and the largest edge half-length.
     """
     count = len(centers)
     order = np.lexsort((np.arange(count), _morton_code(centers[:, :3].astype(np.float64))))
     bounds = np.zeros((count, 4), dtype=np.float32)
+    extents = np.zeros((count, 4), dtype=np.float32)
     for first in range(0, count, MESH_EDGE_CLUSTER_SIZE):
         members = centers[order[first : first + MESH_EDGE_CLUSTER_SIZE]].astype(np.float64)
         center = 0.5 * (members[:, :3].min(axis=0) + members[:, :3].max(axis=0))
@@ -265,7 +270,10 @@ def mesh_edge_clusters(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         # Round outward so the float32 sphere still contains every edge sphere.
         bounds[first, :3] = center
         bounds[first, 3] = np.nextafter(np.float32(radius * (1.0 + 1.0e-6)), np.float32(np.inf))
-    return order.astype(np.int32), bounds
+        half = np.abs(members[:, :3] - bounds[first, :3].astype(np.float64)).max(axis=0)
+        extents[first, :3] = np.nextafter(np.float32(half * (1.0 + 1.0e-6)), np.float32(np.inf))
+        extents[first, 3] = members[:, 3].max()
+    return order.astype(np.int32), bounds, extents
 
 
 EDGE_ENDPOINT_TIE_SLOPE = 1.0e-4
@@ -388,7 +396,7 @@ def mesh_edge_endpoint_ownership(canonical_edges: np.ndarray, points: np.ndarray
 
 def build_mesh_edge_trees(
     edge_sets: list[tuple[int, np.ndarray]], edge_count: int, device: wp.DeviceLike = None
-) -> tuple[wp.array[MeshEdgeTree], list]:
+) -> tuple[wp.array[MeshEdgeTree], wp.array[wp.vec4], list]:
     """Build a :class:`MeshEdgeTree` for every packed edge set.
 
     Sets with at least :data:`MESH_EDGE_TREE_MIN_EDGES` edges also get a BVH.
@@ -400,20 +408,26 @@ def build_mesh_edge_trees(
         device: Device to build on.
 
     Returns:
-        The table sorted by edge-set start (the sentinel alone when there is no set) and
-        the objects it references, which the caller keeps alive while the table is in use.
+        The table sorted by edge-set start (the sentinel alone when there is no set); the
+        cluster extents, parallel to the packed edge arrays like ``cluster_bounds`` (see
+        :func:`mesh_edge_clusters`; empty when there is no set), kept out of the table so
+        kernels that read its entries do not load them; and the objects the table
+        references, which the caller keeps alive while the table is in use.
     """
     edge_sets = [(start, centers) for start, centers in sorted(edge_sets, key=lambda item: item[0]) if len(centers)]
     if not edge_sets:
-        return empty_mesh_edge_trees(device), []
+        return empty_mesh_edge_trees(device), wp.zeros(0, dtype=wp.vec4, device=device), []
     items = np.zeros(max(edge_count, 1), dtype=np.int32)
     cluster_bounds = np.zeros((max(edge_count, 1), 4), dtype=np.float32)
+    cluster_extents = np.zeros((max(edge_count, 1), 4), dtype=np.float32)
     for start, centers in edge_sets:
-        order, bounds = mesh_edge_clusters(centers)
+        order, bounds, extents = mesh_edge_clusters(centers)
         items[start : start + len(centers)] = order
         cluster_bounds[start : start + len(centers)] = bounds
+        cluster_extents[start : start + len(centers)] = extents
     items_wp = wp.array(items, dtype=wp.int32, device=device)
     bounds_wp = wp.array(cluster_bounds, dtype=wp.vec4, device=device)
+    extents_wp = wp.array(cluster_extents, dtype=wp.vec4, device=device)
     entries = []
     keep_alive: list = [items_wp, bounds_wp]
     for start, centers in edge_sets:
@@ -432,7 +446,7 @@ def build_mesh_edge_trees(
             entry.tree = tree.data
             keep_alive.append(tree)
         entries.append(entry)
-    return wp.array(entries, dtype=MeshEdgeTree, device=device), keep_alive
+    return wp.array(entries, dtype=MeshEdgeTree, device=device), extents_wp, keep_alive
 
 
 @wp.func
@@ -1804,6 +1818,62 @@ def mesh_edge_may_pass_texture_cull(
     return _texture_sample_sdf_hw_clamped(texture_sdf, clamped, diff_mag) <= radius
 
 
+MESH_EDGE_CLUSTER_MAX_SDF_CELLS = 8
+"""Most coarse SDF cells :func:`mesh_edge_cluster_above_texture_sdf` reads for one cluster."""
+
+
+@wp.func
+def mesh_edge_cluster_above_texture_sdf(
+    bounds: wp.vec4,
+    extents: wp.vec4,
+    mesh_scale: wp.vec3,
+    X_mesh_to_sdf: wp.transform,
+    inv_sdf_scale: wp.vec3,
+    abs_mesh_to_sdf: wp.mat33,
+    edge_radius_scale: float,
+    threshold: float,
+    texture_sdf: TextureSDFData,
+    cell_min: wp.array3d[float],
+) -> bool:
+    """Return whether no edge of a cluster can pass :func:`mesh_edge_may_pass_texture_cull`.
+
+    That cull samples the SDF at an edge center clamped to the SDF box. The cluster's box
+    around its edge centers, mapped to unscaled SDF coordinates (``abs_mesh_to_sdf`` holds
+    the absolute values of the linear part of the map), bounds the mapped edge centers, so
+    the coarse cells under its clamped box hold every sample point, and ``cell_min``
+    (:attr:`TextureSDFCellBounds.cell_min` of the SDF) bounds every sample there from below. When that bound
+    exceeds the largest acceptance radius of the cluster's edges, no edge passes. Returns
+    ``False`` without the bounds or when the box covers more than
+    :data:`MESH_EDGE_CLUSTER_MAX_SDF_CELLS` cells. Relative margins cover the different
+    rounding of the two computations.
+    """
+    if cell_min.shape[0] == 0:
+        return False
+    center_local = wp.cw_mul(wp.vec3(bounds[0], bounds[1], bounds[2]), mesh_scale)
+    center = wp.cw_mul(wp.transform_point(X_mesh_to_sdf, center_local), inv_sdf_scale)
+    half = abs_mesh_to_sdf * wp.vec3(extents[0], extents[1], extents[2])
+    magnitude = wp.max(wp.max(wp.abs(center[0]), wp.abs(center[1])), wp.abs(center[2])) + wp.max(
+        wp.max(half[0], half[1]), half[2]
+    )
+    half += wp.vec3(1.0e-4 * magnitude)
+    lower = wp.min(wp.max(center - half, texture_sdf.sdf_box_lower), texture_sdf.sdf_box_upper)
+    upper = wp.min(wp.max(center + half, texture_sdf.sdf_box_lower), texture_sdf.sdf_box_upper)
+    first = _locate_cell_coords(texture_sdf, wp.cw_mul(lower - texture_sdf.sdf_box_lower, texture_sdf.inv_sdf_dx))
+    last = _locate_cell_coords(texture_sdf, wp.cw_mul(upper - texture_sdf.sdf_box_lower, texture_sdf.inv_sdf_dx))
+    count_x = last.x_base - first.x_base + 1
+    count_y = last.y_base - first.y_base + 1
+    if count_x * count_y * (last.z_base - first.z_base + 1) > MESH_EDGE_CLUSTER_MAX_SDF_CELLS:
+        return False
+    reach = extents[3] * edge_radius_scale + threshold
+    reach += 1.0e-4 * (magnitude + reach)
+    for z in range(first.z_base, last.z_base + 1):
+        for y in range(first.y_base, last.y_base + 1):
+            for x in range(first.x_base, last.x_base + 1):
+                if cell_min[x, y, z] <= reach:
+                    return False
+    return True
+
+
 MESH_MODE_CULL_BLOCK_DIM = 32
 """Threads per block of :func:`mark_mesh_mesh_edge_modes`: one warp per (pair, mode)."""
 
@@ -1817,6 +1887,8 @@ def mark_mesh_mesh_edge_modes(
     shape_source: wp.array[wp.uint64],
     shape_gap: wp.array[float],
     texture_sdf_table: wp.array[TextureSDFData],
+    texture_sdf_cell_bounds: wp.array[TextureSDFCellBounds],
+    mesh_edge_cluster_extents: wp.array[wp.vec4],
     shape_sdf_index: wp.array[wp.int32],
     mesh_edge_centers: wp.array[wp.vec4],
     shape_edge_range: wp.array[wp.vec2i],
@@ -1840,8 +1912,10 @@ def mark_mesh_mesh_edge_modes(
     Only the cluster walk over precomputed edges against a texture SDF is tested; every
     other search (edge tree, full walk, heightfields, mesh BVH SDFs) stays marked. A warp
     runs the same cluster gate and edge cull as the contact kernel, with the edge cull
-    widened by a relative margin that covers their different rounding. Contacts are
-    therefore unchanged.
+    widened by a relative margin that covers their different rounding. A cluster the
+    SDF's coarse-cell bounds in ``texture_sdf_cell_bounds``, given its box from
+    ``mesh_edge_cluster_extents`` (either empty to skip), put out of reach
+    (:func:`mesh_edge_cluster_above_texture_sdf`) tests no edge. Contacts are therefore unchanged.
 
     Without ``edge_mode_lists`` a warp stops at the first accepted edge. With them it
     walks on and appends the clusters holding an accepted edge to ``edge_mode_clusters``
@@ -1924,6 +1998,14 @@ def mark_mesh_mesh_edge_modes(
                     cluster_items = mesh_edge_trees[cluster_set].cluster_items
                     cluster_bounds = mesh_edge_trees[cluster_set].cluster_bounds
                     edge_start = edge_range_tri[0]
+                    # Absolute linear part of the mesh-to-SDF map, for the clusters' boxes.
+                    rotation = wp.quat_to_matrix(wp.transform_get_rotation(X_mesh_to_sdf))
+                    abs_mesh_to_sdf = wp.mat33()
+                    for row in range(3):
+                        for col in range(3):
+                            abs_mesh_to_sdf[row, col] = (
+                                wp.abs(inv_sdf_scale[row]) * wp.abs(rotation[row, col]) * wp.abs(mesh_scale_tri[col])
+                            )
                     num_clusters = (num_edges + wp.static(MESH_EDGE_CLUSTER_SIZE - 1)) >> MESH_EDGE_CLUSTER_SHIFT
                     cluster_window = int(0)
                     # Without a list the first accepted edge settles the mode; with one the
@@ -1936,8 +2018,9 @@ def mark_mesh_mesh_edge_modes(
                         cluster = cluster_window + lane
                         survives = False
                         if cluster < num_clusters:
+                            bounds = cluster_bounds[edge_start + (cluster << MESH_EDGE_CLUSTER_SHIFT)]
                             survives = mesh_edge_cluster_near_sdf_box(
-                                cluster_bounds[edge_start + (cluster << MESH_EDGE_CLUSTER_SHIFT)],
+                                bounds,
                                 mesh_scale_tri,
                                 X_mesh_to_sdf,
                                 inv_sdf_scale,
@@ -1946,6 +2029,23 @@ def mark_mesh_mesh_edge_modes(
                                 sdf_upper,
                                 threshold_unscaled,
                             )
+                            if (
+                                survives
+                                and sdf_idx < texture_sdf_cell_bounds.shape[0]
+                                and mesh_edge_cluster_extents.shape[0] > 0
+                            ):
+                                survives = not mesh_edge_cluster_above_texture_sdf(
+                                    bounds,
+                                    mesh_edge_cluster_extents[edge_start + (cluster << MESH_EDGE_CLUSTER_SHIFT)],
+                                    mesh_scale_tri,
+                                    X_mesh_to_sdf,
+                                    inv_sdf_scale,
+                                    abs_mesh_to_sdf,
+                                    edge_radius_scale,
+                                    threshold_unscaled,
+                                    texture_sdf,
+                                    texture_sdf_cell_bounds[sdf_idx].cell_min,
+                                )
                         flags = wp.tile(wp.where(survives, 1, 0))
                         slot = wp.tile_extract(wp.tile_scan_exclusive(flags), lane)
                         survivor_count = wp.tile_extract(wp.tile_sum(flags), 0)
