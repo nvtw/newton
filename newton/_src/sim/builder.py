@@ -85,7 +85,7 @@ from ..geometry.inertia import (
     verify_and_correct_inertia,
 )
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
-from ..geometry.sdf_contact import build_mesh_edge_trees
+from ..geometry.sdf_contact import build_mesh_edge_trees, mesh_edge_endpoint_ownership
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
 from ..geometry.support_function import _CONVEX_HULL_VALID, _MESH_COPLANAR_EDGES, TRIANGLE_SEAM_RECORD
 from ..geometry.types import Heightfield, _ConvexSupportData, _normalize_texture_input
@@ -18188,11 +18188,10 @@ class ModelBuilder:
                             edge_halves = np.ascontiguousarray((edge_v1 - edge_v0) * 0.5, dtype=np.float32)
                             edge_centers = np.ascontiguousarray((edge_v0 + edge_v1) * 0.5, dtype=np.float32)
                             edge_radii = np.linalg.norm(edge_halves, axis=1, keepdims=True)
-                            canonical_edges = mesh._canonical_vertex_ids()[edges].reshape(-1)
-                            endpoint_indices = np.arange(2 * count, dtype=np.int64)
-                            first_endpoint = np.full(int(canonical_edges.max()) + 1, 2 * count, dtype=np.int64)
-                            np.minimum.at(first_endpoint, canonical_edges, endpoint_indices)
-                            owns_endpoint = (first_endpoint[canonical_edges] == endpoint_indices).reshape(-1, 2)
+                            canonical = mesh._canonical_vertex_ids()
+                            canonical_points = np.empty((int(canonical.max()) + 1, 3), dtype=np.float64)
+                            canonical_points[canonical] = vertices
+                            owns_endpoint = mesh_edge_endpoint_ownership(canonical[edges], canonical_points)
                             # Zero remains the legacy "both endpoints owned" encoding.
                             corner_ownership = (
                                 4.0 + owns_endpoint[:, 0].astype(np.float32) + 2.0 * owns_endpoint[:, 1]

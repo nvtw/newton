@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.sdf_contact import mesh_edge_endpoint_ownership
 from newton.tests.unittest_utils import get_test_devices
 
 
@@ -56,6 +57,29 @@ class TestSDFContactCoverage(unittest.TestCase):
                     if reduced:
                         failures = pipeline.narrow_phase.global_contact_reducer.ht_insert_failures.numpy()
                         np.testing.assert_array_equal(failures, 0)
+
+    def test_edge_endpoint_ownership_one_per_edge(self):
+        """Every vertex has one owning edge, and no edge owns both of its endpoints."""
+        meshes = {
+            "box": newton.Mesh.create_box(0.05, compute_normals=False, compute_uvs=False),
+            "sphere": newton.Mesh.create_sphere(0.1, compute_normals=False, compute_uvs=False),
+        }
+        for name, mesh in meshes.items():
+            with self.subTest(mesh=name):
+                ids = mesh._canonical_vertex_ids()
+                canonical = ids[mesh.edges]
+                points = np.empty((int(ids.max()) + 1, 3))
+                points[ids] = mesh.vertices
+                for owned in (mesh_edge_endpoint_ownership(canonical), mesh_edge_endpoint_ownership(canonical, points)):
+                    self.assertLessEqual(int(owned.sum(axis=1).max()), 1)
+                    owners = np.bincount(canonical[owned], minlength=int(canonical.max()) + 1)
+                    np.testing.assert_array_equal(owners[np.unique(canonical)], 1)
+        # A lone segment cannot give each endpoint its own edge: the edge keeps both.
+        np.testing.assert_array_equal(mesh_edge_endpoint_ownership(np.array([[0, 1]])), [[True, True]])
+        # First-edge ownership would leave edge 0 owning both endpoints of a triangle.
+        np.testing.assert_array_equal(
+            mesh_edge_endpoint_ownership(np.array([[0, 1], [1, 2], [2, 0]])).sum(axis=1), [1, 1, 1]
+        )
 
 
 if __name__ == "__main__":
