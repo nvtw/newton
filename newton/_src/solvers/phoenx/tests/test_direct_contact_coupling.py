@@ -390,12 +390,23 @@ class TestDirectContactCoupling(unittest.TestCase):
         """Relax all manifolds of a body pair in one run and keep the chain at rest on the plane."""
         if not wp.get_device().is_cuda:
             self.skipTest("PhoenX requires CUDA")
+        # Grouped columns keep a body pair adjacent: their schedule sorts by component alone.
+        for grouping in (False, True):
+            with self.subTest(enable_body_pair_grouping=grouping):
+                self._check_body_pair_manifolds_relax_as_one_run(grouping)
 
+    def _check_body_pair_manifolds_relax_as_one_run(self, grouping: bool):
         model = _build_closed_chain_on_plane(links=40, plates=2)
         pipeline = newton.CollisionPipeline(model, contact_matching="sticky")
         solver = newton.solvers.SolverPhoenX(
-            model, collision_pipeline=pipeline, substeps=1, solver_iterations=8, joint_mode="maximal_direct"
+            model,
+            collision_pipeline=pipeline,
+            substeps=1,
+            solver_iterations=8,
+            joint_mode="maximal_direct",
+            enable_body_pair_grouping=grouping,
         )
+        self.assertEqual(solver._direct_contact_schedule._body_bits == 0, grouping)
         state, control, contacts = model.state(), model.control(), pipeline.contacts()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state)
         with wp.ScopedCapture(model.device) as capture:
@@ -422,7 +433,9 @@ class TestDirectContactCoupling(unittest.TestCase):
             begin, runs = end, runs + 1
         # Both plates of a link are adjacent: one run per link and plane.
         self.assertEqual(runs, len(set(pairs)))
-        self.assertLess(runs, total)
+        if not grouping:
+            # Grouping ingests both plates of a link as one manifold.
+            self.assertLess(runs, total)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1 @@
+Speed up PhoenX direct-joint contact scheduling when contacts are grouped by body pair: the schedule keeps the grouped column order inside each contact component and sorts by the component alone, one radix pass instead of five.

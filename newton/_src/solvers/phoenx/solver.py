@@ -1764,6 +1764,7 @@ class SolverPhoenX(SolverBase):
                         self._direct_contact_schedule = DirectContactRunSchedule(
                             self._direct_contact_response,
                             self.world.max_contact_columns,
+                            columns_grouped_by_body_pair=self.world._enable_body_pair_grouping,
                         )
                         self.world._direct_contact_response = self._direct_contact_response
                         self.world._direct_contact_schedule = self._direct_contact_schedule
@@ -1959,6 +1960,7 @@ class SolverPhoenX(SolverBase):
         self._direct_contact_schedule = DirectContactRunSchedule(
             self._direct_contact_response,
             self.world.max_contact_columns,
+            columns_grouped_by_body_pair=self.world._enable_body_pair_grouping,
         )
         self.world._direct_contact_response = self._direct_contact_response
         self.world._direct_contact_schedule = self._direct_contact_schedule

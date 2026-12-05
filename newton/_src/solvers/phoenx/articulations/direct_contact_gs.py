@@ -1047,7 +1047,15 @@ def make_solve_direct_contact_columns_kernel(
 class DirectContactRunSchedule:
     """Group direct mechanisms into contact-connected solve components."""
 
-    def __init__(self, response: DirectContactResponse, column_capacity: int):
+    def __init__(
+        self, response: DirectContactResponse, column_capacity: int, *, columns_grouped_by_body_pair: bool = False
+    ):
+        """Size the schedule for ``column_capacity`` contact columns.
+
+        ``columns_grouped_by_body_pair`` states that the columns of one body pair are
+        always adjacent, as body-pair grouping ingests them. The schedule then keeps
+        their column order within a component and sorts by the component alone.
+        """
         self.response = response
         self.capacity = max(1, int(column_capacity))
         device = response.direct.model.device
@@ -1078,7 +1086,8 @@ class DirectContactRunSchedule:
         # Sort keys hold the component and, when they fit, the ordered body pair.
         self._component_bits = self.section_end.size.bit_length()
         self._body_bits = max(1, (response.direct.bodies.position.shape[0] - 1).bit_length())
-        if self._component_bits + 2 * self._body_bits > 63:
+        if columns_grouped_by_body_pair or self._component_bits + 2 * self._body_bits > 63:
+            # Without the body pair the key takes one radix pass instead of five.
             self._body_bits = 0
         # The schedule after the candidate pass runs on a private stream.
         self._stream = wp.Stream(device) if device.is_cuda else None
