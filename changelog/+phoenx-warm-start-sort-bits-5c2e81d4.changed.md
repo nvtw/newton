@@ -1,0 +1,1 @@
+Speed up PhoenX contact colouring: the warm-start colour cache now sorts its body-pair keys without a spare sentinel bit, one radix pass fewer for scenes with up to 65,535 bodies; results are unchanged.

@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.geometry.active_prefix_sort import active_prefix_sort_levels, radix_sort_active_prefix
+from newton._src.solvers.phoenx.graph_coloring.warm_start import warm_start_key_end_bit
 from newton._src.solvers.phoenx.helpers.scan_and_sort import sort_variable_length_int64
 
 
@@ -98,6 +99,44 @@ class TestSortEndBit(unittest.TestCase):
                 np.testing.assert_array_equal(sorted_keys[:active], source[:active][order])
                 np.testing.assert_array_equal(values.numpy()[:active], order.astype(np.int32))
                 np.testing.assert_array_equal(sorted_keys[active:], sentinel)
+
+    def test_warm_start_keys_sort_without_a_sentinel_bit(self):
+        """Compact warm-start keys, up to the all-missing key, keep the stable full-width order."""
+        body_bits = 16
+        end_bit = warm_start_key_end_bit(body_bits)
+        self.assertEqual(end_bit, 2 * body_bits)
+        capacity = 1 << 17
+        device = "cuda:0"
+        rng = np.random.default_rng(3)
+        field = (1 << body_bits) - 1
+        low = rng.integers(0, field + 1, capacity, dtype=np.int64)
+        high = rng.integers(0, field + 1, capacity, dtype=np.int64)
+        source = (high << body_bits) | low
+        source[::11] = source[4]
+        # The key of an element without bodies equals the sentinel's low bits.
+        source[7::13] = (field << body_bits) | field
+        sentinel = np.iinfo(np.int64).max
+        keys = wp.zeros(2 * capacity, dtype=wp.int64, device=device)
+        values = wp.zeros(2 * capacity, dtype=wp.int32, device=device)
+        staged = wp.zeros(capacity, dtype=wp.int64, device=device)
+        source_values = wp.array(np.arange(capacity, dtype=np.int32), dtype=wp.int32, device=device)
+        count = wp.zeros(1, dtype=wp.int32, device=device)
+        flags = wp.zeros(active_prefix_sort_levels(capacity), dtype=wp.int32, device=device)
+        with wp.ScopedCapture(device=device) as capture:
+            wp.copy(keys, staged, count=capacity)
+            wp.copy(values, source_values, count=capacity)
+            radix_sort_active_prefix(keys, values, count, flags, end_bit=end_bit)
+        for active in (500, 5000, 70000, capacity):
+            with self.subTest(active=active):
+                padded = source.copy()
+                padded[active:] = sentinel
+                staged.assign(padded)
+                count.fill_(active)
+                wp.capture_launch(capture.graph)
+                order = np.argsort(source[:active], kind="stable")
+                np.testing.assert_array_equal(keys.numpy()[:active], source[:active][order])
+                np.testing.assert_array_equal(values.numpy()[:active], order.astype(np.int32))
+                np.testing.assert_array_equal(keys.numpy()[active:capacity], sentinel)
 
     def test_active_prefix_sort_takes_one_branch_per_tree_level(self):
         """Ranking few keys is a leaf of the prefix-size tree, not a conditional in front of it."""

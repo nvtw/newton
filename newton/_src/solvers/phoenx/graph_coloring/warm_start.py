@@ -87,8 +87,12 @@ def warm_start_key_body_bits(max_num_nodes: int) -> int:
 
 
 def warm_start_key_end_bit(body_bits: int) -> int | None:
-    """Radix-sort ``end_bit`` that orders every compact key before the ``INT64_MAX`` sentinel."""
-    return 2 * body_bits + 1 if body_bits < 32 else None
+    """Radix-sort ``end_bit`` that orders every compact key before the ``INT64_MAX`` sentinel.
+
+    A compact key never exceeds the sentinel's low ``2 * body_bits`` bits, and the stable
+    sort keeps an equal key ahead of the sentinels behind it.
+    """
+    return 2 * body_bits if body_bits < 32 else None
 
 
 @wp.func
