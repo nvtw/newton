@@ -11,12 +11,18 @@ This module takes such contact columns out of the colour sweep (they are still
 prepared there) and solves them through the cloth's linearized constrained
 mobility, as the articulation contact solvers do with their mechanisms:
 
+* Each substep owns the rows that can touch within the substep and whose body
+  outweighs the cloth contact point by :data:`MASS_RATIO`; lighter contacts
+  converge in the colour sweep and keep it. Without owned rows nothing else
+  runs (graph conditionals).
 * Once per substep, the cloth triangle rows are linearized at the current
   positions, and the triangle multipliers' response to a unit impulse on each
   contacted particle DOF is computed in constraint space:
   ``(J W J^T + alpha~) y = J W e`` (matrix-free block-Jacobi-preconditioned
-  conjugate gradients, one block per column). The particles' velocity
-  response is ``W (e - J^T y)``, which is ``(M + J^T alpha~^-1 J)^-1 e``.
+  conjugate gradients, one block per column). Only the triangles within
+  :data:`REGION_RINGS` rings of the contacted particles respond. The
+  particles' velocity response is ``W (e - J^T y)``, which is
+  ``(M + J^T alpha~^-1 J)^-1 e`` for those triangles.
 * Each sweep, one block runs a projected Gauss-Seidel pass over the owned
   contact rows. Rows act on the contact DOFs (the contacted particles and the
   rigid bodies), whose mobility is the response restricted to the contacted
@@ -92,7 +98,13 @@ MAX_BODIES = 8
 _MAX_CANDIDATES = 1024
 _BLOCK_DIM = 128
 #: Conjugate-gradient iterations of the response columns.
-CG_ITERATIONS = 32
+CG_ITERATIONS = 16
+#: Rings of particles around the contacted ones whose triangles respond.
+REGION_RINGS = 8
+#: A row is solved through the response when the body outweighs the cloth
+#: contact point (``1 / sum(b_i^2 w_i)``) by this factor; lighter contacts
+#: converge in the colour sweep.
+MASS_RATIO = 10.0
 #: Projected Gauss-Seidel passes over the owned rows per sweep.
 GS_PASSES = 1
 
@@ -346,6 +358,7 @@ def _select_rows_kernel(
     bodies: BodyContainer,
     num_bodies: wp.int32,
     dt: wp.float32,
+    mass_ratio: wp.float32,
     candidate_contact: wp.array[wp.int32],
     candidate_column: wp.array[wp.int32],
     candidate_count: wp.array[wp.int32],
@@ -364,8 +377,9 @@ def _select_rows_kernel(
 ):
     """Choose this substep's rows (one block).
 
-    A column is owned when one of its rows can touch within the substep and
-    its rows, particles and body still fit; columns are taken in order. The
+    A column is owned when one of its rows can touch within the substep, its
+    body outweighs the cloth contact point by :data:`MASS_RATIO`, and its
+    rows, particles and body still fit; columns are taken in order. The
     other candidates go back to the colour sweep, with their warm start.
     """
     _block, lane = wp.tid()
@@ -378,14 +392,18 @@ def _select_rows_kernel(
         body_speed = wp.length(bodies.velocity[body])
         reach = body_speed
         free = wp.vec3i(-1, -1, -1)
+        point_inv_mass = wp.float32(0.0)
         for c in range(3):
             p = nodes[c]
             if bary[c] != wp.float32(0.0) and p >= wp.int32(0):
                 reach = wp.max(reach, body_speed + wp.length(particles.velocity[p]))
-                if particles.inverse_mass[p] > wp.float32(0.0):
+                inv_mass = particles.inverse_mass[p]
+                if inv_mass > wp.float32(0.0):
                     free[c] = p
+                    point_inv_mass += bary[c] * bary[c] * inv_mass
         near = wp.int32(0)
-        if cc_get_bias(cc, k) * dt <= wp.float32(2.0) * dt * reach + _NEAR_GAP:
+        heavy = point_inv_mass >= mass_ratio * bodies.inverse_mass[body]
+        if heavy and cc_get_bias(cc, k) * dt <= wp.float32(2.0) * dt * reach + _NEAR_GAP:
             near = wp.int32(1)
         candidate_state[i] = near
         candidate_particles[i] = free
@@ -565,6 +583,82 @@ def _cw_div(a: wp.vec3f, b: wp.vec3f) -> wp.vec3f:
 
 
 @wp.kernel(enable_backward=False)
+def _region_seed_kernel(
+    particle_slot: wp.array[wp.int32],
+    rings: wp.int32,
+    distance: wp.array[wp.int32],
+):
+    i = wp.tid()
+    d = rings + 1
+    if particle_slot[i] >= wp.int32(0):
+        d = wp.int32(0)
+    distance[i] = d
+
+
+@wp.kernel(enable_backward=False)
+def _region_grow_kernel(
+    neighbor_start: wp.array[wp.int32],
+    neighbors: wp.array[wp.int32],
+    distance_in: wp.array[wp.int32],
+    distance_out: wp.array[wp.int32],
+):
+    """One ring of a breadth-first search from the contacted particles."""
+    i = wp.tid()
+    d = distance_in[i]
+    for e in range(neighbor_start[i], neighbor_start[i + 1]):
+        d = wp.min(d, distance_in[neighbors[e]] + 1)
+    distance_out[i] = d
+
+
+@wp.kernel(enable_backward=False)
+def _region_flags_kernel(
+    triangles: wp.array[wp.vec3i],
+    distance: wp.array[wp.int32],
+    rings: wp.int32,
+    tri_flag: wp.array[wp.int32],
+):
+    """A triangle responds when one of its corners lies within ``rings - 1`` rings."""
+    t = wp.tid()
+    nodes = triangles[t]
+    d = wp.min(distance[nodes[0]], wp.min(distance[nodes[1]], distance[nodes[2]]))
+    flag = wp.int32(0)
+    if d < rings:
+        flag = wp.int32(1)
+    tri_flag[t] = flag
+
+
+@wp.kernel(enable_backward=False)
+def _region_particle_flags_kernel(distance: wp.array[wp.int32], rings: wp.int32, particle_flag: wp.array[wp.int32]):
+    i = wp.tid()
+    flag = wp.int32(0)
+    if distance[i] <= rings:
+        flag = wp.int32(1)
+    particle_flag[i] = flag
+
+
+@wp.kernel(enable_backward=False)
+def _compact_kernel(flag: wp.array[wp.int32], items: wp.array[wp.int32], count: wp.array[wp.int32]):
+    """Indices of the set flags in order (one block; no allocation, so it runs in graph conditionals)."""
+    _block, lane = wp.tid()
+    n = flag.shape[0]
+    chunk = (n + wp.block_dim() - 1) // wp.block_dim()
+    start = wp.min(lane * chunk, n)
+    end = wp.min(start + chunk, n)
+    local = wp.int32(0)
+    for i in range(start, end):
+        local += flag[i]
+    counts = wp.tile(local)
+    offset = wp.untile(wp.tile_scan_exclusive(counts))
+    total = wp.tile_sum(counts)[0]
+    for i in range(start, end):
+        if flag[i] != wp.int32(0):
+            items[offset] = i
+            offset += 1
+    if lane == 0:
+        count[0] = total
+
+
+@wp.kernel(enable_backward=False)
 def _preconditioner_kernel(
     particles: ParticleContainer,
     row_count: wp.array[wp.int32],
@@ -609,6 +703,11 @@ def _response_columns_kernel(
     tri_grad: wp.array2d[wp.vec3f],
     tri_stiffness: wp.array[wp.vec2f],
     tri_preconditioner: wp.array[wp.vec3f],
+    tri_flag: wp.array[wp.int32],
+    region_tris: wp.array[wp.int32],
+    region_tri_count: wp.array[wp.int32],
+    region_particles: wp.array[wp.int32],
+    region_particle_count: wp.array[wp.int32],
     iterations: wp.int32,
     response: wp.array2d[wp.vec2f],
     residual: wp.array2d[wp.vec2f],
@@ -629,10 +728,11 @@ def _response_columns_kernel(
     component = column - 3 * slot
     source = slot_particle[slot]
     source_inv_mass = particles.inverse_mass[source]
-    num_triangles = triangles.shape[0]
-    num_particles = particles.inverse_mass.shape[0]
+    num_triangles = region_tri_count[0]
+    num_particles = region_particle_count[0]
     rz_local = wp.float32(0.0)
-    for t in range(lane, num_triangles, wp.block_dim()):
+    for item in range(lane, num_triangles, wp.block_dim()):
+        t = region_tris[item]
         nodes = triangles[t]
         b = wp.vec2f(0.0)
         for v in range(3):
@@ -649,21 +749,24 @@ def _response_columns_kernel(
             break
         sync_block()
         # q = W J^T d
-        for i in range(lane, num_particles, wp.block_dim()):
+        for item in range(lane, num_particles, wp.block_dim()):
+            i = region_particles[item]
             q = wp.vec3f(0.0)
             inv_mass = particles.inverse_mass[i]
             if inv_mass > wp.float32(0.0):
                 for e in range(particle_tri_start[i], particle_tri_start[i + 1]):
                     entry = particle_tri[e]
                     t = entry // 3
-                    v = entry - 3 * t
-                    d = direction[column, t]
-                    q += d[0] * tri_grad[t, v] + d[1] * tri_grad[t, 3 + v]
+                    if tri_flag[t] != wp.int32(0):
+                        v = entry - 3 * t
+                        d = direction[column, t]
+                        q += d[0] * tri_grad[t, v] + d[1] * tri_grad[t, 3 + v]
                 q = inv_mass * q
             particle_scratch[column, i] = q
         sync_block()
         dad_local = wp.float32(0.0)
-        for t in range(lane, num_triangles, wp.block_dim()):
+        for item in range(lane, num_triangles, wp.block_dim()):
+            t = region_tris[item]
             nodes = triangles[t]
             qa = particle_scratch[column, nodes[0]]
             qb = particle_scratch[column, nodes[1]]
@@ -681,7 +784,8 @@ def _response_columns_kernel(
             break
         alpha = rz / dad
         rz_new_local = wp.float32(0.0)
-        for t in range(lane, num_triangles, wp.block_dim()):
+        for item in range(lane, num_triangles, wp.block_dim()):
+            t = region_tris[item]
             response[column, t] = response[column, t] + alpha * direction[column, t]
             r = residual[column, t] - alpha * product[column, t]
             residual[column, t] = r
@@ -691,7 +795,8 @@ def _response_columns_kernel(
         rz_new = wp.tile_sum(wp.tile(rz_new_local))[0]
         beta = rz_new / rz
         rz = rz_new
-        for t in range(lane, num_triangles, wp.block_dim()):
+        for item in range(lane, num_triangles, wp.block_dim()):
+            t = region_tris[item]
             direction[column, t] = product[column, t] + beta * direction[column, t]
 
 
@@ -704,6 +809,7 @@ def _contact_mobility_kernel(
     particle_tri: wp.array[wp.int32],
     tri_grad: wp.array2d[wp.vec3f],
     response: wp.array2d[wp.vec2f],
+    tri_flag: wp.array[wp.int32],
     mobility: wp.array2d[wp.float32],
 ):
     """``mobility[j, i]``: velocity of contacted DOF ``i`` per unit impulse on DOF ``j``, ``W (e_j - J^T y_j)``."""
@@ -720,9 +826,10 @@ def _contact_mobility_kernel(
     for e in range(particle_tri_start[p], particle_tri_start[p + 1]):
         entry = particle_tri[e]
         t = entry // 3
-        v = entry - 3 * t
-        y = response[j, t]
-        value -= y[0] * tri_grad[t, v][component] + y[1] * tri_grad[t, 3 + v][component]
+        if tri_flag[t] != wp.int32(0):
+            v = entry - 3 * t
+            y = response[j, t]
+            value -= y[0] * tri_grad[t, v][component] + y[1] * tri_grad[t, 3 + v][component]
     mobility[j, i] = particles.inverse_mass[p] * value
 
 
@@ -1040,12 +1147,15 @@ def _response_multiplier_kernel(
     slot_count: wp.array[wp.int32],
     slot_impulse: wp.array[wp.vec3f],
     response: wp.array2d[wp.vec2f],
+    region_tris: wp.array[wp.int32],
+    region_tri_count: wp.array[wp.int32],
     tri_multiplier_change: wp.array[wp.vec2f],
 ):
-    """Each triangle's multiplier change, ``d_lambda = -h y p``."""
-    t = wp.tid()
-    if row_count[0] == wp.int32(0):
+    """Each responding triangle's multiplier change, ``d_lambda = -h y p``."""
+    item = wp.tid()
+    if item >= region_tri_count[0]:
         return
+    t = region_tris[item]
     d_lambda = wp.vec2f(0.0)
     for s in range(slot_count[0]):
         impulse = slot_impulse[s]
@@ -1066,12 +1176,16 @@ def _response_position_kernel(
     particle_tri_start: wp.array[wp.int32],
     particle_tri: wp.array[wp.int32],
     tri_grad: wp.array2d[wp.vec3f],
+    tri_flag: wp.array[wp.int32],
+    region_particles: wp.array[wp.int32],
+    region_particle_count: wp.array[wp.int32],
     tri_multiplier_change: wp.array[wp.vec2f],
 ):
     """Move each particle by ``W (h p + J^T d_lambda)``."""
-    i = wp.tid()
-    if row_count[0] == wp.int32(0):
+    item = wp.tid()
+    if item >= region_particle_count[0]:
         return
+    i = region_particles[item]
     inv_mass = particles.inverse_mass[i]
     if inv_mass == wp.float32(0.0):
         return
@@ -1085,9 +1199,10 @@ def _response_position_kernel(
     for e in range(particle_tri_start[i], particle_tri_start[i + 1]):
         entry = particle_tri[e]
         t = entry // 3
-        v = entry - 3 * t
-        d_lambda = tri_multiplier_change[t]
-        force += d_lambda[0] * tri_grad[t, v] + d_lambda[1] * tri_grad[t, 3 + v]
+        if tri_flag[t] != wp.int32(0):
+            v = entry - 3 * t
+            d_lambda = tri_multiplier_change[t]
+            force += d_lambda[0] * tri_grad[t, v] + d_lambda[1] * tri_grad[t, 3 + v]
     dx = inv_mass * force
     if mode == ACCESS_MODE_POSITION_LEVEL:
         particles.position[i] = particles.position[i] + dx
@@ -1124,6 +1239,23 @@ class ClothContactResponse:
         start[1:] = np.cumsum(counts)
         self.particle_tri_start = wp.array(start, dtype=wp.int32, device=device)
         self.particle_tri = wp.array(entries[order], dtype=wp.int32, device=device)
+        # Particle neighbours through triangle edges, for the response region.
+        edges = np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]])
+        edges = np.unique(np.concatenate([edges, edges[:, ::-1]]), axis=0)
+        neighbor_start = np.zeros(num_particles + 1, dtype=np.int32)
+        neighbor_start[1:] = np.cumsum(np.bincount(edges[:, 0], minlength=num_particles))
+        self.neighbor_start = wp.array(neighbor_start, dtype=wp.int32, device=device)
+        self.neighbors = wp.array(edges[:, 1].astype(np.int32), dtype=wp.int32, device=device)
+        self.region_rings = REGION_RINGS
+        self.mass_ratio = MASS_RATIO
+        self.distance = wp.zeros(num_particles, dtype=wp.int32, device=device)
+        self._distance_next = wp.zeros(num_particles, dtype=wp.int32, device=device)
+        self.tri_flag = wp.zeros(num_triangles, dtype=wp.int32, device=device)
+        self._particle_flag = wp.zeros(num_particles, dtype=wp.int32, device=device)
+        self.region_tris = wp.zeros(num_triangles, dtype=wp.int32, device=device)
+        self.region_tri_count = wp.zeros(1, dtype=wp.int32, device=device)
+        self.region_particles = wp.zeros(num_particles, dtype=wp.int32, device=device)
+        self.region_particle_count = wp.zeros(1, dtype=wp.int32, device=device)
 
         columns = int(world.max_contact_columns)
         self.column_rows = wp.zeros(max(1, columns), dtype=wp.int32, device=device)
@@ -1236,6 +1368,7 @@ class ClothContactResponse:
                 w.bodies,
                 wp.int32(w.num_bodies),
                 dt,
+                wp.float32(self.mass_ratio),
                 self.candidate_contact,
                 self.candidate_column,
                 self.candidate_count,
@@ -1257,6 +1390,11 @@ class ClothContactResponse:
             block_dim=_BLOCK_DIM,
             device=self.device,
         )
+        wp.capture_if(self.row_count, on_true=self._prepare_owned, idt=float(idt))
+
+    def _prepare_owned(self, idt: float) -> None:
+        w = self.world
+        dt = wp.float32(1.0 / float(idt))
         wp.launch(
             _prepare_rows_kernel,
             dim=MAX_ROWS,
@@ -1294,6 +1432,7 @@ class ClothContactResponse:
             outputs=[self.tri_grad, self.tri_stiffness],
             device=self.device,
         )
+        self._build_region()
         wp.launch(
             _preconditioner_kernel,
             dim=self.num_triangles,
@@ -1314,6 +1453,11 @@ class ClothContactResponse:
                 self.tri_grad,
                 self.tri_stiffness,
                 self.tri_preconditioner,
+                self.tri_flag,
+                self.region_tris,
+                self.region_tri_count,
+                self.region_particles,
+                self.region_particle_count,
                 wp.int32(self.cg_iterations),
             ],
             outputs=[self.response, self._residual, self._direction, self._product, self._particle_scratch],
@@ -1331,6 +1475,7 @@ class ClothContactResponse:
                 self.particle_tri,
                 self.tri_grad,
                 self.response,
+                self.tri_flag,
             ],
             outputs=[self.mobility],
             device=self.device,
@@ -1353,9 +1498,63 @@ class ClothContactResponse:
         )
         self._solve(idt, int(_SOLVE_WARM_START))
 
+    def _build_region(self) -> None:
+        """Ring distances from the contacted particles and the triangles that respond."""
+        rings = wp.int32(self.region_rings)
+        wp.launch(
+            _region_seed_kernel,
+            dim=self.num_particles,
+            inputs=[self.particle_slot, rings],
+            outputs=[self.distance],
+            device=self.device,
+        )
+        # An even number of passes leaves the result in ``self.distance``.
+        passes = self.region_rings + (self.region_rings & 1)
+        source, target = self.distance, self._distance_next
+        for _ in range(passes):
+            wp.launch(
+                _region_grow_kernel,
+                dim=self.num_particles,
+                inputs=[self.neighbor_start, self.neighbors, source],
+                outputs=[target],
+                device=self.device,
+            )
+            source, target = target, source
+        wp.launch(
+            _region_flags_kernel,
+            dim=self.num_triangles,
+            inputs=[self.triangles, self.distance, rings],
+            outputs=[self.tri_flag],
+            device=self.device,
+        )
+        wp.launch(
+            _region_particle_flags_kernel,
+            dim=self.num_particles,
+            inputs=[self.distance, rings],
+            outputs=[self._particle_flag],
+            device=self.device,
+        )
+        wp.launch_tiled(
+            _compact_kernel,
+            dim=[1],
+            inputs=[self.tri_flag],
+            outputs=[self.region_tris, self.region_tri_count],
+            block_dim=256,
+            device=self.device,
+        )
+        wp.launch_tiled(
+            _compact_kernel,
+            dim=[1],
+            inputs=[self._particle_flag],
+            outputs=[self.region_particles, self.region_particle_count],
+            block_dim=256,
+            device=self.device,
+        )
+
     def iterate(self, idt: float, *, relax: bool = False) -> None:
         """One projected pass over the owned rows, applied through the response."""
-        self._solve(idt, int(_SOLVE_RELAX) if relax else int(_SOLVE_ITERATE))
+        mode = int(_SOLVE_RELAX) if relax else int(_SOLVE_ITERATE)
+        wp.capture_if(self.row_count, on_true=self._solve, idt=float(idt), mode=mode)
 
     def _solve(self, idt: float, mode: int) -> None:
         w = self.world
@@ -1404,6 +1603,8 @@ class ClothContactResponse:
                 self.slot_count,
                 self.slot_impulse,
                 self.response,
+                self.region_tris,
+                self.region_tri_count,
             ],
             outputs=[self.tri_multiplier_change],
             device=self.device,
@@ -1420,6 +1621,9 @@ class ClothContactResponse:
                 self.particle_tri_start,
                 self.particle_tri,
                 self.tri_grad,
+                self.tri_flag,
+                self.region_particles,
+                self.region_particle_count,
                 self.tri_multiplier_change,
             ],
             device=self.device,

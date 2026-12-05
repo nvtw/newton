@@ -101,6 +101,8 @@ class TestClothHeavyLoad(unittest.TestCase):
         solver = newton.solvers.SolverPhoenX(model, substeps=8, solver_iterations=8, step_layout="single_world")
         response = solver.world._cloth_contact_response
         self.assertIsNotNone(response)
+        # Converge the response so it can be compared with a dense solve.
+        response.cg_iterations = 100
         contacts = solver._collision_pipeline.contacts()
         state_0, state_1 = model.state(), model.state()
         qd = state_0.body_qd.numpy()

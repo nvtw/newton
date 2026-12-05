@@ -412,11 +412,15 @@ their mechanisms. The rows stay PGS rows; only their mobility changes.
   of the colour sweep's iterate and relax passes (`articulation_owner`);
   the prepare sweep still prepares its geometry, bias and frame. Each
   substep owns the candidates that can touch within the substep
-  (`gap <= 2 h |v| + 2 mm`) while 128 rows, 64 particles and 8 bodies
-  fit, and hands the others back to the sweep with their warm start.
+  (`gap <= 2 h |v| + 2 mm`) and whose body outweighs the cloth contact
+  point (`1 / sum(b_i^2 w_i)`) at least tenfold, while 128 rows, 64
+  particles and 8 bodies fit, and hands the others back to the sweep with
+  their warm start. Light contacts converge in the sweep; without owned
+  rows the rest of the response is skipped by graph conditionals.
 - **Response, once per substep.** The triangle rows are linearized at the
-  current positions. For each contacted particle DOF, block-Jacobi
-  preconditioned CG (one block per column, 32 iterations) solves the
+  current positions. Only the triangles within 8 rings of the contacted
+  particles respond. For each contacted particle DOF, block-Jacobi
+  preconditioned CG (one block per column, 16 iterations) solves the
   constraint-space system `(J W J^T + alpha~) y = J W e`; the particles'
   velocity response is `W (e - J^T y)`, which equals
   `(M + J^T alpha~^-1 J)^-1 e`. Restricted to the contacted particles
@@ -454,11 +458,31 @@ scene with a 1 kg ball, graph replay, two interleaved repeats: 1095,
 is dominated by the per-substep self-contact refresh, not by the solve.
 
 Cost on a 64 x 64 cloth (4225 particles, 8192 triangles) with an 8.4 kg
-ball, 64 contacted particles and 92 owned rows: the response columns take
-52 ms per substep at 32 CG iterations (relative error 2.4e-3 against a
-sparse direct solve) and each sweep 0.62 ms, about 460 ms per frame on the
-braked laptop GPU. Too expensive for large cloth; see the region-limited
-response below.
+ball, 64 contacted particles and 92-128 owned rows, braked laptop GPU,
+graph replay of the response kernels alone:
+
+| Response | CG per substep | Sweep | Error vs full sparse solve |
+| --- | --- | --- | --- |
+| Whole cloth, 32 iterations | 52 ms | 0.62 ms | 2.4e-3 |
+| 8 rings (2037 triangles), 32 iterations, flag tests | 20-33 ms | 0.67 ms | 4.4e-3 |
+| 8 rings, compacted lists, 32 iterations | 14.5 ms | 0.74 ms | 2.7e-3 |
+| 8 rings, compacted lists, 16 iterations (kept) | 7.1-7.7 ms | 0.76 ms | 1.2e-2 |
+| 4 rings, compacted lists, 16 iterations | 3.0 ms | -- | 4.1e-2 |
+
+The error of the region and of the truncated CG only slows convergence:
+the impulses still conserve momentum. With 8 substeps and 9 sweeps per
+substep the kept setting costs about 60 ms of CG and 55 ms of sweeps per
+frame on this scene, down from about 460 ms; the 16 x 16 results hold
+(8.4 kg: 1.4 mm, 20% peak strain). The sweep is now the larger part: one
+lane projects the rows in order, about 6 us per row on the braked GPU.
+Loading each row's mobility columns ahead of the projection did not help
+(1.1 ms per sweep). The 64 x 64 heavy-ball scene itself is not a usable
+benchmark yet: without the response the ball falls through and the cloth
+reaches 2600% edge strain within 10 frames, with frames of seconds.
+
+Cloth scenes without dynamic bodies never create the response: the 64 x 64
+hanging cloth runs at 35.5, 35.4 ms/frame at HEAD and 35.4, 35.3 ms/frame
+with it (interleaved, identical state hash).
 
 Tried and rejected:
 
