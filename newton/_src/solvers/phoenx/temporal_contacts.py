@@ -431,6 +431,8 @@ def temporal_sweep_entry_kernel(
     row_linear: wp.array[wp.vec3f],
     row_angular0: wp.array[wp.vec3f],
     row_angular1: wp.array[wp.vec3f],
+    joint_linear: wp.array[wp.vec3f],
+    joint_angular: wp.array[wp.vec3f],
     local_body_count: wp.int32,
     local_body_row_start: wp.array[wp.int32],
     local_descriptor: wp.array[wp.vec2i],
@@ -456,7 +458,7 @@ def temporal_sweep_entry_kernel(
     angular = wp.vec3f(0.0)
     if inverse_mass > wp.float32(0.0):
         linear, angular = gathered_contact_impulse(
-            tid, columns, body_entry_start, entries, row_linear, row_angular0, row_angular1
+            tid, columns, body_entry_start, entries, row_linear, row_angular0, row_angular1, joint_linear, joint_angular
         )
     if lane != wp.int32(0):
         return

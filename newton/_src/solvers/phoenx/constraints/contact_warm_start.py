@@ -27,6 +27,11 @@ from newton._src.solvers.phoenx.constraints.constraint_contact import (
     contact_get_contact_count,
     contact_get_contact_first,
 )
+from newton._src.solvers.phoenx.constraints.constraint_container import (
+    ConstraintContainer,
+    constraint_get_body1,
+    constraint_get_body2,
+)
 from newton._src.solvers.phoenx.constraints.contact_container import (
     ContactContainer,
     cc_get_normal,
@@ -43,6 +48,8 @@ from newton._src.solvers.phoenx.mass_splitting.kernels import subgroup_accumulat
 
 #: Sorts after every body id; its low bits are all ones for any key width.
 _NO_BODY = wp.constant(wp.int32(2147483647))
+#: Marks an entry ``2 * joint + side`` of a joint's stored warm-start impulses.
+_JOINT_ENTRY = wp.constant(wp.int32(1 << 30))
 
 
 @wp.kernel(enable_backward=False)
@@ -53,11 +60,18 @@ def _contact_body_entry_keys_kernel(
     contact_offset: wp.int32,
     articulation_owner: wp.array[wp.int32],
     packed_columns: wp.bool,
+    constraints: ConstraintContainer,
+    include_joints: wp.bool,
     keys: wp.array[wp.int32],
     values: wp.array[wp.int32],
     entry_count: wp.array[wp.int32],
 ):
-    """Emit both endpoints, retaining color order within each body's list."""
+    """Emit both endpoints, retaining color order within each body's list.
+
+    With ``include_joints``, joints with D6 rows list their bodies for the
+    warm starts stored by
+    :func:`~newton._src.solvers.phoenx.constraints.constraint_joint.prepare_joint_inequality_impulses_kernel`.
+    """
     slot = wp.tid()
     active = num_active_constraints[0]
     if slot == wp.int32(0):
@@ -65,6 +79,7 @@ def _contact_body_entry_keys_kernel(
     key0 = _NO_BODY
     key1 = _NO_BODY
     column = slot
+    code_flag = wp.int32(0)
     if slot < active:
         eid = element_ids_by_color[slot]
         # Articulation-owned columns apply their load through the owner.
@@ -75,10 +90,17 @@ def _contact_body_entry_keys_kernel(
             if articulation_owner[cid] < wp.int32(0) and columns.static_owner[cid] < wp.int32(0):
                 key0 = contact_get_body1(columns, column)
                 key1 = contact_get_body2(columns, column)
+        elif include_joints and eid < constraints.d6.row_count.shape[0]:
+            if constraints.d6.row_count[eid] > wp.int32(0):
+                key0 = constraint_get_body1(constraints, eid)
+                key1 = constraint_get_body2(constraints, eid)
+                column = eid
+                code_flag = _JOINT_ENTRY
+    code = (2 * column) | code_flag
     keys[2 * slot] = key0
-    values[2 * slot] = 2 * column
+    values[2 * slot] = code
     keys[2 * slot + 1] = key1
-    values[2 * slot + 1] = 2 * column + 1
+    values[2 * slot + 1] = code + 1
 
 
 @wp.kernel(enable_backward=False)
@@ -153,6 +175,8 @@ def gathered_contact_impulse(
     row_linear: wp.array[wp.vec3f],
     row_angular0: wp.array[wp.vec3f],
     row_angular1: wp.array[wp.vec3f],
+    joint_linear: wp.array[wp.vec3f],
+    joint_angular: wp.array[wp.vec3f],
 ):
     """Sum the cached impulses on body ``tid >> 3``; all eight lanes of the body must call this.
 
@@ -164,6 +188,12 @@ def gathered_contact_impulse(
     angular = wp.vec3f(0.0)
     for entry in range(body_entry_start[body] + lane, body_entry_start[body + 1], 8):
         code = entries[entry]
+        if code >= _JOINT_ENTRY:
+            # Joint impulses are stored signed, per body side.
+            joint_entry = code - _JOINT_ENTRY
+            linear += joint_linear[joint_entry]
+            angular += joint_angular[joint_entry]
+            continue
         slot = code >> wp.int32(1)
         first = contact_get_contact_first(columns, slot)
         end = first + contact_get_contact_count(columns, slot)
@@ -202,8 +232,10 @@ def _gathered_contact_warm_start_kernel(
     row_linear: wp.array[wp.vec3f],
     row_angular0: wp.array[wp.vec3f],
     row_angular1: wp.array[wp.vec3f],
+    joint_linear: wp.array[wp.vec3f],
+    joint_angular: wp.array[wp.vec3f],
 ):
-    """Apply every cached contact impulse acting on one body.
+    """Apply every cached contact and listed joint impulse acting on one body.
 
     Eight lanes share a body: lane ``j`` sums entries ``j, j + 8, ...`` and
     the lanes are then reduced in lane order. Entries are sorted by body and
@@ -217,7 +249,7 @@ def _gathered_contact_warm_start_kernel(
     if inverse_mass <= wp.float32(0.0):
         return
     linear, angular = gathered_contact_impulse(
-        tid, columns, body_entry_start, entries, row_linear, row_angular0, row_angular1
+        tid, columns, body_entry_start, entries, row_linear, row_angular0, row_angular1, joint_linear, joint_angular
     )
     if lane != wp.int32(0):
         return
@@ -227,7 +259,14 @@ def _gathered_contact_warm_start_kernel(
 class ContactBodyEntries:
     """Per-frame list of live contact columns sorted by endpoint body."""
 
-    def __init__(self, constraint_capacity: int, row_capacity: int, num_nodes: int, device: wp.DeviceLike) -> None:
+    def __init__(
+        self,
+        constraint_capacity: int,
+        row_capacity: int,
+        num_nodes: int,
+        device: wp.DeviceLike,
+        joint_capacity: int = 0,
+    ) -> None:
         entry_capacity = 2 * max(1, int(constraint_capacity))
         self.num_nodes = int(num_nodes)
         self.node_bits = max(1, self.num_nodes.bit_length())
@@ -241,7 +280,17 @@ class ContactBodyEntries:
         self.row_linear = wp.zeros(row_capacity, dtype=wp.vec3f, device=device)
         self.row_angular0 = wp.zeros(row_capacity, dtype=wp.vec3f, device=device)
         self.row_angular1 = wp.zeros(row_capacity, dtype=wp.vec3f, device=device)
+        # Per-joint warm-start impulses on both bodies, see ``include_joints`` of :meth:`build`.
+        self.joint_linear = wp.zeros(2 * int(joint_capacity), dtype=wp.vec3f, device=device)
+        self.joint_angular = wp.zeros(2 * int(joint_capacity), dtype=wp.vec3f, device=device)
         self.device = device
+        self._constraints_placeholder = None
+
+    def _no_constraints(self) -> ConstraintContainer:
+        """Placeholder constraints for builds that list no joints."""
+        if self._constraints_placeholder is None:
+            self._constraints_placeholder = ConstraintContainer()
+        return self._constraints_placeholder
 
     def build(
         self,
@@ -252,8 +301,15 @@ class ContactBodyEntries:
         articulation_owner: wp.array[wp.int32],
         *,
         packed_columns: bool = True,
+        constraints: ConstraintContainer | None = None,
     ) -> None:
-        """Sort live column endpoints by body once per step."""
+        """Sort live column endpoints by body once per step.
+
+        With ``constraints``, colored joints with D6 rows are listed too.
+        """
+        include_joints = constraints is not None
+        if constraints is None:
+            constraints = self._no_constraints()
         wp.launch(
             _contact_body_entry_keys_kernel,
             dim=self.keys.shape[0] // 4,
@@ -264,6 +320,8 @@ class ContactBodyEntries:
                 wp.int32(contact_offset),
                 articulation_owner,
                 wp.bool(packed_columns),
+                constraints,
+                wp.bool(include_joints),
                 self.keys,
                 self.values,
                 self.entry_count,
@@ -333,7 +391,17 @@ class ContactBodyEntries:
         wp.launch(
             _gathered_contact_warm_start_kernel,
             dim=8 * self.num_nodes,
-            inputs=[columns, bodies, self.starts, self.values, self.row_linear, self.row_angular0, self.row_angular1],
+            inputs=[
+                columns,
+                bodies,
+                self.starts,
+                self.values,
+                self.row_linear,
+                self.row_angular0,
+                self.row_angular1,
+                self.joint_linear,
+                self.joint_angular,
+            ],
             device=self.device,
         )
 

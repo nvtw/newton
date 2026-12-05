@@ -83,6 +83,7 @@ from newton._src.solvers.phoenx.constraints.constraint_container import (
 from newton._src.solvers.phoenx.constraints.constraint_joint import (
     JOINT_CONSTRAINT_DWORDS,
     joint_constraint_initialize_kernel,
+    prepare_joint_inequality_impulses_kernel,
 )
 from newton._src.solvers.phoenx.constraints.constraint_soft_hexahedron import (
     SOFT_HEX_DWORDS,
@@ -1673,7 +1674,11 @@ class PhoenXWorld:
         # Allocated last: eligibility depends on flags set throughout construction.
         if self._colored_contact_rows and self._gathered_warm_start_supported():
             self._contact_body_entries = ContactBodyEntries(
-                self._constraint_capacity, self.rigid_contact_max, self.bodies.velocity.shape[0], self.device
+                self._constraint_capacity,
+                self.rigid_contact_max,
+                self.bodies.velocity.shape[0],
+                self.device,
+                joint_capacity=self.num_joints,
             )
         # Temporal warm starts only replay impulses; they need no color-order
         # dependency. Keep other layouts on their existing specialized paths.
@@ -3486,6 +3491,8 @@ class PhoenXWorld:
                 entries.row_linear,
                 entries.row_angular0,
                 entries.row_angular1,
+                entries.joint_linear,
+                entries.joint_angular,
                 wp.int32(local_inputs[0]),
                 *local_inputs[1:],
             ],
@@ -4277,6 +4284,7 @@ class PhoenXWorld:
                 self._num_active_constraints,
                 self._contact_offset,
                 self._contact_cols.articulation_owner,
+                constraints=self.constraints if self._gathered_joints() else None,
             )
 
     def _ingest_and_warmstart_contacts(
@@ -6877,11 +6885,42 @@ class PhoenXWorld:
         )
 
     def _use_gathered_warm_start(self) -> bool:
-        """Whether this step's prepare pass uses the per-body warm start."""
-        return self._contact_body_entries is not None and (self.num_joints == 0 or self._skip_all_joint_pgs())
+        """Whether this step's prepare pass uses the per-body warm start.
+
+        With joints it needs the unrolled overflow-only sweeps.
+        """
+        return self._contact_body_entries is not None and (
+            self.num_joints == 0
+            or self._skip_all_joint_pgs()
+            or (self._singleworld_overflow_only_mass_splitting and self._singleworld_rigid_direct())
+        )
+
+    def _gathered_joints(self) -> bool:
+        """Whether the gathered prepare also prepares joint rows, see :meth:`_prepare_contacts_gathered`."""
+        return self.num_joints > 0 and not self._skip_all_joint_pgs()
 
     def _prepare_contacts_gathered(self, idt: wp.float32) -> None:
-        """Prepare contact rows in parallel, then apply warm starts per body."""
+        """Prepare contact and joint rows in parallel, then apply warm starts per body."""
+        if self._gathered_joints():
+            wp.launch(
+                prepare_joint_inequality_impulses_kernel,
+                dim=self._constraint_capacity,
+                inputs=[
+                    self.constraints,
+                    self.bodies,
+                    self._copy_state,
+                    self._partitioner.element_ids_by_color,
+                    self._num_active_constraints,
+                    self._partitioner.color_starts,
+                    wp.int32(int(self.max_colored_partitions)),
+                    wp.int32(self.num_joints),
+                    self._joint_pgs_enabled,
+                    idt,
+                    self._contact_body_entries.joint_linear,
+                    self._contact_body_entries.joint_angular,
+                ],
+                device=self.device,
+            )
         if self.max_contact_columns:
             wp.launch(
                 get_colored_point_prepare_kernel(self._dispatch_specialization_flags()["has_soft_contact_pd"]),
@@ -6907,7 +6946,7 @@ class PhoenXWorld:
                 ],
                 device=self.device,
             )
-            self._contact_body_entries.apply_warm_start(self._contact_cols_packed, self.bodies)
+        self._contact_body_entries.apply_warm_start(self._contact_cols_packed, self.bodies)
 
     def _gather_colored_contact_rows(self) -> None:
         if not self._colored_contact_rows:

@@ -1859,6 +1859,40 @@ Measured and not kept:
 | Velocity-only overflow copies per element (runtime test on joints) so kernels with joints use them for contact elements | bitwise; mixed playground 203.9 -> 201.8 ms, Kapla 87.70 -> 88.18 ms against the joint-free compile-time path |
 | Each cooperative lane loads its first row's six groups before the ordered row chain | bitwise; Kapla sweep 775.2 -> 775.0 us under locked clocks, registers 180 -> 208. The row loads are off the critical chain now; the chain is the row arithmetic |
 
+### Gathered joint preparation (2026-12-05)
+
+The mixed playground kept the per-colour prepare (160 launches of 161 us,
+25.7 ms of a 281 ms eager frame) because its joints warm-start in colour
+order. The colour order only serialises velocity writes, and D6 row
+geometry reads positions alone, so joints now join the gathered prepare:
+one launch over the coloured element list prepares every PGS joint's D6
+rows (copy-scaled masses for overflow joints, as in the overflow sweep)
+and stores the warm-start impulses on both bodies; the per-body gather of
+`ContactBodyEntries` adds them beside the contact rows, in colour order
+within each body's list. Warm starts are summed per body instead of applied
+row by row, so the trajectory changes by rounding; joint-free scenes keep
+their state hash (Kapla 3593584156397f7e both ways, 87.9 / 87.7 ms).
+Playground eager kernels 281 -> 265 ms; captured, interleaved, best of
+three: base 206.3 / 206.1, new 196.2 / 196.1 ms (-4.9%). `test_final`
+passes on both (no G1 fallen, chain gap 3.2 um against 4.4 um).
+
+A first version kept a joint-only colour sweep beside the gathered contact
+rows: 25.7 -> 18.5 ms of prepare, because each regular colour still cost
+42-51 us for the serial D6 chain of its few joints (the overflow 109 us,
+with velocity-only copies for its contact elements).
+
+Measured and not kept:
+
+| idea | result |
+|------|--------|
+| Skip rows without accumulated impulses whose normal solve stays at zero (one-lane coupled rows), before the tangent and apply work | bitwise on the bike (hash 0f6c4a54da1e50b4), but slower: 101.9 / 101.7 against 97.4 / 97.3 ms. The sweep kernel is at 249 registers; the extra loads and branch cost more than the skipped arithmetic |
+| One block of all PCR tasks (38 for the bike, 19 warps) with block barriers instead of the persistent grid's barriers (64-register cap so 608 threads fit) | bitwise, bike 97.1 -> 121.5 ms. Without the cap the 608-thread block does not launch (error 701). The level loads of one SM cost more than the grid barriers save |
+
+Bike sweep, Nsight Compute on one eager iterate launch (386 MHz): 617 us,
+249 registers, 4.3 cycles per issued instruction, no spills. Instruction
+counts put about 60% of the rows on the unloaded branch of the coupled
+projection (zero normal impulse), so most rows are speculative.
+
 ### Edge search by coverage (2026-12-04)
 
 The edge tree made `nut_bolt_sdf --solver xpbd --benchmark` drop from
