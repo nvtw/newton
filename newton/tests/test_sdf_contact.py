@@ -85,6 +85,7 @@ def _make_nonconvex_edge_kernel(paired):
             HeightfieldData(),
             elevation,
             0.0,
+            0,
         )
         distances[i] = distance
         endpoints[i] = endpoint

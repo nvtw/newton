@@ -1,0 +1,1 @@
+Report every corner of a mesh face that lies flat on another mesh's SDF: each collision edge now owns at most one of its endpoints, and an owned endpoint takes over a tie with the edge's deepest point.

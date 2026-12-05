@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+from collections import deque
 from functools import lru_cache
 from typing import Any
 
@@ -265,6 +266,124 @@ def mesh_edge_clusters(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         bounds[first, :3] = center
         bounds[first, 3] = np.nextafter(np.float32(radius * (1.0 + 1.0e-6)), np.float32(np.inf))
     return order.astype(np.int32), bounds
+
+
+EDGE_ENDPOINT_TIE_SLOPE = 1.0e-4
+"""SDF change per unit edge length below which an owned endpoint ties with the edge minimum."""
+
+EDGE_ENDPOINT_TIE_MIN_T = 0.05
+"""Edge fraction an owned endpoint must lie from the search's winner to take over a tie.
+
+A winner closer to the endpoint already stands for it (the search resolves the edge to about
+1% of its length), so its contact stays as it is.
+"""
+
+
+def mesh_edge_endpoint_ownership(canonical_edges: np.ndarray, points: np.ndarray | None = None) -> np.ndarray:
+    """Assign every mesh vertex to one incident edge that reports it as a corner contact.
+
+    Each vertex starts with the first edge that contains it. An edge left owning both
+    of its endpoints hands one of them on along the shortest augmenting path (vertex ->
+    incident edge -> that edge's owned endpoint -> ...) that ends at an edge owning no
+    vertex, so afterwards every edge owns at most one endpoint whenever the edge's
+    connected component has at least as many edges as vertices (any closed mesh).
+
+    The edge search prefers an owned endpoint that ties with its interior minimum. With
+    one owned endpoint per edge, a vertex that is the deepest point of the mesh is
+    always reported by its owner, even when the owner lies flat on the SDF, where every
+    point of the edge ties.
+
+    A vertex handed on directly prefers the free incident edge that leaves it most nearly in
+    the direction of its old edge, so it is reported in about the same cases as before.
+
+    Args:
+        canonical_edges: Edge endpoints as canonical vertex ids, shape [edge_count, 2].
+        points: Optional vertex positions indexed by canonical id, shape [vertex_count, 3],
+            for the direction preference.
+
+    Returns:
+        Boolean ownership of the first and second endpoint, shape [edge_count, 2].
+    """
+    count = len(canonical_edges)
+    if count == 0:
+        return np.zeros((0, 2), dtype=bool)
+    flat = np.asarray(canonical_edges, dtype=np.int64).reshape(-1)
+    vertex_count = int(flat.max()) + 1
+    endpoint_indices = np.arange(2 * count, dtype=np.int64)
+    first_endpoint = np.full(vertex_count, 2 * count, dtype=np.int64)
+    np.minimum.at(first_endpoint, flat, endpoint_indices)
+    owned = first_endpoint < 2 * count
+    owner = np.full(vertex_count, -1, dtype=np.int64)
+    owner[owned] = first_endpoint[owned] // 2
+    pairs = flat.reshape(-1, 2)
+    owned_count = np.bincount(owner[owned], minlength=count)
+    doubles = np.flatnonzero((owned_count == 2) & (pairs[:, 0] != pairs[:, 1]))
+    if len(doubles) > 0:
+        # Incident edges per vertex in edge order (CSR), for deterministic searches.
+        order = np.argsort(flat, kind="stable")
+        incident = order // 2
+        starts = np.searchsorted(flat[order], np.arange(vertex_count + 1))
+        for edge in doubles.tolist():
+            if points is not None:
+                # Direct hand-on: the free edge at either endpoint best aligned with ``edge``
+                # (both leaving the moved vertex).
+                best = None
+                for keep, move in (
+                    (int(pairs[edge, 0]), int(pairs[edge, 1])),
+                    (int(pairs[edge, 1]), int(pairs[edge, 0])),
+                ):
+                    back = points[keep] - points[move]
+                    back = back / max(float(np.linalg.norm(back)), 1.0e-30)
+                    for f in incident[starts[move] : starts[move + 1]].tolist():
+                        if owned_count[f] != 0:
+                            continue
+                        other = int(pairs[f, 0]) + int(pairs[f, 1]) - move
+                        step = points[other] - points[move]
+                        cosine = float(np.dot(step, back)) / max(float(np.linalg.norm(step)), 1.0e-30)
+                        if best is None or cosine > best[0]:
+                            best = (cosine, move, f)
+                if best is not None:
+                    owner[best[1]] = best[2]
+                    owned_count[edge] -= 1
+                    owned_count[best[2]] += 1
+                    continue
+            for start_vertex in (int(pairs[edge, 1]), int(pairs[edge, 0])):
+                # Breadth-first search for an edge without a vertex; ``came`` records the
+                # edge each visited vertex would move to.
+                came = {start_vertex: -1}
+                parent = {start_vertex: -1}
+                queue = deque([start_vertex])
+                free_edge = -1
+                free_vertex = -1
+                while queue and free_edge < 0:
+                    vertex = queue.popleft()
+                    for f in incident[starts[vertex] : starts[vertex + 1]].tolist():
+                        if f == owner[vertex]:
+                            continue
+                        if owned_count[f] == 0:
+                            free_edge, free_vertex = f, vertex
+                            break
+                        a, b = int(pairs[f, 0]), int(pairs[f, 1])
+                        nxt = a if owner[a] == f else b
+                        if nxt not in came:
+                            came[nxt] = f
+                            parent[nxt] = vertex
+                            queue.append(nxt)
+                if free_edge < 0:
+                    continue
+                # Shift ownership along the path: each vertex moves to the edge its
+                # successor frees, the last one to the free edge.
+                owned_count[edge] -= 1
+                owned_count[free_edge] += 1
+                vertex, target = free_vertex, free_edge
+                while vertex != -1:
+                    owner[vertex], target = target, came[vertex]
+                    vertex = parent[vertex]
+                break
+    owns = owner[pairs] == np.arange(count, dtype=np.int64)[:, None]
+    # A degenerate edge (both endpoints the same vertex) reports it through its first endpoint.
+    owns[pairs[:, 0] == pairs[:, 1], 1] = False
+    return owns
 
 
 def build_mesh_edge_trees(
@@ -1312,6 +1431,7 @@ def _create_sdf_contact_funcs(
         hfd_sdf: HeightfieldData,
         elevation_data: wp.array[wp.float32],
         precision_target: float,
+        owned_endpoints: int,
     ) -> tuple[float, wp.vec3, int]:
         """Find the deepest point on an edge relative to an SDF volume.
 
@@ -1336,6 +1456,12 @@ def _create_sdf_contact_funcs(
 
         The endpoint result is zero for an interior winner, one for ``v0``,
         and two for ``v1`` so duplicate corner contacts can honor edge ownership.
+        An endpoint the edge owns (bit zero of ``owned_endpoints`` for ``v0``, bit
+        one for ``v1``) takes over a tie: it replaces a winner at least
+        ``EDGE_ENDPOINT_TIE_MIN_T`` of the edge away when its value lies within
+        ``EDGE_ENDPOINT_TIE_SLOPE`` times the edge length of the winner's. On an
+        edge lying flat on the SDF every point ties, and the search would otherwise
+        settle on an interior point, so no edge would report the corner.
 
         Returns:
             Tuple of (distance, contact_point, endpoint).
@@ -1536,6 +1662,18 @@ def _create_sdf_contact_funcs(
             best_t = 1.0
             best_f = endpoint_values[1]
             best_endpoint = 2
+        # An owned endpoint away from the winner takes over a tie (see above).
+        tie_value = best_f + wp.static(EDGE_ENDPOINT_TIE_SLOPE) * edge_length_sq * inv_edge_length
+        if (owned_endpoints & 1) != 0 and best_t >= wp.static(EDGE_ENDPOINT_TIE_MIN_T):
+            if endpoint_values[0] <= tie_value:
+                best_t = 0.0
+                best_f = endpoint_values[0]
+                best_endpoint = 1
+        elif (owned_endpoints & 2) != 0 and best_t <= wp.static(1.0 - EDGE_ENDPOINT_TIE_MIN_T):
+            if endpoint_values[1] <= tie_value:
+                best_t = 1.0
+                best_f = endpoint_values[1]
+                best_endpoint = 2
 
         p = v0 + edge_dir * best_t
 
@@ -2672,6 +2810,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 hfd_sdf,
                                 heightfield_elevations,
                                 search_precision_unscaled,
+                                corner_ownership,
                             )
 
                             # Gap may widen the edge cull enough to find
@@ -3295,6 +3434,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 hfd_sdf,
                                 heightfield_elevations,
                                 search_precision_unscaled,
+                                corner_ownership,
                             )
 
                             # Gap may widen the edge cull enough to find
