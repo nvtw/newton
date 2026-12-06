@@ -835,6 +835,13 @@ def load_plant(
                 compute_inertia=False,
                 load_visual_materials=visual,
             )
+            if not visual and _value(prim, "physics:approximation", "none") == "convexHull":
+                authored = np.asarray(points.Get(), dtype=np.float32)
+                if len(authored) > len(mesh.vertices):
+                    # Like PhysX, cook the hull from every authored point; get_mesh drops
+                    # the points no face references, such as a box authored by one face.
+                    hull = newton.Mesh(authored, np.arange(3, dtype=np.int32), compute_inertia=False)
+                    mesh = hull.compute_convex_hull()
             if visual:
                 resolve_texture(mesh)
             if visual and (
