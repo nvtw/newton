@@ -450,6 +450,26 @@ def build_mesh_edge_trees(
 
 
 @wp.func
+def pair_voxel_shape(
+    shape_a: int,
+    shape_b: int,
+    shape_collision_aabb_lower: wp.array[wp.vec3],
+    shape_collision_aabb_upper: wp.array[wp.vec3],
+) -> int:
+    """Return the shape whose frame and voxel grid index a mesh pair's voxel depth slots.
+
+    Both search directions of a pair write the same voxel slots, so they must
+    index them in one grid. The smaller shape's grid (by local AABB diagonal)
+    resolves the contact region more finely; ties keep ``shape_a``.
+    """
+    diag_a = shape_collision_aabb_upper[shape_a] - shape_collision_aabb_lower[shape_a]
+    diag_b = shape_collision_aabb_upper[shape_b] - shape_collision_aabb_lower[shape_b]
+    if wp.length_sq(diag_b) < wp.length_sq(diag_a):
+        return shape_b
+    return shape_a
+
+
+@wp.func
 def find_mesh_edge_tree(mesh_edge_trees: wp.array[MeshEdgeTree], edge_start: int) -> int:
     """Return the index of the tree over the edge set starting at ``edge_start``, or ``-1``."""
     lo = int(0)
@@ -3580,13 +3600,16 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 if wp.static(flat_pass is None) or flat == wp.static(flat_pass is True):
                                     contact_normal = -direction_world if mode == 0 else direction_world
                                     contact_center = point_world - 0.5 * dist * direction_world
-                                    position_local_tri = wp.quat_rotate_inv(
-                                        wp.transform_get_rotation(X_tri_ws),
-                                        point_world - wp.transform_get_translation(X_tri_ws),
+                                    # Both directions share the pair's voxel slots, so both
+                                    # index them in one frame and grid: the smaller shape's.
+                                    voxel_shape = pair_voxel_shape(
+                                        shape_a, shape_b, shape_collision_aabb_lower, shape_collision_aabb_upper
                                     )
-                                    aabb_lower_tri = shape_collision_aabb_lower[tri_shape]
-                                    aabb_upper_tri = shape_collision_aabb_upper[tri_shape]
-                                    voxel_res_tri = shape_voxel_resolution[tri_shape]
+                                    X_voxel_ws = shape_transform[voxel_shape]
+                                    position_local_voxel = wp.quat_rotate_inv(
+                                        wp.transform_get_rotation(X_voxel_ws),
+                                        point_world - wp.transform_get_translation(X_voxel_ws),
+                                    )
                                     midpoint = (
                                         wp.transform_get_translation(X_tri_ws) + wp.transform_get_translation(X_sdf_ws)
                                     ) * 0.5
@@ -3613,10 +3636,10 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         spatial_priority_depth,
                                         inner_spatial_depth,
                                         dist - margin_sum <= regular_gap,
-                                        position_local_tri,
-                                        aabb_lower_tri,
-                                        aabb_upper_tri,
-                                        voxel_res_tri,
+                                        position_local_voxel,
+                                        shape_collision_aabb_lower[voxel_shape],
+                                        shape_collision_aabb_upper[voxel_shape],
+                                        shape_voxel_resolution[voxel_shape],
                                         reducer_data,
                                     )
                                     if wp.static(speculative):
