@@ -27,13 +27,12 @@ def register(data: GlobalContactReducerData, x: float, depth: float, fingerprint
         point,
         0.0,
         0.000212,
-        0.0007,
+        depth <= 0.0007,
         point,
         wp.vec3(-1.0),
         wp.vec3(1.0),
         wp.vec3i(1),
         data,
-        data.deterministic,
     )
 
 
@@ -55,13 +54,12 @@ def register_voxel_coverage_candidates(
         point,
         0.0,
         0.1,
-        0.1,
+        -0.01 <= 0.1,
         point,
         wp.vec3(-1.0),
         wp.vec3(1.0),
         wp.vec3i(5, 1, 5),
         data,
-        data.deterministic,
     )
 
 

@@ -63,7 +63,6 @@ from ..geometry.contact_reduction_global import (
     create_export_group_contacts_kernel,
     create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
-    deterministic_packing_fits,
     finish_group_frame_kernel,
     mesh_triangle_contacts_to_reducer_kernel,
     reduce_buffered_contacts_kernel,
@@ -3347,7 +3346,6 @@ class NarrowPhase:
                     speculative=filter_speculative,
                     use_texture_sdf_only=self.mesh_sdf_texture_only,
                     use_identity_sdf_scale=self.mesh_sdf_identity_scale_only,
-                    deterministic_reduction=deterministic and deterministic_packing_fits(max_triangle_pairs),
                     flat_pass=flat_pass,
                     use_edge_mode_lists=self._mesh_mesh_edge_mode_lists_enabled,
                 )
@@ -4728,6 +4726,7 @@ class NarrowPhase:
                         export_num_blocks,
                         int(self.block_dim > 1),
                         int(self.global_contact_reducer.deterministic),
+                        self.global_contact_reducer.contact_id_bits,
                     ],
                     device=device,
                     block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,

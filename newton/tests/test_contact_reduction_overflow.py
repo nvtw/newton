@@ -302,28 +302,26 @@ def test_default_capacity_holds_large_batches(test, device):
             test.assertEqual(int(np.count_nonzero(per_world == 0)), 0)
 
 
-def test_deterministic_limit_applies_only_with_reducer(test, device):
-    """Limit automatic capacity to the reducer's packing range only when a reducer exists, and say so."""
-    packing_limit = (1 << int(CONTACT_ID_BITS)) - 1
+def test_packing_limit_applies_only_with_reducer(test, device):
+    """Limit automatic capacity to the default contact-id range only when a reducer exists."""
+    packing_limit = (1 << CONTACT_ID_BITS) - 1
     # About 1000 estimated slots per world: a third more than the packing range holds.
     world_count = 1400 * (packing_limit + 1) // (1 << 20)
     model = _tray_worlds_model(device, world_count)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", newton.NewtonWarning)
-        unreduced = newton.CollisionPipeline(
-            model, reduce_contacts=False, deterministic=wp.DeterministicMode.RUN_TO_RUN
-        )
+        unreduced = newton.CollisionPipeline(model, reduce_contacts=False)
     test.assertIsNone(unreduced.narrow_phase.global_contact_reducer)
     test.assertGreater(unreduced.narrow_phase.max_triangle_pairs, packing_limit)
 
-    for kwargs in ({"deterministic": wp.DeterministicMode.RUN_TO_RUN}, {"contact_matching": "latest"}):
+    for kwargs in ({}, {"deterministic": wp.DeterministicMode.RUN_TO_RUN}):
         with test.subTest(**kwargs):
-            with test.assertWarnsRegex(
-                newton.NewtonWarning, rf"deterministic contact reduction.*at most {packing_limit:,}"
-            ):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", newton.NewtonWarning)
                 pipeline = newton.CollisionPipeline(model, **kwargs)
             test.assertEqual(pipeline.narrow_phase.max_triangle_pairs, packing_limit)
+            test.assertEqual(pipeline.narrow_phase.global_contact_reducer.contact_id_bits, CONTACT_ID_BITS)
 
 
 class TestContactReductionOverflow(unittest.TestCase):
@@ -384,8 +382,8 @@ add_function_test(
 
 add_function_test(
     TestContactReductionOverflow,
-    "test_deterministic_limit_applies_only_with_reducer",
-    test_deterministic_limit_applies_only_with_reducer,
+    "test_packing_limit_applies_only_with_reducer",
+    test_packing_limit_applies_only_with_reducer,
     devices=["cpu"],
 )
 

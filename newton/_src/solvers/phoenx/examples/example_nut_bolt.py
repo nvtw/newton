@@ -419,11 +419,8 @@ class Example:
         # The SDF kernel pushes ~6K edge-test attempts per mesh-mesh
         # pair into this buffer via ``atomic_add``; at 20x20 = 400
         # pairs that totals ~2.4M attempts per frame and at 50x50 it
-        # passes 8M. ``GlobalContactReducer`` auto-falls back from
-        # deterministic to fast packing if this exceeds the
-        # deterministic-packing ceiling (~4M, see ``CONTACT_ID_BITS``);
-        # we size unconditionally to the measured workload so contacts
-        # never get silently dropped on overflow.
+        # passes 8M. We size unconditionally to the measured workload so
+        # contacts never get silently dropped on overflow.
         max_triangle_pairs_estimate = 8 * 1024 * num_pairs_total + 64 * 1024
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,

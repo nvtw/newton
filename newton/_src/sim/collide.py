@@ -1496,24 +1496,15 @@ def _resolve_auto_triangle_pairs(
     estimate: _TrianglePairCountEstimate,
     *,
     has_reducer: bool,
-    deterministic: bool,
     speculative: bool,
     hashtable_size_factor: float,
 ) -> int:
     """Apply route limits to an automatic estimate and warn about clipping or large allocations."""
     capacity = estimate.capacity
-    # Deterministic reduction packs reducer buffer indices into CONTACT_ID_BITS.
-    packing_limit = (1 << int(CONTACT_ID_BITS)) - 1
-    if has_reducer and deterministic and capacity > packing_limit:
-        warnings.warn(
-            f"CollisionPipeline estimated max_triangle_pairs={capacity:,} but deterministic contact reduction "
-            f"(deterministic=RUN_TO_RUN or contact matching) supports at most {packing_limit:,}, so mesh contacts may "
-            "be dropped. Split the worlds across pipelines, or disable determinism and contact matching if "
-            "acceptable.",
-            NewtonWarning,
-            stacklevel=3,
-        )
-        capacity = packing_limit
+    # Keep automatic reducer buffers within the default contact-id width, which
+    # preserves the reduction score precision; runtime overflow still warns.
+    if has_reducer:
+        capacity = min(capacity, (1 << CONTACT_ID_BITS) - 1)
 
     allocation_bytes = _triangle_pair_allocation_bytes(capacity, hashtable_size_factor, has_reducer, speculative)
     if allocation_bytes >= _TRIANGLE_PAIRS_LARGE_BUFFER_BYTES:
@@ -2149,12 +2140,17 @@ class CollisionPipeline:
                 count pairs per world from shape masks, which can overcount,
                 even when ``model.shape_contact_pairs`` has already been built.
                 The estimate never falls below 1,000,000 and warns when its
-                buffers require at least 256 MiB. With deterministic contact
-                reduction (``deterministic=RUN_TO_RUN`` or contact matching) it is
-                limited to ``2**20 - 1`` and warns when that drops part of the
-                estimate. It is a heuristic that assumes small contact patches,
-                so dense meshes under convex shapes may still need an explicit
-                value. Ignored when ``narrow_phase`` is provided.
+                buffers require at least 256 MiB. With contact reduction it is
+                limited to ``2**22 - 1``; the reducer reports a runtime overflow
+                if a frame needs more. It is a heuristic that assumes small
+                contact patches, so dense meshes under convex shapes may still
+                need an explicit value. Reduction packs each contact's score,
+                geometric fingerprint, and buffer index into 64 bits, so an
+                explicit value above ``2**22 - 1`` widens the index field and
+                coarsens the score that selects reduced contacts (about
+                ``2.4e-4`` relative precision up to ``2**22 - 1`` contacts,
+                twice as coarse per doubling beyond; at most ``2**27 - 1``).
+                Ignored when ``narrow_phase`` is provided.
             contact_reduction_hashtable_size_factor: Multiplier applied to
                 ``max_triangle_pairs`` when allocating the global contact
                 reduction hashtable. Increase this if hashtable fill/failure
@@ -2978,7 +2974,6 @@ class CollisionPipeline:
                         triangle_pair_estimate,
                         # Mirrors NarrowPhase: the global reducer exists only for reduced mesh routes.
                         has_reducer=self.reduce_contacts and (has_meshes or has_heightfields),
-                        deterministic=deterministic,
                         speculative=self._speculative_enabled,
                         hashtable_size_factor=contact_reduction_hashtable_size_factor,
                     )

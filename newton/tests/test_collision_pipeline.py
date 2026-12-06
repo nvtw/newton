@@ -3128,7 +3128,7 @@ class TestTrianglePairCapacityEstimator(unittest.TestCase):
         self.assertEqual(self._capacity(model), expected_pairs * _TRIANGLE_PAIRS_PER_MESH_PAIR)
 
     def test_explicit_capacity_and_floor(self):
-        """Keep explicit capacities, the legacy floor, and the deterministic packing limit."""
+        """Keep explicit capacities, the legacy floor, and the reduction packing limit."""
         builder = newton.ModelBuilder()
         builder.add_shape_mesh(-1, mesh=_flat_mesh())
         self._boxes(builder, 3)
@@ -3136,16 +3136,13 @@ class TestTrianglePairCapacityEstimator(unittest.TestCase):
 
         self.assertEqual(CollisionPipeline(model, max_triangle_pairs=4096).narrow_phase.max_triangle_pairs, 4096)
         self.assertEqual(CollisionPipeline(model).narrow_phase.max_triangle_pairs, _TRIANGLE_PAIRS_MIN_CAPACITY)
-        id_bits = int(CONTACT_ID_BITS)
+        id_bits = CONTACT_ID_BITS
         with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_PER_MESH_PAIR", 1 << id_bits):
-            with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
-                pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
-            self.assertEqual(pipeline.narrow_phase.max_triangle_pairs, (1 << id_bits) - 1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", newton.NewtonWarning)
-                unreduced = CollisionPipeline(
-                    model, deterministic=wp.DeterministicMode.RUN_TO_RUN, reduce_contacts=False
-                )
+                pipeline = CollisionPipeline(model)
+                unreduced = CollisionPipeline(model, reduce_contacts=False)
+            self.assertEqual(pipeline.narrow_phase.max_triangle_pairs, (1 << id_bits) - 1)
             self.assertEqual(unreduced.narrow_phase.max_triangle_pairs, 3 << id_bits)
         with self.assertRaises(ValueError):
             CollisionPipeline(model, max_triangle_pairs=0)

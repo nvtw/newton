@@ -1,0 +1,1 @@
+Fix mesh contact reduction picking a random winner among contacts with equal scores when the collision pipeline is not deterministic. Equal scores now always resolve by the contact's geometric fingerprint, so the reduced contact set no longer changes between runs.

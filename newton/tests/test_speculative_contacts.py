@@ -415,8 +415,8 @@ def _replace_validated_predictive_claims(
     clearance_slot = int(0)
     impact_slot = int(6)
     fingerprint = int(7)
-    provisional_clearance = make_contact_value(-0.1, fingerprint, 0, reducer_data.deterministic)
-    provisional_impact = make_contact_value(0.1, fingerprint, 0, reducer_data.deterministic)
+    provisional_clearance = make_contact_value(-0.1, fingerprint, 0, reducer_data.contact_id_bits)
+    provisional_impact = make_contact_value(0.1, fingerprint, 0, reducer_data.contact_id_bits)
     clearance_idx = clearance_slot * reducer_data.ht_capacity + entry_idx
     impact_idx = impact_slot * reducer_data.ht_capacity + entry_idx
     reducer_data.ht_values[clearance_idx] = provisional_clearance
@@ -433,10 +433,10 @@ def _replace_validated_predictive_claims(
     )
 
     # Reproduce two stronger contenders replacing both claims after validation.
-    reducer_data.ht_values[clearance_idx] = make_contact_value(0.0, fingerprint + 1, 0, reducer_data.deterministic)
-    reducer_data.ht_values[impact_idx] = make_contact_value(0.2, fingerprint + 1, 0, reducer_data.deterministic)
-    clearance_final = make_contact_value(-0.1, fingerprint, contact_id, reducer_data.deterministic)
-    impact_final = make_contact_value(0.1, fingerprint, contact_id, reducer_data.deterministic)
+    reducer_data.ht_values[clearance_idx] = make_contact_value(0.0, fingerprint + 1, 0, reducer_data.contact_id_bits)
+    reducer_data.ht_values[impact_idx] = make_contact_value(0.2, fingerprint + 1, 0, reducer_data.contact_id_bits)
+    clearance_final = make_contact_value(-0.1, fingerprint, contact_id, reducer_data.contact_id_bits)
+    impact_final = make_contact_value(0.1, fingerprint, contact_id, reducer_data.contact_id_bits)
     retained = reduction_finalize_slot(
         entry_idx,
         clearance_slot,
@@ -674,6 +674,7 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
             total_blocks,
             int(not device.is_cpu),
             int(reducer.deterministic),
+            reducer.contact_id_bits,
         ],
         device=device,
         block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,

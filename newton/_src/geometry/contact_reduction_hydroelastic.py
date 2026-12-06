@@ -48,14 +48,11 @@ from .contact_reduction_global import (
     VALUES_PER_KEY,
     GlobalContactReducer,
     GlobalContactReducerData,
-    _make_contact_value_det,
-    _make_contact_value_fast,
-    _unpack_contact_id_det,
-    _unpack_contact_id_fast,
     decode_oct,
     export_contact_to_buffer,
     is_contact_already_exported,
     make_contact_key,
+    make_contact_value,
     reduction_update_slot,
     unpack_contact_id,
 )
@@ -249,16 +246,6 @@ def _read_fixed_vec(
         _from_fixed_scaled(accum[(slot + 1) * ht_capacity + entry_idx], shift),
         _from_fixed_scaled(accum[(slot + 2) * ht_capacity + entry_idx], shift),
     )
-
-
-def _unpack_contact_id_variant(deterministic: bool):
-    """Select the contact-id unpacking function matching the active packing."""
-    return _unpack_contact_id_det if deterministic else _unpack_contact_id_fast
-
-
-def _make_contact_value_variant(deterministic: bool):
-    """Select the contact-value packing function matching the reducer variant."""
-    return _make_contact_value_det if deterministic else _make_contact_value_fast
 
 
 @wp.func
@@ -676,10 +663,11 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
                     shape_b,
                     wp.static(SPECULATIVE_BIN_OFFSET),
                     voxel_idx,
-                    wp.static(_make_contact_value_variant(deterministic))(
+                    make_contact_value(
                         -depth,
                         reducer_data.contact_fingerprints[contact_id],
                         contact_id,
+                        reducer_data.contact_id_bits,
                     ),
                     reducer_data,
                 )
@@ -718,17 +706,19 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
                     for dir_i in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
                         dir_2d = get_spatial_direction_2d(dir_i)
                         score = wp.dot(pos_2d_centered, dir_2d) * pen_weight
-                        value = wp.static(_make_contact_value_variant(deterministic))(
+                        value = make_contact_value(
                             score,
                             reducer_data.contact_fingerprints[contact_id],
                             contact_id,
+                            reducer_data.contact_id_bits,
                         )
                         reduction_update_slot(entry_idx, dir_i, value, reducer_data.ht_values, ht_capacity)
 
-                max_depth_value = wp.static(_make_contact_value_variant(deterministic))(
+                max_depth_value = make_contact_value(
                     -depth,
                     reducer_data.contact_fingerprints[contact_id],
                     contact_id,
+                    reducer_data.contact_id_bits,
                 )
                 reduction_update_slot(
                     entry_idx,
@@ -759,10 +749,11 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
                 shape_b,
                 wp.static(NUM_NORMAL_BINS),
                 voxel_idx,
-                wp.static(_make_contact_value_variant(deterministic))(
+                make_contact_value(
                     -depth,
                     reducer_data.contact_fingerprints[contact_id],
                     contact_id,
+                    reducer_data.contact_id_bits,
                 ),
                 reducer_data,
             )
@@ -794,6 +785,7 @@ def _create_accumulate_reduced_depth_kernel(deterministic: bool = False, mantiss
         ht_keys: wp.array[wp.uint64],
         ht_values: wp.array[wp.uint64],
         ht_active_slots: wp.array[wp.int32],
+        contact_id_bits: int,
         position_depth: wp.array[wp.vec4],
         normal: wp.array[wp.vec2],
         contact_nbin_entry: wp.array[wp.int32],
@@ -831,7 +823,7 @@ def _create_accumulate_reduced_depth_kernel(deterministic: bool = False, mantiss
                 value = ht_values[slot * ht_capacity + entry_idx]
                 if value == wp.uint64(0):
                     continue
-                contact_id = wp.static(_unpack_contact_id_variant(deterministic))(value)
+                contact_id = unpack_contact_id(value, contact_id_bits)
                 if is_contact_already_exported(contact_id, p1_ids, p1_count):
                     continue
                 p1_ids[p1_count] = contact_id
@@ -894,6 +886,7 @@ def _create_accumulate_moments_kernel(
         ht_keys: wp.array[wp.uint64],
         ht_values: wp.array[wp.uint64],
         ht_active_slots: wp.array[wp.int32],
+        contact_id_bits: int,
         position_depth: wp.array[wp.vec4],
         normal: wp.array[wp.vec2],
         contact_nbin_entry: wp.array[wp.int32],
@@ -931,7 +924,7 @@ def _create_accumulate_moments_kernel(
                 value = ht_values[slot * ht_capacity + entry_idx]
                 if value == wp.uint64(0):
                     continue
-                contact_id = wp.static(_unpack_contact_id_variant(deterministic))(value)
+                contact_id = unpack_contact_id(value, contact_id_bits)
                 if is_contact_already_exported(contact_id, p2_ids, p2_count):
                     continue
                 p2_ids[p2_count] = contact_id
@@ -1087,7 +1080,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
         shape_transform: wp.array[wp.transform],
         # Writer data (custom struct)
         writer_data: Any,
-        deterministic: int,
+        contact_id_bits: int,
         # Grid stride parameters
         total_num_threads: int,
     ):
@@ -1133,8 +1126,8 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                 if value == wp.uint64(0):
                     continue
 
-                # Extract contact ID from low 32 bits
-                contact_id = unpack_contact_id(value, deterministic)
+                # Extract the contact ID from the packed value
+                contact_id = unpack_contact_id(value, contact_id_bits)
 
                 # Skip if already exported
                 if is_contact_already_exported(contact_id, exported_ids, num_exported):
@@ -1357,7 +1350,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                                 wp.static(NUM_SPATIAL_DIRECTIONS) * ht_capacity + nbin_entry_idx
                             ]
                             if nbin_max_depth_value != wp.uint64(0):
-                                nbin_max_depth_contact_id = unpack_contact_id(nbin_max_depth_value, deterministic)
+                                nbin_max_depth_contact_id = unpack_contact_id(nbin_max_depth_value, contact_id_bits)
                                 nbin_max_depth = position_depth[nbin_max_depth_contact_id][3]
                                 if nbin_max_depth < 0.0:
                                     nbin_anchor_depth = -nbin_max_depth
@@ -1837,6 +1830,7 @@ class HydroelasticContactReduction:
                     self.reducer.hashtable.keys,
                     self.reducer.ht_values,
                     self.reducer.hashtable.active_slots,
+                    self.reducer.contact_id_bits,
                     self.reducer.position_depth,
                     self.reducer.normal,
                     self.reducer.contact_nbin_entry,
@@ -1862,6 +1856,7 @@ class HydroelasticContactReduction:
                         self.reducer.hashtable.keys,
                         self.reducer.ht_values,
                         self.reducer.hashtable.active_slots,
+                        self.reducer.contact_id_bits,
                         self.reducer.position_depth,
                         self.reducer.normal,
                         self.reducer.contact_nbin_entry,
@@ -1911,7 +1906,7 @@ class HydroelasticContactReduction:
                 shape_gap,
                 shape_transform,
                 writer_data,
-                int(self.deterministic),
+                self.reducer.contact_id_bits,
                 grid_size,
             ],
             device=self.device,

@@ -2284,7 +2284,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     use_precomputed_edge_data: bool = False,
     use_texture_sdf_only: bool = False,
     use_identity_sdf_scale: bool = False,
-    deterministic_reduction: bool = False,
     flat_pass: bool | None = None,
     use_edge_mode_lists: bool = False,
 ):
@@ -2308,8 +2307,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
             ``use_texture_sdf_only``.
         flat_pass: With split GPU reduction, process ordinary samples (False) or
             revisit blocks containing flat samples (True). None processes both together.
-        deterministic_reduction: Use deterministic contact reduction. Only
-            applies when ``reduce_contacts`` is True.
         use_edge_mode_lists: Compile in the cluster lists of
             :func:`mark_mesh_mesh_edge_modes`: a listed cluster-walk mode walks only
             the clusters listed for it. Without them the lists are ignored, so a
@@ -2325,12 +2322,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     """
     if use_identity_sdf_scale and not use_texture_sdf_only:
         raise ValueError("identity SDF scale specialization requires texture-only SDFs")
-    # The reducer mode is tested inside fully unrolled directional loops. Keep
-    # one bounded specialization for reduced mesh-SDF kernels so those checks
-    # and their inactive packing path fold away; non-reduced kernels share the
-    # default variant because they never call the reducer.
-    deterministic_reduction = bool(reduce_contacts and deterministic_reduction)
-    reducer_deterministic = 1 if deterministic_reduction else 0
     do_edge_sdf_collision = _create_sdf_contact_funcs(
         enable_heightfields, use_texture_sdf_only, texture_sample_sdf_hw, _texture_sample_sdf_hw_pair
     )
@@ -2426,7 +2417,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     _module = (
         f"sdf_contact_{writer_func.__name__}_{enable_heightfields}_{reduce_contacts}_"
         f"{speculative}_{use_precomputed_edge_data}_{use_texture_sdf_only}_{use_identity_sdf_scale}_"
-        f"{deterministic_reduction}_{flat_pass}"
+        f"{flat_pass}"
     )
 
     wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
@@ -3627,7 +3618,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         aabb_upper_tri,
                                         voxel_res_tri,
                                         reducer_data,
-                                        wp.static(reducer_deterministic),
                                     )
                                     if wp.static(speculative):
                                         if dist >= inner_spatial_depth:

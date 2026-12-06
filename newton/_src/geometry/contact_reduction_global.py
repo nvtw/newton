@@ -66,7 +66,6 @@ from newton._src.geometry.hashtable import (
     hashtable_find_or_insert,
 )
 
-from ..exceptions import NewtonWarning
 from ..utils.heightfield import HeightfieldData, get_triangle_shape_from_heightfield
 from .collision_core import (
     create_compute_gjk_mpr_contacts,
@@ -367,304 +366,91 @@ def make_contact_key(shape_a: int, shape_b: int, bin_id: int) -> wp.uint64:
 # ---------------------------------------------------------------------------
 # Contact value packing
 # ---------------------------------------------------------------------------
-# Two packing modes exist — **fast** (default) and **deterministic**.
-# Each variant is a standalone ``@wp.func``.  The dispatching wrappers
-# ``make_contact_value`` and ``unpack_contact_id`` select the variant
-# at runtime based on a ``deterministic`` flag passed from
-# ``GlobalContactReducerData.deterministic``, making the packing mode
-# a per-reducer property instead of process-global state.
+# Every reduction slot keeps the ``atomic_max`` of a packed uint64. The
+# cascade ``score > fingerprint > contact_id`` selects the best score and
+# breaks equal quantized scores with the geometric fingerprint, so the winner
+# never depends on the ``atomic_add`` order that assigned ``contact_id``::
 #
-# **Fast** — ``(float_flip(score) << 32) | contact_id``.
-#   Full 32-bit score precision, no fingerprint. Contact_id in low 32 bits.
+#     63                 F+I  F+I-1        I  I-1          0
+#     ┌───────────────────┬─────────────────┬──────────────┐
+#     │  score (64-F-I)   │ fingerprint (F) │ contact_id(I)│
+#     └───────────────────┴─────────────────┴──────────────┘
 #
-# **Deterministic** — ``(float_flip(score)>>11 << 43) | (fp << 22) | (id & 0x3FFFFF)``.
-#   21-bit score, 21-bit fingerprint tiebreaker, 22-bit contact_id (~4M).
-# ---------------------------------------------------------------------------
-
-# 21-bit fingerprint is still wide enough to distinguish any two contacts
-# that share the same truncated score within a single reduction slot (the
-# narrow phase's fingerprint encoding uses ~15 bits in practice -- e.g. SDF
-# contacts pack ``(edge_idx << 2) | (mode << 1)`` and meshes with > 524K
-# edges are rare). 22 bits for contact_id raises the per-step buffered-
-# contact ceiling from ~1M to ~4M; the previous 1M cap was reached on
-# scenes that push ~6K edge-tests per mesh-mesh pair across hundreds of
-# pairs (e.g. the 20x20 nut/bolt scene generates ~2.2M edge-test attempts
-# at frame 0, and silent atomic_add overflow past the 1M cap caused
-# non-deterministic contact dropping that exploded the simulation).
-# 21-bit score keeps ~2.4e-4 relative precision (~0.24 mm at 1 m scale) --
-# still finer than the 0.5 mm contact gap this scene uses.
-FINGERPRINT_BITS = wp.constant(wp.uint64(21))
-CONTACT_ID_BITS = wp.constant(wp.uint64(22))
-CONTACT_ID_MASK = wp.constant(wp.uint64((1 << 22) - 1))
-FINGERPRINT_MASK = wp.constant(wp.uint64((1 << 21) - 1))
-# Plain Python int (not wp.constant) because it is used inside wp.static()
-# which requires a Python-level value for compile-time evaluation.
-SCORE_SHIFT = 11
+# ``F`` is :data:`FINGERPRINT_BITS` (21). ``I`` is the reducer's
+# ``contact_id_bits``: :data:`CONTACT_ID_BITS` (22, about 4.19M contacts) or
+# the bit length of a larger buffer, which then quantizes the score more
+# coarsely instead of truncating the fingerprint.
+#
+# The score is ``float_flip(score)`` (an order-preserving uint32, see
+# http://stereopsis.com/radix.html) shifted right to fit; 21 score bits keep
+# 1 sign + 8 exponent + 12 mantissa bits, about 2.4e-4 relative precision.
+#
+# The fingerprint is a stable geometric identifier (edge index | mode bits,
+# triangle index, ...), see :func:`~newton._src.geometry.contact_data.make_contact_sort_key`.
+# The contact_id field only decides when score and fingerprint are both equal,
+# which requires two geometrically identical contacts.
+FINGERPRINT_BITS = 21
+# Minimum contact_id width; larger buffers widen it (see :func:`contact_id_bits_for_capacity`).
+CONTACT_ID_BITS = 22
+# Buffers larger than this would quantize the score below 16 bits.
+MAX_CONTACT_ID_BITS = 64 - FINGERPRINT_BITS - 16
+# Score bits at the minimum contact_id width (kept for precision tests).
+SCORE_SHIFT = 32 - (64 - FINGERPRINT_BITS - CONTACT_ID_BITS)
+FINGERPRINT_MASK = wp.constant(wp.uint64((1 << FINGERPRINT_BITS) - 1))
 
 
-# -- Fast (non-deterministic) variants -------------------------------------
+def contact_id_bits_for_capacity(capacity: int) -> int:
+    """Return the contact_id width of the packed reduction values for a reducer buffer.
 
+    Contact IDs run from 1 to ``capacity`` (ID zero marks provisional winners).
 
-@wp.func
-def _make_contact_value_fast(score: float, fingerprint: int, contact_id: int) -> wp.uint64:
-    """Pack score and contact_id into a uint64 for ``atomic_max`` (fast path).
-
-    ::
-
-        63                  32 31                 0
-        ┌─────────────────────┬────────────────────┐
-        │  float_flip(score)  │    contact_id      │
-        │     (32 bits)       │    (32 bits)        │
-        └─────────────────────┴────────────────────┘
-
-    Full 32-bit IEEE-754 precision for the score.  The fingerprint argument
-    is accepted for signature compatibility but ignored — ties are broken
-    by contact_id (non-deterministic, but correct).
-
-    Args:
-        score: Spatial projection score or negated depth [m]. Higher is better.
-        fingerprint: Ignored in this variant (kept for signature compatibility).
-        contact_id: Index into the contact buffer (from ``atomic_add``).
+    Raises:
+        ValueError: If ``capacity`` needs more than :data:`MAX_CONTACT_ID_BITS` bits.
     """
-    return (wp.uint64(float_flip(score)) << wp.uint64(32)) | wp.uint64(contact_id)
+    bits = max(CONTACT_ID_BITS, int(capacity).bit_length())
+    if bits > MAX_CONTACT_ID_BITS:
+        raise ValueError(
+            f"Contact reducer capacity {capacity:,} exceeds the packed reduction limit "
+            f"of {(1 << MAX_CONTACT_ID_BITS) - 1:,} contacts"
+        )
+    return bits
 
 
 @wp.func
-def _make_spatial_contact_value_fast(score: float, is_inner: bool, fingerprint: int, contact_id: int) -> wp.uint64:
-    """Pack inner/outer priority, spatial score, and contact id."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(1))
-    return (priority << wp.uint64(63)) | (score_bits << wp.uint64(32)) | wp.uint64(contact_id)
+def _pack_value(
+    score_bits: wp.uint64, score_shift: int, fingerprint: int, contact_id: wp.uint64, id_bits: int
+) -> wp.uint64:
+    return (
+        (score_bits << wp.uint64(score_shift))
+        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << wp.uint64(id_bits))
+        | contact_id
+    )
 
 
 @wp.func
-def _make_spatial_preprune_probe_fast(score: float, is_inner: bool, fingerprint: int) -> wp.uint64:
-    """Pre-prune probe for prioritized spatial contact slots."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(1))
-    return (priority << wp.uint64(63)) | (score_bits << wp.uint64(32)) | wp.uint64(0xFFFFFFFF)
-
-
-@wp.func_native("""
-return static_cast<int32_t>(packed & 0xFFFFFFFFull);
-""")
-def _unpack_contact_id_fast(packed: wp.uint64) -> int:
-    """Extract contact_id (low 32 bits) — fast variant."""
-    ...
-
-
-# -- Deterministic variants ------------------------------------------------
-
-
-@wp.func
-def _make_contact_value_det(score: float, fingerprint: int, contact_id: int) -> wp.uint64:
+def make_contact_value(score: float, fingerprint: int, contact_id: int, id_bits: int) -> wp.uint64:
     """Pack score, fingerprint, and contact_id into a uint64 for ``atomic_max``.
 
-    This packing enables **deterministic contact reduction**: multiple GPU
-    threads propose contacts for the same reduction slot via ``atomic_max``.
-    By encoding a deterministic fingerprint (derived from geometry) above
-    the non-deterministic contact_id, the ``atomic_max`` winner is always
-    the same regardless of thread scheduling.
-
-    ::
-
-        63        43 42        22 21          0
-        ┌──────────┬────────────┬──────────────┐
-        │  score   │ fingerprint│  contact_id  │
-        │ (21 bit) │  (21 bit)  │   (22 bit)   │
-        └──────────┴────────────┴──────────────┘
-
-    **Score (bits 63-43, 21 bits)** — ``float_flip(score) >> 11``.
-    ``float_flip`` reinterprets the IEEE-754 float as an order-preserving
-    uint32 (see http://stereopsis.com/radix.html).  The right-shift by
-    ``SCORE_SHIFT`` (11) discards the 11 least-significant bits of the
-    mantissa, keeping 1 sign-equivalent + 8 exponent + 12 mantissa = 21
-    bits.  This gives ~2^-12 ≈ 2.4e-4 relative precision — still finer
-    than the 0.5 mm contact gap typical in mesh contacts at 1 m scale.
-
-    **Fingerprint (bits 42-22, 21 bits)** — deterministic tiebreaker
-    derived from geometry (edge index | mode/source tag bits).  When two
-    contacts have the same truncated score, the fingerprint breaks the tie
-    so that ``atomic_max`` always picks the same winner regardless of
-    thread scheduling.  Effective limits depend on upstream bit consumption:
-
-    - Mesh-triangle contacts: ``(tri_idx << 1) | 1`` — 20 effective bits
-      for ``tri_idx`` (~1M triangles).
-    - SDF contacts: ``(edge_idx << 2) | (mode << 1)`` — 19 effective bits
-      for ``edge_idx`` (~524K edges).
-
-    Meshes exceeding these limits will overflow the fingerprint field,
-    causing non-deterministic tiebreaking for those contacts.
-
-    **Contact ID (bits 21-0, 22 bits)** — buffer slot assigned by
-    ``atomic_add``.  22 bits supports up to 4,194,303 buffered contacts
-    (raised from 20 bits / ~1M to fix silent atomic_add overflow on
-    scenes that generate millions of edge-test attempts, e.g. dense
-    nut/bolt grids).  Non-deterministic, but only matters when both
-    score and fingerprint are identical, which requires two
-    geometrically identical contacts — an impossible case.
-
-    The cascade ``score > fingerprint > contact_id`` means ``atomic_max``
-    on this uint64 selects the contact with the best score, breaking ties
-    deterministically via fingerprint.
-
     Args:
         score: Spatial projection score or negated depth [m]. Higher is better.
-        fingerprint: Deterministic contact identifier (e.g. ``(edge_idx << 2) | (mode << 1)``).
-        contact_id: Index into the contact buffer (from ``atomic_add``).
+        fingerprint: Stable geometric contact identifier, the tie-break of equal scores.
+        contact_id: Index into the contact buffer (from ``atomic_add``), or zero for a provisional claim.
+        id_bits: Width of the contact_id field (``GlobalContactReducerData.contact_id_bits``).
     """
-    return (
-        (wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT))) << wp.uint64(43))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | (wp.uint64(contact_id) & CONTACT_ID_MASK)
-    )
+    score_shift = wp.static(FINGERPRINT_BITS) + id_bits
+    score_bits = wp.uint64(float_flip(score) >> wp.uint32(score_shift - 32))
+    return _pack_value(score_bits, score_shift, fingerprint, wp.uint64(contact_id), id_bits)
 
 
 @wp.func
-def _make_preprune_probe_det(score: float, fingerprint: int) -> wp.uint64:
-    """Deterministic pre-prune probe for ``export_and_reduce_contact_centered``.
+def make_preprune_probe(score: float, fingerprint: int, id_bits: int) -> wp.uint64:
+    """Return the largest value a contact with this score and fingerprint can pack.
 
-    Packs the score and fingerprint with ``CONTACT_ID_MASK`` (all 1s) in the
-    contact_id field, creating the *ceiling* value for this (score, fingerprint)
-    pair.  The pre-prune comparison ``stored < probe`` is then true whenever
-    the stored value can be beaten by a contact with this score and fingerprint,
-    regardless of what ``contact_id`` it receives from ``atomic_add``.
-
-    This makes the pre-prune decision depend only on deterministic quantities
-    (score and fingerprint), never on the non-deterministic contact_id.
+    The pre-prune test ``stored < probe`` is true whenever such a contact can
+    still win the slot, whatever ``contact_id`` it would receive, so the
+    decision depends only on score and fingerprint.
     """
-    return (
-        (wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT))) << wp.uint64(43))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | CONTACT_ID_MASK
-    )
-
-
-@wp.func
-def _make_spatial_contact_value_det(score: float, is_inner: bool, fingerprint: int, contact_id: int) -> wp.uint64:
-    """Pack inner/outer priority, spatial score, fingerprint, and contact id."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT + 1)))
-    return (
-        (priority << wp.uint64(63))
-        | (score_bits << wp.uint64(43))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | (wp.uint64(contact_id) & CONTACT_ID_MASK)
-    )
-
-
-@wp.func
-def _make_spatial_preprune_probe_det(score: float, is_inner: bool, fingerprint: int) -> wp.uint64:
-    """Deterministic pre-prune probe for prioritized spatial slots."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT + 1)))
-    return (
-        (priority << wp.uint64(63))
-        | (score_bits << wp.uint64(43))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | CONTACT_ID_MASK
-    )
-
-
-@wp.func
-def _make_spatial_contact_value_det(score: float, is_inner: bool, fingerprint: int, contact_id: int) -> wp.uint64:
-    """Pack inner/outer priority, spatial score, fingerprint, and contact id."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT + 1)))
-    return (
-        (priority << wp.uint64(63))
-        | (score_bits << wp.uint64(42))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | (wp.uint64(contact_id) & CONTACT_ID_MASK)
-    )
-
-
-@wp.func
-def _make_spatial_preprune_probe_det(score: float, is_inner: bool, fingerprint: int) -> wp.uint64:
-    """Deterministic pre-prune probe for prioritized spatial slots."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT + 1)))
-    return (
-        (priority << wp.uint64(63))
-        | (score_bits << wp.uint64(42))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | CONTACT_ID_MASK
-    )
-
-
-@wp.func
-def _make_spatial_contact_value_det(score: float, is_inner: bool, fingerprint: int, contact_id: int) -> wp.uint64:
-    """Pack inner/outer priority, spatial score, fingerprint, and contact id."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT + 1)))
-    return (
-        (priority << wp.uint64(63))
-        | (score_bits << wp.uint64(42))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | (wp.uint64(contact_id) & CONTACT_ID_MASK)
-    )
-
-
-@wp.func
-def _make_spatial_preprune_probe_det(score: float, is_inner: bool, fingerprint: int) -> wp.uint64:
-    """Deterministic pre-prune probe for prioritized spatial slots."""
-    priority = wp.uint64(0)
-    if is_inner:
-        priority = wp.uint64(1)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(wp.static(SCORE_SHIFT + 1)))
-    return (
-        (priority << wp.uint64(63))
-        | (score_bits << wp.uint64(42))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << CONTACT_ID_BITS)
-        | CONTACT_ID_MASK
-    )
-
-
-@wp.func_native("""
-return static_cast<int32_t>(packed & 0x3FFFFFull);
-""")
-def _unpack_contact_id_det(packed: wp.uint64) -> int:
-    """Extract contact_id (low 22 bits) — deterministic variant."""
-    ...
-
-
-# -- Per-reducer dispatching functions -------------------------------------
-# These functions dispatch between fast and deterministic variants based on
-# a ``deterministic`` flag, making the packing mode a per-reducer property
-# instead of process-global state.
-
-
-@wp.func
-def make_contact_value(score: float, fingerprint: int, contact_id: int, deterministic: int) -> wp.uint64:
-    """Pack score, fingerprint, and contact_id into a uint64 for ``atomic_max``.
-
-    Dispatches between fast and deterministic packing based on the
-    ``deterministic`` flag.  See :func:`_make_contact_value_fast` and
-    :func:`_make_contact_value_det` for the two packing layouts.
-
-    Args:
-        score: Spatial projection score or negated depth [m]. Higher is better.
-        fingerprint: Deterministic contact identifier (ignored in fast mode).
-        contact_id: Index into the contact buffer (from ``atomic_add``).
-        deterministic: Non-zero to use deterministic packing.
-    """
-    if deterministic != 0:
-        return _make_contact_value_det(score, fingerprint, contact_id)
-    return _make_contact_value_fast(score, fingerprint, contact_id)
+    return make_contact_value(score, fingerprint, 0, id_bits) | ((wp.uint64(1) << wp.uint64(id_bits)) - wp.uint64(1))
 
 
 @wp.func
@@ -673,36 +459,34 @@ def make_spatial_contact_value(
     is_inner: bool,
     fingerprint: int,
     contact_id: int,
-    deterministic: int,
+    id_bits: int,
 ) -> wp.uint64:
-    """Pack a directional contact value where inner contacts outrank outer contacts."""
-    if deterministic != 0:
-        return _make_spatial_contact_value_det(score, is_inner, fingerprint, contact_id)
-    return _make_spatial_contact_value_fast(score, is_inner, fingerprint, contact_id)
+    """Pack a directional contact value where inner contacts outrank outer contacts.
 
-
-@wp.func
-def make_spatial_preprune_probe(score: float, is_inner: bool, fingerprint: int, deterministic: int) -> wp.uint64:
-    """Build a pre-prune probe for prioritized directional slots."""
-    if deterministic != 0:
-        return _make_spatial_preprune_probe_det(score, is_inner, fingerprint)
-    return _make_spatial_preprune_probe_fast(score, is_inner, fingerprint)
-
-
-@wp.func
-def unpack_contact_id(packed: wp.uint64, deterministic: int) -> int:
-    """Extract contact_id from a packed value.
-
-    Dispatches between fast (low 32 bits) and deterministic (low 20 bits)
-    unpacking based on the ``deterministic`` flag.
-
-    Args:
-        packed: Packed uint64 value from ``make_contact_value``.
-        deterministic: Non-zero to use deterministic unpacking.
+    Bit 63 holds the inner/outer priority; the score loses one bit for it.
     """
-    if deterministic != 0:
-        return _unpack_contact_id_det(packed)
-    return _unpack_contact_id_fast(packed)
+    priority = wp.uint64(0)
+    if is_inner:
+        priority = wp.uint64(1) << wp.uint64(63)
+    score_shift = wp.static(FINGERPRINT_BITS) + id_bits
+    score_bits = wp.uint64(float_flip(score) >> wp.uint32(score_shift - 31))
+    return priority | _pack_value(score_bits, score_shift, fingerprint, wp.uint64(contact_id), id_bits)
+
+
+@wp.func
+def make_spatial_preprune_probe(score: float, is_inner: bool, fingerprint: int, id_bits: int) -> wp.uint64:
+    """Return the pre-prune ceiling of a prioritized directional value (see :func:`make_preprune_probe`)."""
+    return make_spatial_contact_value(score, is_inner, fingerprint, 0, id_bits) | (
+        (wp.uint64(1) << wp.uint64(id_bits)) - wp.uint64(1)
+    )
+
+
+@wp.func_native("""
+return static_cast<int32_t>(packed & ((1ull << id_bits) - 1ull));
+""")
+def unpack_contact_id(packed: wp.uint64, id_bits: int) -> int:
+    """Extract the contact_id from a packed value."""
+    ...
 
 
 @wp.func
@@ -760,16 +544,6 @@ def decode_oct(e: wp.vec2) -> wp.vec3:
     return wp.normalize(wp.vec3(nx, ny, nz))
 
 
-def deterministic_packing_fits(capacity: int) -> bool:
-    """Whether a reducer buffer of ``capacity`` contacts can use the deterministic packing.
-
-    The deterministic packing indexes contacts with :data:`CONTACT_ID_BITS`
-    bits. Kernels that write to the reducer are compiled for one packing, so
-    they must decide with this function, like the reducer does.
-    """
-    return capacity < (1 << int(CONTACT_ID_BITS))
-
-
 @wp.struct
 class GlobalContactReducerData:
     """Struct for passing GlobalContactReducer arrays to kernels.
@@ -792,10 +566,12 @@ class GlobalContactReducerData:
     contact_max: int
     shape_gap: wp.array[float]
 
-    # Deterministic fingerprint per contact (triangle/edge/vertex index).
-    # Used as a deterministic tiebreaker in make_contact_value so that
-    # atomic_max picks the same winner regardless of thread scheduling.
+    # Stable geometric fingerprint per contact (triangle/edge/vertex index).
+    # Breaks equal scores in make_contact_value so that atomic_max picks the
+    # same winner regardless of thread scheduling.
     contact_fingerprints: wp.array[wp.int32]
+    # Width of the contact_id field of packed reduction values.
+    contact_id_bits: int
 
     # Optional hydroelastic data
     # contact_area: force-bearing area when penetrating, full face area when speculative
@@ -841,10 +617,7 @@ class GlobalContactReducerData:
     ht_capacity: int
     ht_values_per_key: int
 
-    # When non-zero, replace the speculative pre-prune probe with a
-    # deterministic variant (make_preprune_probe) so that the prune
-    # decision depends only on score and fingerprint, never on the
-    # non-deterministic contact_id.
+    # Non-zero when float aggregates use deterministic fixed-point sums.
     deterministic: int
 
     # Whether mesh/SDF reduction may retain the deepest contact in each
@@ -1086,9 +859,10 @@ class GlobalContactReducer:
             store_hydroelastic_data: If True, allocate hydroelastic contact and aggregate arrays.
             store_moment_data: If True, allocate moment accumulator arrays for friction
                 moment matching. Only needed when ``moment_matching=True``.
-            deterministic: If True, use deterministic fingerprint-based tiebreaking
-                in contact reduction and replace the pre-prune probe with a
-                deterministic variant.
+            deterministic: If True, export reduced contacts through a marking pass
+                and sum hydroelastic aggregates in fixed point, as the
+                deterministic collision pipeline requires. Reduction winners
+                never depend on thread scheduling in either mode.
             hashtable_size_factor: Multiplier applied to ``capacity`` when sizing
                 the reduction hashtable. Must be positive.
             enable_contact_reclamation: Allocate the reservation-reuse stack used
@@ -1106,34 +880,12 @@ class GlobalContactReducer:
         if not hashtable_size_factor > 0.0:
             raise ValueError(f"hashtable_size_factor must be > 0.0, got {hashtable_size_factor}")
 
-        # Predictive entries reserve packed ID zero for provisional winners.
-        max_det_contacts = 1 << int(CONTACT_ID_BITS)
         if group_reduction is not None and (store_hydroelastic_data or enable_contact_reclamation):
             raise ValueError("group reduction supports neither hydroelastic data nor contact reclamation")
-        if deterministic and group_reduction is None and not deterministic_packing_fits(capacity):
-            # Auto-fallback: dense mesh-mesh scenes (e.g. a 50x50 grid of
-            # SDF nut/bolt pairs) push more edge-test attempts than the
-            # deterministic packing's contact_id field can index. Silently
-            # capping the buffer at ``max_det_contacts`` would drop
-            # ~50 % of the edge tests in a non-deterministic atomic_add
-            # order -- worse than just switching to fast packing, which
-            # has a full 32-bit contact_id and so caps at ~4 G entries.
-            # Fingerprint-based tiebreaking is lost in fast mode, but
-            # geometry-level determinism survives whenever contacts in
-            # the same reduction slot have distinct scores (the common
-            # case for SDF narrow-phase mesh-mesh).
-            import warnings  # noqa: PLC0415
-
-            warnings.warn(
-                f"GlobalContactReducer: requested capacity={capacity} exceeds the "
-                f"deterministic packing's contact_id range ({max_det_contacts}); "
-                f"falling back to fast (non-deterministic) packing so the buffer "
-                f"holds every edge-test attempt instead of dropping ~"
-                f"{100 * (capacity - max_det_contacts) // capacity}% silently.",
-                NewtonWarning,
-                stacklevel=2,
-            )
-            deterministic = False
+        # Group reduction packs its own slot values (see :func:`_group_value`).
+        self.contact_id_bits = (
+            CONTACT_ID_BITS if group_reduction is not None else contact_id_bits_for_capacity(capacity)
+        )
         self.capacity = capacity
         self.device = device
         self.store_hydroelastic_data = store_hydroelastic_data
@@ -1341,6 +1093,7 @@ class GlobalContactReducer:
         data.contact_max = 2**31 - 1
         data.shape_gap = self._empty_shape_gap
         data.contact_fingerprints = self.contact_fingerprints
+        data.contact_id_bits = self.contact_id_bits
         data.contact_area = self.contact_area
         data.contact_pressure = self.contact_pressure
         data.contact_nbin_entry = self.contact_nbin_entry
@@ -1546,11 +1299,11 @@ def reduce_contact_in_hashtable(
             if use_beta:
                 dir_2d = get_spatial_direction_2d(dir_i)
                 score = wp.dot(pos_2d, dir_2d)
-                value = make_contact_value(score, fingerprint, contact_id, reducer_data.deterministic)
+                value = make_contact_value(score, fingerprint, contact_id, reducer_data.contact_id_bits)
                 slot_id = dir_i
                 reduction_update_slot(entry_idx, slot_id, value, reducer_data.ht_values, ht_capacity)
 
-        max_depth_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.deterministic)
+        max_depth_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.contact_id_bits)
         reduction_update_slot(
             entry_idx, wp.static(NUM_SPATIAL_DIRECTIONS), max_depth_value, reducer_data.ht_values, ht_capacity
         )
@@ -1580,7 +1333,7 @@ def reduce_contact_in_hashtable(
     voxel_entry_idx = hashtable_find_or_insert(voxel_key, reducer_data.ht_keys, reducer_data.ht_active_slots)
     if voxel_entry_idx >= 0:
         # Use -depth so atomic_max selects most penetrating (most negative depth)
-        voxel_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.deterministic)
+        voxel_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.contact_id_bits)
         reduction_update_slot(voxel_entry_idx, voxel_local_slot, voxel_value, reducer_data.ht_values, ht_capacity)
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
@@ -1671,16 +1424,11 @@ def export_and_reduce_contact_centered(
     entry_idx = hashtable_find_or_insert(key, reducer_data.ht_keys, reducer_data.ht_active_slots)
 
     # === Pre-prune normal bin: non-atomic reads ===
-    # In deterministic mode we use _make_preprune_probe_det (score + fingerprint +
-    # max contact_id) so the prune decision never depends on the non-deterministic
-    # contact_id.  In non-deterministic mode we use the cheaper floor probe.
+    # The probe depends on score and fingerprint only, never on the contact_id.
     might_win = False
 
     if entry_idx >= 0:
-        if reducer_data.deterministic != 0:
-            max_depth_probe = _make_preprune_probe_det(-depth, fingerprint)
-        else:
-            max_depth_probe = _make_contact_value_fast(-depth, 0, 0)
+        max_depth_probe = make_preprune_probe(-depth, fingerprint, reducer_data.contact_id_bits)
         if reducer_data.ht_values[wp.static(NUM_SPATIAL_DIRECTIONS) * ht_capacity + entry_idx] < max_depth_probe:
             might_win = True
 
@@ -1689,10 +1437,7 @@ def export_and_reduce_contact_centered(
                 if not might_win:
                     dir_2d = get_spatial_direction_2d(dir_i)
                     score = wp.dot(pos_2d, dir_2d)
-                    if reducer_data.deterministic != 0:
-                        probe = _make_preprune_probe_det(score, fingerprint)
-                    else:
-                        probe = _make_contact_value_fast(score, 0, 0)
+                    probe = make_preprune_probe(score, fingerprint, reducer_data.contact_id_bits)
                     if reducer_data.ht_values[dir_i * ht_capacity + entry_idx] < probe:
                         might_win = True
 
@@ -1711,10 +1456,7 @@ def export_and_reduce_contact_centered(
     if not might_win:
         voxel_entry_idx = hashtable_find_or_insert(voxel_key, reducer_data.ht_keys, reducer_data.ht_active_slots)
         if voxel_entry_idx >= 0:
-            if reducer_data.deterministic != 0:
-                voxel_probe = _make_preprune_probe_det(-depth, fingerprint)
-            else:
-                voxel_probe = _make_contact_value_fast(-depth, 0, 0)
+            voxel_probe = make_preprune_probe(-depth, fingerprint, reducer_data.contact_id_bits)
             if reducer_data.ht_values[voxel_local_slot * ht_capacity + voxel_entry_idx] < voxel_probe:
                 might_win = True
 
@@ -1732,10 +1474,10 @@ def export_and_reduce_contact_centered(
             if use_beta:
                 dir_2d = get_spatial_direction_2d(dir_i)
                 score = wp.dot(pos_2d, dir_2d)
-                value = make_contact_value(score, fingerprint, contact_id, reducer_data.deterministic)
+                value = make_contact_value(score, fingerprint, contact_id, reducer_data.contact_id_bits)
                 reduction_update_slot(entry_idx, dir_i, value, reducer_data.ht_values, ht_capacity)
 
-        max_depth_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.deterministic)
+        max_depth_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.contact_id_bits)
         reduction_update_slot(
             entry_idx, wp.static(NUM_SPATIAL_DIRECTIONS), max_depth_value, reducer_data.ht_values, ht_capacity
         )
@@ -1746,7 +1488,7 @@ def export_and_reduce_contact_centered(
     if voxel_entry_idx < 0:
         voxel_entry_idx = hashtable_find_or_insert(voxel_key, reducer_data.ht_keys, reducer_data.ht_active_slots)
     if voxel_entry_idx >= 0:
-        voxel_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.deterministic)
+        voxel_value = make_contact_value(-depth, fingerprint, contact_id, reducer_data.contact_id_bits)
         reduction_update_slot(voxel_entry_idx, voxel_local_slot, voxel_value, reducer_data.ht_values, ht_capacity)
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
@@ -1771,7 +1513,6 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
     aabb_upper_voxel: wp.vec3,
     voxel_res: wp.vec3i,
     reducer_data: GlobalContactReducerData,
-    deterministic: int,
 ) -> int:
     """Export contact with separate spatial priority and depth coverage.
 
@@ -1781,6 +1522,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
     slots retain coverage inside ``inner_spatial_depth`` independently.
     """
     ht_capacity = reducer_data.ht_capacity
+    id_bits = reducer_data.contact_id_bits
     use_priority = depth < spatial_priority_depth
     use_inner = depth < inner_spatial_depth
 
@@ -1823,10 +1565,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
             voxel_slot_value = reducer_data.ht_values[voxel_local_slot * ht_capacity + voxel_entry_idx]
 
         if use_inner:
-            if deterministic != 0:
-                max_depth_probe = _make_preprune_probe_det(-depth, fingerprint)
-            else:
-                max_depth_probe = _make_contact_value_fast(-depth, 0, 0)
+            max_depth_probe = make_preprune_probe(-depth, fingerprint, id_bits)
             if slot_values[wp.static(NUM_SPATIAL_DIRECTIONS)] < max_depth_probe:
                 might_win = True
             if use_voxel_depth and voxel_entry_idx >= 0 and voxel_slot_value < max_depth_probe:
@@ -1837,16 +1576,13 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
         for dir_i in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
             dir_2d = get_spatial_direction_2d(dir_i)
             score = wp.dot(pos_2d, dir_2d)
-            probe = make_spatial_preprune_probe(score, use_priority, fingerprint, deterministic)
+            probe = make_spatial_preprune_probe(score, use_priority, fingerprint, id_bits)
             if slot_values[dir_i] < probe:
                 might_win = True
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
         if use_voxel_depth and voxel_entry_idx >= 0:
-            if deterministic != 0:
-                voxel_probe = _make_preprune_probe_det(-depth, fingerprint)
-            else:
-                voxel_probe = _make_contact_value_fast(-depth, 0, 0)
+            voxel_probe = make_preprune_probe(-depth, fingerprint, id_bits)
             if reducer_data.ht_values[voxel_local_slot * ht_capacity + voxel_entry_idx] < voxel_probe:
                 might_win = True
 
@@ -1859,7 +1595,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
         for dir_i in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
             dir_2d = get_spatial_direction_2d(dir_i)
             score = wp.dot(pos_2d, dir_2d)
-            provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, deterministic)
+            provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, id_bits)
             previous_value = reduction_try_update_slot(
                 entry_idx, dir_i, provisional_value, reducer_data.ht_values, ht_capacity
             )
@@ -1867,7 +1603,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
                 won_mask |= 1 << dir_i
                 replaced_values[dir_i] = previous_value
 
-        provisional_value = make_contact_value(-depth, fingerprint, 0, deterministic)
+        provisional_value = make_contact_value(-depth, fingerprint, 0, id_bits)
         previous_value = reduction_try_update_slot(
             entry_idx,
             wp.static(NUM_SPATIAL_DIRECTIONS),
@@ -1882,7 +1618,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
         for dir_i in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
             dir_2d = get_spatial_direction_2d(dir_i)
             score = wp.dot(pos_2d, dir_2d)
-            provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, deterministic)
+            provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, id_bits)
             previous_value = reduction_try_update_slot(
                 entry_idx, dir_i, provisional_value, reducer_data.ht_values, ht_capacity
             )
@@ -1891,7 +1627,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
                 replaced_values[dir_i] = previous_value
 
     if use_voxel_depth and voxel_entry_idx >= 0:
-        provisional_value = make_contact_value(-depth, fingerprint, 0, deterministic)
+        provisional_value = make_contact_value(-depth, fingerprint, 0, id_bits)
         previous_value = reduction_try_update_slot(
             voxel_entry_idx, voxel_local_slot, provisional_value, reducer_data.ht_values, ht_capacity
         )
@@ -1910,12 +1646,12 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
             if not still_wins and (won_mask & (1 << dir_i)) != 0:
                 dir_2d = get_spatial_direction_2d(dir_i)
                 score = wp.dot(pos_2d, dir_2d)
-                provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, deterministic)
+                provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, id_bits)
                 if reducer_data.ht_values[dir_i * ht_capacity + entry_idx] == provisional_value:
                     still_wins = True
 
         if not still_wins and use_inner and (won_mask & (1 << wp.static(NUM_SPATIAL_DIRECTIONS))) != 0:
-            provisional_value = make_contact_value(-depth, fingerprint, 0, deterministic)
+            provisional_value = make_contact_value(-depth, fingerprint, 0, id_bits)
             if reducer_data.ht_values[wp.static(NUM_SPATIAL_DIRECTIONS) * ht_capacity + entry_idx] == provisional_value:
                 still_wins = True
 
@@ -1925,7 +1661,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
         and voxel_entry_idx >= 0
         and (won_mask & (1 << wp.static(NUM_SPATIAL_DIRECTIONS + 1))) != 0
     ):
-        provisional_value = make_contact_value(-depth, fingerprint, 0, deterministic)
+        provisional_value = make_contact_value(-depth, fingerprint, 0, id_bits)
         if reducer_data.ht_values[voxel_local_slot * ht_capacity + voxel_entry_idx] == provisional_value:
             still_wins = True
 
@@ -1942,7 +1678,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
                 if (won_mask & (1 << dir_i)) != 0:
                     dir_2d = get_spatial_direction_2d(dir_i)
                     score = wp.dot(pos_2d, dir_2d)
-                    provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, deterministic)
+                    provisional_value = make_spatial_contact_value(score, use_priority, fingerprint, 0, id_bits)
                     reduction_rollback_slot(
                         entry_idx,
                         dir_i,
@@ -1952,7 +1688,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
                         ht_capacity,
                     )
             if use_inner and (won_mask & (1 << wp.static(NUM_SPATIAL_DIRECTIONS))) != 0:
-                provisional_value = make_contact_value(-depth, fingerprint, 0, deterministic)
+                provisional_value = make_contact_value(-depth, fingerprint, 0, id_bits)
                 reduction_rollback_slot(
                     entry_idx,
                     wp.static(NUM_SPATIAL_DIRECTIONS),
@@ -1962,7 +1698,7 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
                     ht_capacity,
                 )
         if use_voxel_depth and voxel_entry_idx >= 0 and (won_mask & (1 << wp.static(NUM_SPATIAL_DIRECTIONS + 1))) != 0:
-            provisional_value = make_contact_value(-depth, fingerprint, 0, deterministic)
+            provisional_value = make_contact_value(-depth, fingerprint, 0, id_bits)
             reduction_rollback_slot(
                 voxel_entry_idx,
                 voxel_local_slot,
@@ -1977,10 +1713,10 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
         for dir_i in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
             dir_2d = get_spatial_direction_2d(dir_i)
             score = wp.dot(pos_2d, dir_2d)
-            value = make_spatial_contact_value(score, use_priority, fingerprint, contact_id, deterministic)
+            value = make_spatial_contact_value(score, use_priority, fingerprint, contact_id, id_bits)
             reduction_update_slot(entry_idx, dir_i, value, reducer_data.ht_values, ht_capacity)
 
-        max_depth_value = make_contact_value(-depth, fingerprint, contact_id, deterministic)
+        max_depth_value = make_contact_value(-depth, fingerprint, contact_id, id_bits)
         reduction_update_slot(
             entry_idx, wp.static(NUM_SPATIAL_DIRECTIONS), max_depth_value, reducer_data.ht_values, ht_capacity
         )
@@ -1988,14 +1724,14 @@ def _export_and_reduce_contact_centered_two_spatial_depths(
         for dir_i in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
             dir_2d = get_spatial_direction_2d(dir_i)
             score = wp.dot(pos_2d, dir_2d)
-            value = make_spatial_contact_value(score, use_priority, fingerprint, contact_id, deterministic)
+            value = make_spatial_contact_value(score, use_priority, fingerprint, contact_id, id_bits)
             reduction_update_slot(entry_idx, dir_i, value, reducer_data.ht_values, ht_capacity)
 
     if use_voxel_depth:
         if voxel_entry_idx < 0:
             voxel_entry_idx = hashtable_find_or_insert(voxel_key, reducer_data.ht_keys, reducer_data.ht_active_slots)
         if voxel_entry_idx >= 0:
-            voxel_value = make_contact_value(-depth, fingerprint, contact_id, deterministic)
+            voxel_value = make_contact_value(-depth, fingerprint, contact_id, id_bits)
             if voxel_only:
                 previous_value = reduction_try_update_slot(
                     voxel_entry_idx,
@@ -2041,7 +1777,7 @@ def export_and_reduce_contact_centered_two_spatial_depths(
     voxel_res: wp.vec3i,
     reducer_data: GlobalContactReducerData,
 ) -> int:
-    """Export a contact using the reduction mode stored in ``reducer_data``."""
+    """Export a contact with one spatial depth bound for priority and coverage."""
     return _export_and_reduce_contact_centered_two_spatial_depths(
         shape_a,
         shape_b,
@@ -2058,7 +1794,6 @@ def export_and_reduce_contact_centered_two_spatial_depths(
         aabb_upper_voxel,
         voxel_res,
         reducer_data,
-        reducer_data.deterministic,
     )
 
 
@@ -2158,8 +1893,8 @@ def _export_and_reduce_predictive_spatial_contact(
     # before allocating buffer storage.
     contact_id = existing_contact_id
     if contact_id >= 0:
-        clearance_value = make_contact_value(clearance_score, fingerprint, contact_id, reducer_data.deterministic)
-        impact_time_value = make_contact_value(impact_time_score, fingerprint, contact_id, reducer_data.deterministic)
+        clearance_value = make_contact_value(clearance_score, fingerprint, contact_id, reducer_data.contact_id_bits)
+        impact_time_value = make_contact_value(impact_time_score, fingerprint, contact_id, reducer_data.contact_id_bits)
         reduction_update_slot(entry_idx, clearance_slot, clearance_value, reducer_data.ht_values, ht_capacity)
         reduction_update_slot(
             entry_idx,
@@ -2175,8 +1910,8 @@ def _export_and_reduce_predictive_spatial_contact(
             return contact_id
         return -1
 
-    provisional_clearance_value = make_contact_value(clearance_score, fingerprint, 0, reducer_data.deterministic)
-    provisional_impact_time_value = make_contact_value(impact_time_score, fingerprint, 0, reducer_data.deterministic)
+    provisional_clearance_value = make_contact_value(clearance_score, fingerprint, 0, reducer_data.contact_id_bits)
+    provisional_impact_time_value = make_contact_value(impact_time_score, fingerprint, 0, reducer_data.contact_id_bits)
     previous_clearance_value = reduction_try_update_slot(
         entry_idx, clearance_slot, provisional_clearance_value, reducer_data.ht_values, ht_capacity
     )
@@ -2220,7 +1955,7 @@ def _export_and_reduce_predictive_spatial_contact(
 
     retained = bool(False)
     if clearance_won:
-        clearance_value = make_contact_value(clearance_score, fingerprint, contact_id, reducer_data.deterministic)
+        clearance_value = make_contact_value(clearance_score, fingerprint, contact_id, reducer_data.contact_id_bits)
         if reduction_finalize_slot(
             entry_idx,
             clearance_slot,
@@ -2231,7 +1966,7 @@ def _export_and_reduce_predictive_spatial_contact(
         ):
             retained = True
     if impact_time_won:
-        impact_time_value = make_contact_value(impact_time_score, fingerprint, contact_id, reducer_data.deterministic)
+        impact_time_value = make_contact_value(impact_time_score, fingerprint, contact_id, reducer_data.contact_id_bits)
         if reduction_finalize_slot(
             entry_idx,
             impact_slot,
@@ -3048,7 +2783,7 @@ def _roundoff_duplicate_bit_for_slot_pair(
     position_depth: wp.array[wp.vec4],
     normal: wp.array[wp.vec2],
     contact_fingerprints: wp.array[wp.int32],
-    deterministic: int,
+    id_bits: int,
 ) -> int:
     """Return the slot bit to suppress for one pair, or zero."""
     slot_b = int(1)
@@ -3062,8 +2797,8 @@ def _roundoff_duplicate_bit_for_slot_pair(
     if value_a == wp.uint64(0) or value_b == wp.uint64(0):
         return 0
 
-    contact_a = unpack_contact_id(value_a, deterministic)
-    contact_b = unpack_contact_id(value_b, deterministic)
+    contact_a = unpack_contact_id(value_a, id_bits)
+    contact_b = unpack_contact_id(value_b, id_bits)
     if contact_a == contact_b:
         return 0
     if not _contacts_are_numerically_equivalent(contact_a, contact_b, position_depth, normal):
@@ -3081,7 +2816,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
     One thread block processes each active hashtable entry. Its first 21 lanes
     compare the seven possible winner pairs in parallel, preserving the
     lower-fingerprint representative for roundoff-equivalent geometry. CUDA
-    lanes export the seven surviving slots concurrently in fast mode and the
+    lanes export the seven surviving slots concurrently by default and the
     CPU streams them serially from lane zero. Deterministic mode only marks them
     in ``exported_flags`` for :func:`create_export_marked_contacts_kernel`.
     """
@@ -3147,6 +2882,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
         total_num_blocks: int,
         parallel_pairs: int,
         deterministic: int,
+        contact_id_bits: int,
     ):
         block_id, lane = wp.tid()
         ht_capacity = ht_keys.shape[0]
@@ -3167,7 +2903,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
                         position_depth,
                         normal,
                         contact_fingerprints,
-                        deterministic,
+                        contact_id_bits,
                     )
             elif lane == 0:
                 for pair_idx in range(wp.static(PAIRS_PER_KEY)):
@@ -3179,7 +2915,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
                         position_depth,
                         normal,
                         contact_fingerprints,
-                        deterministic,
+                        contact_id_bits,
                     )
 
             wp.tile_scatter_masked(duplicate_bits, lane, duplicate_bit, True)
@@ -3189,7 +2925,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
                 if lane < wp.static(VALUES_PER_KEY) and duplicate_mask & (1 << lane) == 0:
                     value = ht_values[lane * ht_capacity + entry_idx]
                     if value != wp.uint64(0):
-                        contact_id = unpack_contact_id(value, deterministic)
+                        contact_id = unpack_contact_id(value, contact_id_bits)
                         if contact_id != 0:
                             export_contact_id(
                                 contact_id,
@@ -3211,7 +2947,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
                     if value == wp.uint64(0):
                         continue
 
-                    contact_id = unpack_contact_id(value, deterministic)
+                    contact_id = unpack_contact_id(value, contact_id_bits)
                     if contact_id == 0:
                         continue
                     if deterministic != 0:
