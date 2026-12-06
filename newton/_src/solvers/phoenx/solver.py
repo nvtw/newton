@@ -95,7 +95,10 @@ from newton._src.solvers.solver import SolverBase
 __all__ = ["SolverPhoenX"]
 
 
-_AUTO_SINGLE_WORLD_MIN_BODIES = 2048
+#: One contact-only world from this many bodies runs faster on the single-world
+#: scheduler (box piles, RTX PRO 6000: 32 bodies 0.67 vs 0.91 ms, 128 bodies 1.66 vs
+#: 1.41 ms, 1024 bodies 6.7 vs 2.6 ms per frame).
+_AUTO_SINGLE_WORLD_MIN_BODIES = 64
 #: Broad-phase candidate pairs budgeted per shape of one large world.
 _DENSE_WORLD_PAIRS_PER_SHAPE = 32
 #: Shapes of one large world from which the solver's pipeline uses the implicit tree broad phase.
@@ -152,8 +155,13 @@ def _resolve_auto_step_layout(
     contact_friction_model: str,
     joint_mode: str,
     temporal_iterations: bool = False,
+    single_world_features: bool = False,
 ) -> str:
-    """Resolve the model-facing PhoenX scheduler policy."""
+    """Resolve the model-facing PhoenX scheduler policy.
+
+    ``single_world_features`` marks requested options that run only on the
+    single-world scheduler, so ``"auto"`` selects it instead of raising.
+    """
     if step_layout not in ("auto", "multi_world", "single_world"):
         raise ValueError("step_layout must be auto, multi_world, or single_world")
 
@@ -169,7 +177,9 @@ def _resolve_auto_step_layout(
     if step_layout == "auto":
         # Maximal PGS joints run only on the single-world scheduler. Temporal sweeps
         # run on both; a single scene's sweeps are faster on the single-world one.
-        single_world = joint_mode == "maximal_pgs" or temporal_iterations or large_rigid_contact_world
+        single_world = (
+            joint_mode == "maximal_pgs" or temporal_iterations or single_world_features or large_rigid_contact_world
+        )
         return "single_world" if single_world else "multi_world"
     return step_layout
 
@@ -706,8 +716,10 @@ class SolverPhoenX(SolverBase):
                 Supported values are ``"average"``, ``"min"``, ``"multiply"``,
                 and ``"max"``. Defaults to ``"average"``.
             step_layout: ``"auto"`` keeps the multi-world scheduler except
-                for maximal PGS joints, temporal iterations, or one rigid contact-only
-                world with at least 2,048 bodies, where it selects ``"single_world"``. Explicit
+                for maximal PGS joints, temporal iterations, options that run only
+                on the single-world scheduler (overflow-only mass splitting, mass-splitting
+                color groups, several direct joint projection passes), or one rigid
+                contact-only world with at least 64 bodies, where it selects ``"single_world"``. Explicit
                 ``"multi_world"`` and ``"single_world"`` override the policy.
                 The single-world layout colors all constraints together and can
                 also process multiple independent model worlds, including with
@@ -944,6 +956,11 @@ class SolverPhoenX(SolverBase):
             contact_friction_model=contact_friction_model,
             joint_mode=joint_mode,
             temporal_iterations=bool(temporal_iterations),
+            single_world_features=bool(
+                mass_splitting_overflow_only
+                or mass_splitting_color_group_size
+                or (direct_joint_projection_passes or 1) > 1
+            ),
         )
         if parallel_contact_prepare is None and step_layout != "single_world" and scene_world_count > 1:
             # The multi-world schedulers spread many worlds over the device

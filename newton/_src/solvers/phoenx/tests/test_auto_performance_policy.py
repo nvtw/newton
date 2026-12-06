@@ -30,7 +30,7 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
         options = {
             "step_layout": "auto",
             "num_worlds": 1,
-            "body_count": 2048,
+            "body_count": 64,
             "has_joints": False,
             "has_deformables": False,
             "has_shapes": True,
@@ -67,9 +67,24 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
         self.assertEqual(solver.world.step_layout, "single_world")
         self.assertTrue(solver.world.temporal_iterations)
 
+    def test_single_world_only_features_select_single_world(self):
+        """Auto selects the layout that requested single-world-only options need instead of raising."""
+        self.assertEqual(self._resolve(num_worlds=2, has_joints=True, single_world_features=True), "single_world")
+        self.assertEqual(self._resolve(step_layout="multi_world", single_world_features=True), "multi_world")
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        link = builder.add_link(xform=wp.transform((0.0, 0.0, 0.3), wp.quat_identity()))
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_articulation([builder.add_joint_revolute(-1, link)])
+        if not wp.is_cuda_available():
+            self.skipTest("mass-splitting color groups require CUDA")
+        model = builder.finalize(device="cuda:0")
+        solver = newton.solvers.SolverPhoenX(model, mass_splitting=True, mass_splitting_color_group_size=2)
+        self.assertEqual(solver.world.step_layout, "single_world")
+
     def test_noneligible_topologies_keep_multi_world(self):
         for overrides in (
-            {"body_count": 2047},
+            {"body_count": 63},
             {"num_worlds": 2},
             {"has_joints": True},
             {"has_deformables": True},

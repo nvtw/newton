@@ -1,0 +1,1 @@
+Select the PhoenX single-world scheduler automatically when `SolverPhoenX` options require it (overflow-only mass splitting, mass-splitting color groups, or several direct joint projection passes) and for one rigid contact-only world from 64 bodies instead of 2,048.
