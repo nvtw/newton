@@ -341,8 +341,6 @@ class Example:
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
                 substeps=4,
-                solver_iterations=8,
-                velocity_iterations=1,
                 joint_mode="reduced" if PHOENX_USE_REDUCED_COORDINATES else "maximal_direct",
             )
         else:

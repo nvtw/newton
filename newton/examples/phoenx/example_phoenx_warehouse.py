@@ -1698,7 +1698,6 @@ class Example:
             step_layout=getattr(args, "step_layout", "auto"),
             substeps=int(getattr(args, "substeps", 4)),
             solver_iterations=int(getattr(args, "iterations", 4)),
-            velocity_iterations=1,
             # Most of the stock rests and sleeps: at its peak, while everything settles at once,
             # the scene has about two contacts per shape. The automatic capacity budgets a
             # dense pile around every shape, and each kernel that walks the contact buffer

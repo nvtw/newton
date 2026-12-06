@@ -365,7 +365,6 @@ class Example:
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
                 substeps=20,
-                solver_iterations=8,
                 velocity_iterations=2,
                 velocity_readout="substep_end",
                 joint_mode="reduced" if PHOENX_USE_REDUCED_COORDINATES else "maximal_direct",

@@ -238,11 +238,6 @@ class Example(ColibriChecks):
             collision_pipeline=self.collision_pipeline,
             joint_mode="maximal_pgs",
             solver_scheme="tgs",
-            # Use the global color-group scheduler across independent worlds;
-            # the per-world fast-tail scheduler does not support temporal mass copies.
-            step_layout="single_world",
-            parallel_contact_prepare=True,
-            contact_chunk_size=0,
             mass_splitting=True,
             mass_splitting_color_group_size=self.color_group_size,
             mass_splitting_batch_size=2,
@@ -250,8 +245,6 @@ class Example(ColibriChecks):
             substeps=args.substeps,
             solver_iterations=args.iterations,
             velocity_relaxation="final_substep",
-            prepare_refresh_stride=1,
-            sor_boost=1.0,
         )
         self.contacts = self.collision_pipeline.contacts()
         self.viewer.set_model(self.model)

@@ -286,7 +286,6 @@ class Example:
 
         self.solver = SolverPhoenX(
             self.model,
-            step_layout="single_world",
             substeps=args.substeps,
             solver_iterations=args.iterations,
             tracking_volumes=list(volume_shapes),

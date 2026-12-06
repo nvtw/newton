@@ -269,8 +269,6 @@ class Example:
                 self.model,
                 collision_pipeline=self.collision_pipeline,
                 substeps=self.sim_substeps,
-                solver_iterations=8,
-                velocity_iterations=1,
             )
         elif self.solver_type == "mujoco":
             self.solver = newton.solvers.SolverMuJoCo(

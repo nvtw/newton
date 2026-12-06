@@ -205,7 +205,6 @@ class Example:
                 self.model,
                 substeps=self.sim_substeps,
                 solver_iterations=10,
-                velocity_iterations=1,
             )
         elif self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(

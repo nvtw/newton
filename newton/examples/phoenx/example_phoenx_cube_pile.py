@@ -139,7 +139,6 @@ class Example:
         self.body_start = self.model._dynamic_capacity.body_start
         self.solver = SolverPhoenX(
             self.model,
-            step_layout="single_world",
             substeps=args.substeps,
             solver_iterations=args.iterations,
         )

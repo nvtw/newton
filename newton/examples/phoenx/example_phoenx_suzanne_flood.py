@@ -347,12 +347,10 @@ class Example:
         self.solver = SolverPhoenX(
             self.model,
             collision_pipeline=self.pipeline,
-            step_layout="single_world",
             substeps=args.substeps,
             solver_iterations=args.iterations,
             sleeping_velocity_threshold=args.sleep_threshold,
             sleeping_granularity=args.sleep_granularity,
-            velocity_iterations=1,
             mass_splitting=args.colors > 0,
             mass_splitting_overflow_only=args.colors > 0,
             max_colored_partitions=max(args.colors, 1),

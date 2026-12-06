@@ -380,7 +380,6 @@ class Example:
             step_layout="single_world",
             substeps=args.substeps,
             solver_iterations=args.iterations,
-            velocity_iterations=1,
             direct_joint_projection_passes=1,
             parallel_contact_prepare=False,
             enable_body_pair_grouping=True,

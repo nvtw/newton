@@ -174,12 +174,9 @@ class Example:
         self.solver = SolverPhoenX(
             self.model,
             collision_pipeline=self.pipeline,
-            step_layout="single_world",
             joint_mode="maximal_pgs",
-            direct_joint_mask=np.zeros(self.model.joint_count, dtype=bool),
             substeps=1,
             solver_iterations=args.iterations,
-            velocity_iterations=1,
             temporal_iterations=True,
             contact_hertz=80,
             enable_body_pair_grouping=True,

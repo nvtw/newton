@@ -81,9 +81,6 @@ class Example:
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
                 substeps=self.sim_substeps,
-                solver_iterations=8,
-                velocity_iterations=1,
-                prepare_refresh_stride="auto",
             )
         else:
             self.outer_substeps = self.sim_substeps

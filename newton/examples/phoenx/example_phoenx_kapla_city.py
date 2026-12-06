@@ -554,7 +554,6 @@ class Example:
         self.solver = SolverPhoenX(
             self.model,
             collision_pipeline=self.pipeline,
-            step_layout="single_world",
             substeps=8,
             solver_iterations=10,
             sleeping_velocity_threshold=0.025,

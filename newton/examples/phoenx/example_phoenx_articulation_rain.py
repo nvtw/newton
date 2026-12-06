@@ -216,7 +216,6 @@ class Example:
         self.solver = SolverPhoenX(
             self.model,
             joint_mode="maximal_pgs",
-            step_layout="single_world",
             substeps=args.substeps,
             solver_iterations=args.iterations,
         )

@@ -178,8 +178,6 @@ class Example:
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
                 substeps=self.sim_substeps,
-                solver_iterations=8,
-                velocity_iterations=1,
                 joint_mode="reduced" if PHOENX_USE_REDUCED_COORDINATES else "maximal_direct",
             )
             self.collision_pipeline = newton.CollisionPipeline(self.model, contact_matching="sticky")

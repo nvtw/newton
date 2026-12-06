@@ -273,7 +273,6 @@ class Example:
         self.solver = SolverPhoenX(
             self.model,
             collision_pipeline=self.pipeline,
-            step_layout="single_world",
             substeps=args.substeps,
             solver_iterations=args.iterations,
         )

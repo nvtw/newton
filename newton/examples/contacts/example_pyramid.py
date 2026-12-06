@@ -163,9 +163,7 @@ class Example:
             self.contacts = self.collision_pipeline.contacts()
 
         if self.solver_type == "phoenx":
-            self.solver = newton.solvers.SolverPhoenX(
-                self.model, substeps=4, solver_iterations=8, velocity_iterations=1
-            )
+            self.solver = newton.solvers.SolverPhoenX(self.model, substeps=4)
         elif self.solver_type == "mujoco":
             self.solver = newton.solvers.SolverMuJoCo(self.model)
         elif self.solver_type == "xpbd":
