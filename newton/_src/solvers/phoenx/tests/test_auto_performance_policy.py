@@ -207,6 +207,28 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
         unbounded = SimpleNamespace(shape_contact_pair_count=5000)
         self.assertEqual(_estimate_contact_column_max_phoenx(unbounded, 3000), 3000)
 
+    def test_runtime_shapes_get_a_neighbor_budget(self):
+        """Reserved runtime shapes size the default pipeline like one dense world.
+
+        No pair list knows them, so the broad phase budgets 32 candidates per shape (a
+        24k-monkey pile needs 25, Newton's runtime default is 16), contacts cover 10 pairs of
+        10 contacts per runtime shape, and the columns cover every candidate pair.
+        """
+        if not wp.is_cuda_available():
+            self.skipTest("the solver's pipeline is sized for CUDA")
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        hull = newton.Mesh.create_box(0.1, duplicate_vertices=False)
+        prototype = builder.add_shape_convex_hull(-1, xform=wp.transform((5.0, 0.0, 0.0)), mesh=hull)
+        builder.reserve_dynamic_capacity(bodies=400, shapes=400, prototype_shapes=[prototype])
+        model = builder.finalize(device="cuda:0")
+        solver = newton.solvers.SolverPhoenX(model)
+        pipeline = model._collision_pipeline
+        self.assertEqual(pipeline.broad_phase_mode, "sap")
+        self.assertEqual(pipeline.shape_pairs_max, 32 * model.shape_count)
+        self.assertGreaterEqual(pipeline.rigid_contact_max, 100 * 400)
+        self.assertEqual(solver.world.max_contact_columns, pipeline.shape_pairs_max)
+
     def test_combined_projection_requires_velocity_invariant_prepare(self) -> None:
         """Combine direct projection only when row preparation ignores velocity."""
         self.assertTrue(_can_combine_direct_prepare_projection(False, "point", "maximal"))

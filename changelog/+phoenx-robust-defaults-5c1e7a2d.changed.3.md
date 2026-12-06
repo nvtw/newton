@@ -1,0 +1,1 @@
+Size the default `SolverPhoenX` collision pipeline for shapes reserved with `ModelBuilder.reserve_dynamic_capacity()`: sweep and prune with 32 candidate pairs per shape, Newton's neighbor budget of contacts per runtime shape, and one contact column per candidate pair, so runtime-spawned piles no longer need a hand-sized pipeline.

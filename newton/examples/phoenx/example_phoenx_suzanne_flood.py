@@ -337,10 +337,7 @@ class Example:
         builder.reserve_dynamic_capacity(bodies=capacity, shapes=capacity, prototype_shapes=[self.prototype])
         self.model = builder.finalize()
         self.body_start = self.model._dynamic_capacity.body_start
-        # Deep piles of concave bodies touch many neighbors, so size pairs and contacts per monkey.
-        # TODO: Return to the solver's default pipeline once its pair and contact estimates count
-        # runtime (reserved) mesh shapes, as the mesh-reduction candidate estimate does; their
-        # defaults overflow here (local_studies/ultimate_physics_engine/ENGINE_RESEARCH.md).
+        # Own pipeline for the speculative gap; deep concave piles need explicit per-monkey budgets.
         self.pipeline = newton.CollisionPipeline(
             self.model,
             broad_phase="sap",

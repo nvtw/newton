@@ -222,8 +222,9 @@ _COMBINE_MODES = {
     "max": CombineMode.MAX,
 }
 
-# Contact pairs budgeted per reserved runtime shape (a few simultaneous neighbors).
-_DYNAMIC_SHAPE_PAIR_BUDGET = 8
+# Contact pairs budgeted per reserved runtime shape: Newton's neighbor budget per shape,
+# halved because a pair has two shapes (a 24k-monkey pile peaks at 73 contacts per monkey).
+_DYNAMIC_SHAPE_PAIR_BUDGET = _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE // 2
 
 
 def _shape_pair_estimate(model: Model) -> int:
@@ -266,14 +267,14 @@ def _estimate_rigid_contact_max_phoenx(model: Model) -> int | None:
 
 
 def _estimate_contact_column_max_phoenx(model: Model, rigid_contact_max: int) -> int:
-    """Bound shape-pair contact columns independently from contact points."""
-    pair_count = _shape_pair_estimate(model)
-    # A column needs a candidate pair of the broad phase, whose buffer one large world sizes
-    # by neighbors instead of by all pairs.
+    """Bound shape-pair contact columns independently from contact points.
+
+    A column needs a candidate pair of the broad phase, and the narrow phase reads no more
+    candidates than the broad phase's buffer holds, so columns sized by that buffer cannot
+    overflow. One large world sizes the buffer by neighbors instead of by all pairs.
+    """
     pipeline = getattr(model, "_collision_pipeline", None)
-    candidate_pairs = int(getattr(pipeline, "shape_pairs_max", 0) or 0)
-    if candidate_pairs > 0:
-        pair_count = min(pair_count, candidate_pairs) if pair_count > 0 else candidate_pairs
+    pair_count = int(getattr(pipeline, "shape_pairs_max", 0) or 0) or _shape_pair_estimate(model)
     if pair_count <= 0:
         return int(rigid_contact_max)
     return min(int(rigid_contact_max), max(1000, pair_count))
@@ -1318,9 +1319,10 @@ class SolverPhoenX(SolverBase):
                         phoenx_sleeping_filter,
                         PhoenXSleepingFilterData,
                     )
-                if shape_pairs_are_dense(model):
-                    # One large world: sweep and prune instead of testing every listed pair,
-                    # and size the candidate buffer by neighbors instead of by all pairs.
+                runtime_shapes = getattr(model, "_dynamic_capacity", None)
+                if shape_pairs_are_dense(model) or (runtime_shapes is not None and runtime_shapes.shape_count):
+                    # One large world, or shapes added at runtime that no pair list knows:
+                    # sweep and prune, with a candidate buffer sized by neighbors per shape.
                     cp_kwargs["broad_phase"] = "sap"
                     cp_kwargs["shape_pairs_max"] = max(4096, _DENSE_WORLD_PAIRS_PER_SHAPE * int(model.shape_count))
                 model._collision_pipeline = newton.CollisionPipeline(model, **cp_kwargs)
