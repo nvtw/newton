@@ -116,7 +116,7 @@ class Example:
         pyramid_size = args.pyramid_size
 
         builder = newton.ModelBuilder()
-        builder.add_shape_plane(-1, wp.transform_identity(), width=0.0, length=0.0)
+        builder.add_shape_plane(xform=wp.transform_identity(), width=0.0, length=0.0)
 
         box_count = 0
         top_body_indices = []
@@ -207,7 +207,9 @@ class Example:
 
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
 
-        self.top_initial_positions = self.state_0.body_q.numpy()[:, :3].copy()
+        # Rows start CUBE_SPACING apart; settling closes the gap below every level.
+        self.top_rest_positions = self.state_0.body_q.numpy()[:, :3].copy()
+        self.top_rest_positions[:, 2] -= (pyramid_size - 1) * (CUBE_SPACING - 2.0 * CUBE_HALF)
 
         self.contacts = self.collision_pipeline.contacts()
 
@@ -253,20 +255,19 @@ class Example:
         self.viewer.end_frame()
 
     def test_final(self):
-        """Verify pyramid top cubes remain near their initial positions.
+        """Verify pyramid top cubes rest where the settled stack puts them.
 
         In test mode the wrecking ball is omitted so the pyramids should
         settle under gravity without toppling.  Each top cube must stay
-        within ``max_displacement`` of its initial position.
+        within ``max_displacement`` of its rest position, which lies below
+        the initial one by the gaps between the rows.
         """
         body_q = self.state_0.body_q.numpy()
-        max_displacement = 0.5  # [m]
+        max_displacement = 0.1  # [m]
         for idx in self.top_body_indices:
-            current_pos = body_q[idx, :3]
-            initial_pos = self.top_initial_positions[idx]
-            displacement = np.linalg.norm(current_pos - initial_pos)
+            displacement = np.linalg.norm(body_q[idx, :3] - self.top_rest_positions[idx])
             assert displacement < max_displacement, (
-                f"Top cube body {idx}: displaced {displacement:.4f} m (max allowed {max_displacement:.4f} m)"
+                f"Top cube body {idx}: {displacement:.4f} m from rest (max allowed {max_displacement:.4f} m)"
             )
 
     @staticmethod

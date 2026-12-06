@@ -31,7 +31,7 @@ class TestFluidObstacles(unittest.TestCase):
             lambda b: b.add_shape_cylinder(-1, xform=xform, radius=0.18, half_height=0.2),
             lambda b: b.add_shape_cone(-1, xform=xform, radius=0.2, half_height=0.2),
             lambda b: b.add_shape_ellipsoid(-1, xform=xform, rx=0.2, ry=0.16, rz=0.12),
-            lambda b: b.add_shape_plane(-1, xform=xform, width=0.4, length=0.4),
+            lambda b: b.add_shape_plane(body=-1, xform=xform, width=0.4, length=0.4),
         )
         for add_shape in shapes:
             with self.subTest(add_shape=add_shape):

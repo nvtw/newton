@@ -148,7 +148,7 @@ def _add_sphere_on_ground(
     """Add a ground plane at z=0 plus a single dynamic sphere whose
     COM is placed at ``z0 = radius`` by default (just touching the
     plane, zero gap). Returns the sphere's body index."""
-    mb.add_shape_plane(-1, xform=wp.transform_identity(), width=0.0, length=0.0)
+    mb.add_shape_plane(body=-1, xform=wp.transform_identity(), width=0.0, length=0.0)
     if z0 is None:
         z0 = radius
     i_sphere = 0.4 * mass * radius * radius
@@ -180,7 +180,7 @@ def _add_box_on_ground(mb: newton.ModelBuilder, half_extent: float, mass: float)
             (0.0, 0.0, inertia),
         ),
     )
-    mb.add_shape_plane(-1, xform=wp.transform_identity(), width=0.0, length=0.0)
+    mb.add_shape_plane(body=-1, xform=wp.transform_identity(), width=0.0, length=0.0)
     mb.add_shape_box(
         body,
         hx=half_extent,
