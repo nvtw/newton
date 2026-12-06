@@ -4407,6 +4407,7 @@ class PhoenXWorld:
             active_constraint_base=self._contact_offset,
             shape_no_response=self.shape_no_response,
             chunk_size=self.contact_chunk_size,
+            world_overflow=self._contact_overflow,
         )
 
         # Compound grouping: views point at PhoenX's sorted scratch.

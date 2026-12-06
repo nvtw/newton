@@ -191,9 +191,9 @@ class Contacts:
             self.contact_counters = wp.zeros(5, dtype=wp.int32)
             # Sliced view for the rigid counter (no additional allocation)
             self.rigid_contact_count = self.contact_counters[0:1]
-            # Nonzero when the collision pass that filled this buffer dropped contact candidates
-            # inside global contact reduction (reducer buffer or hashtable full). Owned by this
-            # contact stream rather than aliased to a pipeline's reusable reducer counters.
+            # Nonzero when the collision pass that filled this buffer dropped shape pairs or contact
+            # candidates to a full buffer (with verify_buffers) or inside contact reduction. Owned by
+            # this contact stream rather than aliased to a pipeline's reusable counters.
             self._reduction_overflow = self.contact_counters[2:3]
             # Coupling packs stored rows and loses the source count's overflow sentinel.
             # Preserve that loss so force consumers keep the source's overflow policy.

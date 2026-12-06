@@ -579,6 +579,13 @@ def _mark_valid_shape_pair_runs_kernel(
     pair_boundary[contact] = wp.int32(shape_filter_id[shape_a] != shape_filter_id[shape_b])
 
 
+@wp.func
+def _latch_column_overflow(world_overflow: wp.array[wp.bool]):
+    """Flag every world: the worlds of the pairs left without a column are not tracked."""
+    for world in range(world_overflow.shape[0]):
+        world_overflow[world] = True
+
+
 @wp.kernel(enable_backward=False, grid_stride=False)
 def _materialize_valid_shape_pair_runs_kernel(
     rigid_contact_count: wp.array[wp.int32],
@@ -599,6 +606,7 @@ def _materialize_valid_shape_pair_runs_kernel(
     num_pairs: wp.array[wp.int32],
     num_contact_columns: wp.array[wp.int32],
     num_active_constraints: wp.array[wp.int32],
+    world_overflow: wp.array[wp.bool],
 ):
     """Materialize compact run metadata directly from the valid-boundary scan.
 
@@ -610,7 +618,10 @@ def _materialize_valid_shape_pair_runs_kernel(
     if first == wp.int32(0):
         columns = wp.int32(0)
         if count > wp.int32(0):
-            columns = wp.min(pair_id[count - wp.int32(1)], max_columns)
+            columns = pair_id[count - wp.int32(1)]
+            if columns > max_columns:
+                columns = max_columns
+                _latch_column_overflow(world_overflow)
         num_pairs[0] = columns
         num_contact_columns[0] = columns
         num_active_constraints[0] = cid_base + columns
@@ -763,6 +774,7 @@ def _pair_source_idx_kernel(
     pair_source_idx: wp.array[wp.int32],
     num_contact_columns: wp.array[wp.int32],
     num_active_constraints: wp.array[wp.int32],
+    world_overflow: wp.array[wp.bool],
 ):
     """Publish counts and map each output column to its pair."""
     tid = wp.tid()
@@ -773,6 +785,7 @@ def _pair_source_idx_kernel(
             total = pair_col_offset[n - 1] + pair_columns[n - 1]
             if total > max_columns:
                 total = max_columns
+                _latch_column_overflow(world_overflow)
             if total < wp.int32(0):
                 total = wp.int32(0)
         num_contact_columns[0] = total
@@ -1111,6 +1124,7 @@ def ingest_contacts(
     active_constraint_base: int = 0,
     shape_no_response: wp.array[wp.int32] | None = None,
     chunk_size: int = 0,
+    world_overflow: wp.array[wp.bool] | None = None,
 ) -> None:
     """Materialise contact columns for one step.
 
@@ -1154,6 +1168,9 @@ def ingest_contacts(
             at most this many contacts, in point order. ``max_contact_columns``
             must then cover one column per contact. The columns stamp
             ``cid_of_contact`` themselves.
+        world_overflow: Per-world capacity flags, set for every world when
+            the contact pairs need more than ``max_contact_columns`` columns
+            and the excess pairs get none.
     """
     rigid_contact_max = int(contacts.rigid_contact_max)
     if rigid_contact_max > scratch.rigid_contact_max:
@@ -1166,6 +1183,8 @@ def ingest_contacts(
     if num_active_constraints is None:
         num_active_constraints = scratch.num_contact_columns
         active_constraint_base = 0
+    if world_overflow is None:
+        world_overflow = wp.zeros(0, dtype=wp.bool, device=device)
 
     if shape_material is None:
         shape_material = wp.array([-1], dtype=wp.int32, device=device)
@@ -1339,7 +1358,7 @@ def ingest_contacts(
                 int(max_contact_columns),
                 int(active_constraint_base),
             ],
-            outputs=[scratch.pair_source_idx, scratch.num_contact_columns, num_active_constraints],
+            outputs=[scratch.pair_source_idx, scratch.num_contact_columns, num_active_constraints, world_overflow],
             device=device,
         )
 
@@ -1383,6 +1402,7 @@ def ingest_contacts(
                 scratch.num_pairs,
                 scratch.num_contact_columns,
                 num_active_constraints,
+                world_overflow,
             ],
             device=device,
         )

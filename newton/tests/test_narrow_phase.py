@@ -111,18 +111,22 @@ class TestNarrowPhaseBufferWarnings(unittest.TestCase):
                 # The verifier only reads active_slots[capacity]. A broadcast view
                 # exercises realistic capacities without allocating a large table.
                 active_slots = wp.array(ptr=counter.ptr, dtype=int, shape=(capacity + 1,), strides=(0,), device=device)
+                dropped = wp.zeros(1, dtype=int, device=device)
                 capture = StdOutCapture()
                 capture.begin()
                 try:
                     wp.launch(
                         verify_narrow_phase_buffers,
                         dim=1,
-                        inputs=[zero, 0] * 11 + [0, zero, 0] + [active_slots, capacity, zero, zero, 80],
+                        inputs=[zero, 0] * 11 + [0, zero, 0] + [active_slots, capacity, zero, zero, 80, zero],
+                        outputs=[dropped],
                         device=device,
                     )
                 finally:
                     output = capture.end()
                 self.assertEqual("Contact reduction hashtable fill ratio" in output, expected_warning, output)
+                # A filling table drops nothing.
+                self.assertEqual(int(dropped.numpy()[0]), 0)
 
     @unittest.skipIf(sys.platform == "win32", "Warp CPU printf capture is unreliable on Windows")
     def test_reduction_buffer_overflow_warning(self):
@@ -133,18 +137,21 @@ class TestNarrowPhaseBufferWarnings(unittest.TestCase):
         for overflows, expected_warning in ((0, False), (3, True)):
             with self.subTest(overflows=overflows):
                 buffer_overflows = wp.array([overflows], dtype=int, device=device)
+                dropped = wp.zeros(1, dtype=int, device=device)
                 capture = StdOutCapture()
                 capture.begin()
                 try:
                     wp.launch(
                         verify_narrow_phase_buffers,
                         dim=1,
-                        inputs=[zero, 0] * 11 + [0, zero, 0] + [active_slots, 100, zero, buffer_overflows, 80],
+                        inputs=[zero, 0] * 11 + [0, zero, 0] + [active_slots, 100, zero, buffer_overflows, 80, zero],
+                        outputs=[dropped],
                         device=device,
                     )
                 finally:
                     output = capture.end()
                 self.assertEqual("contact reduction buffer overflowed" in output, expected_warning, output)
+                self.assertEqual(int(dropped.numpy()[0]), int(expected_warning))
                 if expected_warning:
                     self.assertIn("3 contact candidates", output)
 
@@ -156,17 +163,20 @@ class TestNarrowPhaseBufferWarnings(unittest.TestCase):
         count = wp.array([5884], dtype=int, device=device)
         for neighbors in (0, 20):
             with self.subTest(neighbors=neighbors):
+                dropped = wp.zeros(1, dtype=int, device=device)
                 capture = StdOutCapture()
                 capture.begin()
                 try:
                     wp.launch(
                         verify_narrow_phase_buffers,
                         dim=1,
-                        inputs=[zero, 0] * 10 + [count, 4950, neighbors] + [zero, 0, zero, 0, zero, zero, 80],
+                        inputs=[zero, 0] * 10 + [count, 4950, neighbors] + [zero, 0, zero, 0, zero, zero, 80, zero],
+                        outputs=[dropped],
                         device=device,
                     )
                 finally:
                     output = capture.end()
+                self.assertEqual(int(dropped.numpy()[0]), 1)
                 self.assertIn("rigid contact buffer overflowed (5884 > 4950)", output)
                 self.assertIn("nondeterministic", output)
                 self.assertIn("rigid_contact_max", output)

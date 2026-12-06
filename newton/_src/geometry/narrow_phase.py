@@ -2751,14 +2751,19 @@ def verify_narrow_phase_buffers(
     reduction_ht_insert_failures: wp.array[int],
     reduction_buffer_overflows: wp.array[int],
     reduction_ht_warn_load_percent: int,
+    hydroelastic_overflow: wp.array[int],
+    buffer_overflow: wp.array[int],
 ):
     """Report each overflowed collision buffer, its consequence and the setting that raises it.
 
     A buffer past capacity drops whichever items arrive last, so the run loses
     contacts and becomes nondeterministic. Each line suggests the observed
-    count plus a quarter as the new capacity.
+    count plus a quarter as the new capacity. ``buffer_overflow`` is set to 1
+    when this pass dropped anything, including ``hydroelastic_overflow``, else 0.
     """
+    dropped = hydroelastic_overflow[0] != 0
     if broad_phase_count[0] > max_broad_phase:
+        dropped = True
         wp.printf(
             "Warning: broad-phase pair buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
             "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2767,6 +2772,7 @@ def verify_narrow_phase_buffers(
             _suggested_capacity(broad_phase_count[0]),
         )
     if max_split_query >= 0 and split_query_count[0] > max_split_query:
+        dropped = True
         wp.printf(
             "Warning: split GJK query buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
             "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2775,6 +2781,7 @@ def verify_narrow_phase_buffers(
             _suggested_capacity(split_query_count[0]),
         )
     if gjk_count[0] > max_gjk:
+        dropped = True
         wp.printf(
             "Warning: GJK candidate pair buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
             "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2787,6 +2794,7 @@ def verify_narrow_phase_buffers(
         if split_gjk_count.shape[0] > 1:
             split_count += split_gjk_count[1]
         if split_count > max_split_gjk:
+            dropped = True
             wp.printf(
                 "Warning: split GJK work buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
                 "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2795,6 +2803,7 @@ def verify_narrow_phase_buffers(
                 _suggested_capacity(split_count),
             )
     if max_split_manifold >= 0 and split_manifold_count[0] > max_split_manifold:
+        dropped = True
         wp.printf(
             "Warning: split manifold work buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
             "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2804,6 +2813,7 @@ def verify_narrow_phase_buffers(
         )
     if mesh_count:
         if mesh_count[0] > max_mesh:
+            dropped = True
             wp.printf(
                 "Warning: mesh-convex pair buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
                 "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2813,6 +2823,7 @@ def verify_narrow_phase_buffers(
             )
     if triangle_count:
         if triangle_count[0] > max_triangle:
+            dropped = True
             wp.printf(
                 "Warning: mesh triangle pair buffer overflowed (%d > %d); triangle pairs were dropped, so contacts "
                 "are missing and the run is nondeterministic. Raise CollisionPipeline(max_triangle_pairs=) to "
@@ -2823,6 +2834,7 @@ def verify_narrow_phase_buffers(
             )
     if mesh_plane_count:
         if mesh_plane_count[0] > max_mesh_plane:
+            dropped = True
             wp.printf(
                 "Warning: mesh-plane pair buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
                 "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2832,6 +2844,7 @@ def verify_narrow_phase_buffers(
             )
     if mesh_mesh_count:
         if mesh_mesh_count[0] > max_mesh_mesh:
+            dropped = True
             wp.printf(
                 "Warning: mesh-mesh pair buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
                 "missing and the run is nondeterministic. Raise CollisionPipeline(shape_pairs_max=) to about %d.\n",
@@ -2841,6 +2854,7 @@ def verify_narrow_phase_buffers(
             )
     if sdf_sdf_count:
         if sdf_sdf_count[0] > max_sdf_sdf:
+            dropped = True
             wp.printf(
                 "Warning: hydroelastic pair buffer overflowed (%d > %d); shape pairs were dropped, so contacts are "
                 "missing and the run is nondeterministic. The buffer holds the model's hydroelastic shape pairs.\n",
@@ -2848,6 +2862,7 @@ def verify_narrow_phase_buffers(
                 max_sdf_sdf,
             )
     if contact_count[0] > max_contacts:
+        dropped = True
         if estimated_neighbors > 0:
             wp.printf(
                 "Warning: rigid contact buffer overflowed (%d > %d); contacts were dropped, so bodies can lose "
@@ -2870,6 +2885,7 @@ def verify_narrow_phase_buffers(
             )
     if max_reducer > 0:
         if reducer_count[0] > max_reducer:
+            dropped = True
             wp.printf(
                 "Warning: SDF contact reducer buffer overflowed (%d > %d); edge tests were dropped, so contacts are "
                 "missing and the run is nondeterministic. Raise CollisionPipeline(max_triangle_pairs=) to about "
@@ -2892,6 +2908,7 @@ def verify_narrow_phase_buffers(
                 reduction_ht_capacity,
             )
         if reduction_ht_insert_failures[0] > 0:
+            dropped = True
             wp.printf(
                 "Warning: contact reduction hashtable insert failures %d; contact candidates were dropped, so the "
                 "run is nondeterministic. Raise CollisionPipeline(contact_reduction_hashtable_size_factor=) or "
@@ -2899,11 +2916,16 @@ def verify_narrow_phase_buffers(
                 reduction_ht_insert_failures[0],
             )
         if reduction_buffer_overflows[0] > 0:
+            dropped = True
             wp.printf(
                 "Warning: contact reduction buffer overflowed; %d contact candidates were dropped, so the run is "
                 "nondeterministic. Raise CollisionPipeline(max_triangle_pairs=).\n",
                 reduction_buffer_overflows[0],
             )
+    flag = int(0)
+    if dropped:
+        flag = 1
+    buffer_overflow[0] = flag
 
 
 def _with_counter_reset(launch):
@@ -3110,6 +3132,9 @@ class NarrowPhase:
         self.deterministic = resolve_deterministic_mode(deterministic, "NarrowPhase")
         deterministic = self.deterministic != wp.DeterministicMode.NOT_GUARANTEED
         self.verify_buffers = verify_buffers
+        #: 1 when the last verified pass dropped pairs or contacts to a full buffer, else 0.
+        self.buffer_overflow = wp.zeros(1, dtype=int, device=device)
+        self._no_buffer_overflow = wp.zeros(1, dtype=int, device=device)
         #: Neighbors per shape that an automatic rigid-contact capacity budgets, or 0 for an
         #: explicit capacity; the overflow warning explains the estimate with it.
         self.contact_max_estimated_neighbors = 0
@@ -4882,7 +4907,11 @@ class NarrowPhase:
                     reduction_ht_insert_failures,
                     reduction_buffer_overflows,
                     HASHTABLE_WARN_LOAD_PERCENT,
+                    self.hydroelastic_sdf.buffer_overflow
+                    if self.hydroelastic_sdf is not None
+                    else self._no_buffer_overflow,
                 ],
+                outputs=[self.buffer_overflow],
                 device=device,
                 record_tape=False,
             )

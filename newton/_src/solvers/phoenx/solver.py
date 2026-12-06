@@ -2703,9 +2703,9 @@ class SolverPhoenX(SolverBase):
             world_count = int(self.model.world_count)
             names = ", ".join("global" if int(entry) == world_count else str(int(entry)) for entry in flagged[:16])
             raise RuntimeError(
-                f"SolverPhoenX lost contacts to the contact buffer capacity in worlds [{names}]. Discard the "
-                "output of the flagged steps and rebuild the collision pipeline and the solver with a larger "
-                "rigid_contact_max."
+                f"SolverPhoenX lost contacts to a collision buffer capacity in worlds [{names}]. Discard the "
+                "output of the flagged steps and rebuild the collision pipeline and the solver with the larger "
+                "capacity that the collision pass's warning names (rigid_contact_max, shape_pairs_max, ...)."
             )
 
     def reset(

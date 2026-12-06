@@ -4505,6 +4505,19 @@ class CollisionPipeline:
             wp.copy(self._unit_scale_sdf_rescaled_host, self._unit_scale_sdf_rescaled)
 
         # The reducers' counters are reused by the next pass, so latch losses on this contact stream.
+        if self.narrow_phase.verify_buffers:
+            # Pairs or contacts dropped to any full buffer of the pass, as its warnings report.
+            wp.launch(
+                _record_reduction_overflow,
+                dim=1,
+                inputs=[
+                    self.narrow_phase.buffer_overflow,
+                    self.narrow_phase.buffer_overflow,
+                    contacts._reduction_overflow,
+                ],
+                device=self.device,
+                record_tape=False,
+            )
         for reducer in (self.narrow_phase.global_contact_reducer, self.narrow_phase.group_contact_reducer):
             if reducer is not None:
                 wp.launch(

@@ -56,6 +56,22 @@ class TestCapacityFlags(unittest.TestCase):
         wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, True, True])
 
+    def test_broad_phase_overflow_latches(self):
+        """Flag every world when the broad phase drops a pair, not only when contacts overflow."""
+        model = _build_box_worlds(2)
+        # Two box-ground pairs against room for one.
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="sticky", shape_pairs_max=1)
+        solver = newton.solvers.SolverPhoenX(model, collision_pipeline=pipeline)
+        contacts = pipeline.contacts()
+        state = model.state()
+        control = model.control()
+        with wp.ScopedCapture() as capture:
+            pipeline.collide(state, contacts)
+            solver.step(state, state, control, contacts, 1.0 / 60.0)
+        wp.capture_launch(capture.graph)
+        self.assertLessEqual(int(contacts.rigid_contact_count.numpy()[0]), contacts.rigid_contact_max)
+        np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, True, True])
+
     def test_sufficient_capacity_stays_clear(self):
         """Leave the flags clear while every contact fits."""
         _model, solver, capture, _contacts = self._captured_step(rigid_contact_max=64)

@@ -778,6 +778,8 @@ class HydroelasticSDF:
 
         self._host_warning_poll_interval = 120
         self._launch_counter = 0
+        #: 1 when the last pass dropped hydroelastic pairs or contacts to a full buffer, else 0.
+        self.buffer_overflow = wp.zeros(1, dtype=int, device=self.device)
 
     def _prepare_shape_sdf_data(
         self, texture_sdf_data: wp.array[TextureSDFData], shape_sdf_index: wp.array[wp.int32]
@@ -1028,6 +1030,7 @@ class HydroelasticSDF:
                 writer_data.contact_max,
                 self.contact_reduction.reducer.ht_insert_failures,
             ],
+            outputs=[self.buffer_overflow],
             device=self.device,
             record_tape=False,
         )
@@ -2363,6 +2366,7 @@ def verify_collision_step(
     contact_count: wp.array[int],
     max_contact_count: int,
     ht_insert_failures: wp.array[int],
+    buffer_overflow: wp.array[int],
 ):
     # Checks if any buffer overflowed in any stage of the collision pipeline.
     has_overflow = False
@@ -2423,8 +2427,11 @@ def verify_collision_step(
         )
         has_overflow = True
 
+    flag = int(0)
     if has_overflow:
+        flag = 1
         wp.printf(
             "Warning: Hydroelastic buffers overflowed; some contacts may be dropped. "
             "Increase HydroelasticSDF.Config.buffer_fraction and/or per-stage buffer multipliers.\n",
         )
+    buffer_overflow[0] = flag
