@@ -3336,6 +3336,8 @@ class NarrowPhase:
         else:
             self.mesh_triangle_contacts_kernel = None
 
+        # Heightfield-only pipelines size mesh-mesh buffers too but never route through edge lists.
+        self._mesh_mesh_edge_mode_lists_enabled = False
         # Create mesh-specific kernels only when has_meshes=True
         if has_meshes:
             # Create mesh-plane kernel.
