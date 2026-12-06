@@ -11,7 +11,8 @@ monkey is the same concave triangle mesh (999 triangles, ears and open eye socke
 used for rendering and collision alike, and collides through a signed distance field baked
 once for all of them. The courtyard is one static triangle mesh with its own signed distance
 field. Bodies are created at runtime from device code, so the whole flood runs inside one
-CUDA graph. Contacts are solved with graph coloring and mass splitting, and each settled
+CUDA graph. Speculative contacts catch fast throws before they tunnel into the pile.
+Contacts are solved with graph coloring and mass splitting, and each settled
 monkey sleeps on its own while the rest of the pile still moves.
 
 The courtyard is the Crytek Sponza atrium when ``Sponza.gltf`` and ``Sponza.bin`` from the
@@ -55,6 +56,9 @@ SDF_RESOLUTION = 64
 SPOT_AREA = 0.25  # launch sphere area per spawn spot [m^2], about 0.5 m between spots
 LAUNCH_CLEARANCE = 0.8  # a spot spawns again once its last monkey is this far out [m]
 SPEED_MIN, SPEED_MAX = 8.0, 13.0  # throw speed [m/s]
+# Speculative contact reach [m]: a thrown monkey covers up to SPEED_MAX / 60 s = 0.22 m per frame,
+# so contacts are found before it can pass through a 2 cm gap into the pile.
+SPECULATIVE_GAP = 0.25
 ELEVATION_RANGE = (-25.0, 60.0)  # throw elevation [deg]
 GROUND_DEPTH = 1.0  # the ground plane lies this far below the courtyard floor [m]
 SPONZA_SCALE = 0.008  # node scale of the Khronos Sponza asset
@@ -341,6 +345,7 @@ class Example:
             self.model,
             broad_phase="sap",
             contact_matching="sticky",
+            speculative_contact_gap_max=SPECULATIVE_GAP,
             shape_pairs_max=args.pairs_per_body * capacity,
             rigid_contact_max=args.contacts_per_body * capacity,
         )
@@ -406,7 +411,7 @@ class Example:
             ],
         )
         wp.launch(_advance_frame_kernel, dim=1, inputs=[self.counters])
-        self.pipeline.collide(self.state_0, self.contacts)
+        self.pipeline.collide(self.state_0, self.contacts, dt=self.frame_dt)
         self.state_0.clear_forces()
         self.viewer.apply_forces(self.state_0)
         self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.frame_dt)
