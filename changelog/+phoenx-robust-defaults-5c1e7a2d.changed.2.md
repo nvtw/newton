@@ -1,0 +1,1 @@
+Change the `SolverPhoenX` default to `substeps=4`, so a 60 Hz `step()` integrates at 240 Hz and contacts and joints stay stiff without tuning. Pass `substeps=1` to keep the previous behavior when the caller already substeps outside the solver.

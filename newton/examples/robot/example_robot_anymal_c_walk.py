@@ -171,7 +171,6 @@ class Example:
             # for a PhysX-trained policy transfer.
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
-                substeps=4,
                 joint_mode="reduced" if PHOENX_USE_REDUCED_COORDINATES else "maximal_direct",
             )
         else:

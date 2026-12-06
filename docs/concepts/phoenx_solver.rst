@@ -547,11 +547,11 @@ Constructor reference
     SolverPhoenX(
         model,
         *,
-        substeps=1,
+        substeps=4,
         solver_iterations=8,
         velocity_iterations=1,
         default_friction=0.5,
-        step_layout="multi_world",
+        step_layout="auto",
         threads_per_world="auto",
     )
 
@@ -560,9 +560,10 @@ Constructor reference
     and body flags are copied at construction; joint and contact
     arrays are read every step.
 
-``substeps`` *(int, default 1)*
-    Internal substeps per :meth:`step` call. Set ``1`` and substep
-    externally if you prefer to re-ingest contacts every substep.
+``substeps`` *(int, default 4)*
+    Internal substeps per :meth:`step` call; the default integrates a
+    60 Hz step at 240 Hz. Set ``1`` and substep externally if you prefer
+    to re-ingest contacts every substep.
 
 ``solver_iterations`` *(int, default 8)*
     PGS sweeps per substep, **bias on**. Higher = better penetration
@@ -576,9 +577,11 @@ Constructor reference
 ``default_friction`` *(float, default 0.5)*
     Fallback μ when no per-shape material is registered.
 
-``step_layout`` *(str, default ``"multi_world"``)*
+``step_layout`` *(str, default ``"auto"``)*
     ``"multi_world"`` for many small worlds (one warp per world);
-    ``"single_world"`` for one or a few very large worlds.
+    ``"single_world"`` for one or a few very large worlds. ``"auto"``
+    selects ``"single_world"`` for one contact world from 64 bodies and
+    for options that only the single-world scheduler runs.
 
 ``threads_per_world`` *(int | str, default ``"auto"``)*
     Effective threads-per-world for the multi-world fast-tail

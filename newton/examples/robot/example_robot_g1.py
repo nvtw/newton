@@ -107,7 +107,6 @@ class Example:
             self.sim_dt = self.frame_dt
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
-                substeps=4,
                 solver_iterations=2,
                 velocity_iterations=2,
                 joint_mode="reduced" if self.phoenx_reduced_coordinates else "maximal_direct",

@@ -78,7 +78,6 @@ class Example:
         if self.solver_type == "phoenx":
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
-                substeps=4,
                 joint_mode="reduced" if PHOENX_USE_REDUCED_COORDINATES else "maximal_direct",
             )
         elif self.solver_type == "kamino":

@@ -6,7 +6,7 @@ Drives :class:`PhoenXWorld` from Newton's Model/State/Control/Contacts. Per step
 import (Newton -> PhoenX body fields + joint_f), direct-drive target binding,
 and export (PhoenX -> body_q / body_qd). Experimental maximal projectors also
 mirror drive controls into their private compatibility columns.
-PhoenX slot 0 is the static world anchor; pass ``substeps=1`` to substep outside.
+PhoenX slot 0 is the static world anchor.
 """
 
 from __future__ import annotations
@@ -545,7 +545,7 @@ class SolverPhoenX(SolverBase):
         model: Model,
         *,
         collision_pipeline: CollisionPipeline | None = None,
-        substeps: int = 1,
+        substeps: int = 4,
         solver_iterations: int = 8,
         solver_scheme: str = "soft",
         velocity_iterations: int = 1,
@@ -606,7 +606,9 @@ class SolverPhoenX(SolverBase):
             collision_pipeline: Optional preconfigured collision pipeline.
                 PhoenX reuses this pipeline and its contact-buffer sizing
                 instead of creating a default sticky pipeline.
-            substeps: PhoenX internal substeps per :meth:`step` call.
+            substeps: PhoenX internal substeps per :meth:`step` call. Defaults
+                to 4, which integrates a 60 Hz step at 240 Hz; contacts and joints
+                stiffen with the substep rate. Pass 1 when the caller already substeps.
             solver_iterations: PGS iterations per substep. Islands with a body
                 whose ``phoenx:solver_iterations`` attribute is larger run that
                 many instead (see :meth:`register_custom_attributes`).

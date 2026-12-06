@@ -460,7 +460,7 @@ class Example:
         self.collision_pipeline = newton.CollisionPipeline(self.model, **cp_kwargs)
 
         if solver_name == "phoenx":
-            self.solver = newton.solvers.SolverPhoenX(self.model, substeps=4)
+            self.solver = newton.solvers.SolverPhoenX(self.model)
         else:
             self.solver = newton.solvers.SolverMuJoCo(
                 self.model,

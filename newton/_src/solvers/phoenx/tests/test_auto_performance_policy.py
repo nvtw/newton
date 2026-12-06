@@ -163,7 +163,10 @@ class TestPhoenXAutoPerformancePolicy(unittest.TestCase):
                 body = builder.add_body(xform=wp.transform(wp.vec3(x, y, z), wp.quat_identity()))
                 builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
             model = builder.finalize(device="cuda:0")
-            solver = newton.solvers.SolverPhoenX(model, rigid_contact_max=capacity, enable_body_pair_grouping=True)
+            # One substep per frame: the falling boxes must still lose contacts after their peak.
+            solver = newton.solvers.SolverPhoenX(
+                model, substeps=1, rigid_contact_max=capacity, enable_body_pair_grouping=True
+            )
             self.assertIsNotNone(solver.world._ingest_scratch.body_pair_keys)
             pipeline = model._collision_pipeline
             contacts = pipeline.contacts()

@@ -206,7 +206,7 @@ class Example:
                 rigid_joint_angular_ke=1.0e6,
             )
         elif self.solver_type == "phoenx":
-            self.solver = newton.solvers.SolverPhoenX(self.model, substeps=4)
+            self.solver = newton.solvers.SolverPhoenX(self.model)
         elif self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model,

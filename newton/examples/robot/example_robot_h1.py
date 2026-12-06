@@ -104,7 +104,6 @@ class Example:
             # joint_target_ke=150.
             self.solver = newton.solvers.SolverPhoenX(
                 self.model,
-                substeps=4,
                 joint_mode="reduced" if PHOENX_USE_REDUCED_COORDINATES else "maximal_direct",
             )
         elif self.solver_type == "kamino":
