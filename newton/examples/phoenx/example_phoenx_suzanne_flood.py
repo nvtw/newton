@@ -5,7 +5,7 @@
 Command: python -m newton.examples phoenx_suzanne_flood
 
 A launcher in the middle of an open courtyard throws Suzanne monkeys in every direction at
-8 to 13 m/s, about 400 per simulated second, until 24,000 are alive. The monkeys bounce off
+8 to 13 m/s, about 850 per simulated second, until 24,000 are alive. The monkeys bounce off
 the arcades, pile up on the floor and the galleries, and land on the sloped roofs. Every
 monkey is the same concave triangle mesh (999 triangles, ears and open eye sockets included),
 used for rendering and collision alike, and collides through a signed distance field baked
@@ -53,8 +53,6 @@ SUZANNE_MASS = 2.0  # [kg]
 FRICTION = 0.5
 CONTACT_GAP = 0.02  # [m]
 SDF_RESOLUTION = 64
-SPOT_AREA = 0.25  # launch sphere area per spawn spot [m^2], about 0.5 m between spots
-LAUNCH_CLEARANCE = 0.8  # a spot spawns again once its last monkey is this far out [m]
 SPEED_MIN, SPEED_MAX = 8.0, 13.0  # throw speed [m/s]
 # Speculative contact reach [m]: a thrown monkey covers up to SPEED_MAX / 60 s = 0.22 m per frame,
 # so contacts are found before it can pass through a 2 cm gap into the pile.
@@ -242,12 +240,10 @@ def _occupied_spots_kernel(
 @wp.kernel
 def _spawn_kernel(
     dyn: phoenx.DynamicsData,
-    body_q: wp.array[wp.transform],
     origin: wp.vec3,
     radius: float,
     directions: wp.array[wp.vec3],
     occupied: wp.array[wp.int32],
-    spot_body: wp.array[wp.int32],
     budget: int,
     cap: int,
     prototype: int,
@@ -255,7 +251,7 @@ def _spawn_kernel(
     counters: wp.array[wp.int32],
     alive: wp.array[wp.int32],
 ):
-    """Throw up to ``budget`` monkeys from unoccupied spots whose last monkey has flown clear.
+    """Throw up to ``budget`` monkeys from spots no live monkey overlaps.
 
     ``counters`` holds ``[frame, spawned this frame, total spawned]``. One thread visits the
     spots in a fixed order: device-side :func:`phoenx.add_body` hands out rows in call order,
@@ -267,12 +263,7 @@ def _spawn_kernel(
         spot = (i + frame * 17) % n
         direction = directions[spot]
         start = origin + direction * radius
-        last = spot_body[spot]
-        clear = occupied[spot] == 0
-        if clear and last >= 0 and phoenx.is_body_active(dyn, last):
-            if wp.length(wp.transform_get_translation(body_q[last]) - start) < LAUNCH_CLEARANCE:
-                clear = False
-        if clear and counters[1] < budget and counters[2] < cap:
+        if occupied[spot] == 0 and counters[1] < budget and counters[2] < cap:
             counters[1] = counters[1] + 1
             counters[2] = counters[2] + 1
             rng = wp.rand_init(4321, frame * n + spot)
@@ -296,7 +287,6 @@ def _spawn_kernel(
                 shape.flags = int(newton.ShapeFlags.COLLIDE_SHAPES)
                 shape.prototype = prototype
                 phoenx.add_shape(dyn, body, shape)
-                spot_body[spot] = body
                 alive[0] = alive[0] + 1
 
 
@@ -385,21 +375,23 @@ class Example:
         self.control = self.model.control()
         self.contacts = self.pipeline.contacts()
 
-        # Spots sit on a sphere around the launcher whose elevation band leaves SPOT_AREA per spot.
-        self.spots = args.launch_spots
-        low, high = (math.sin(math.radians(e)) for e in ELEVATION_RANGE)
-        self.launch_radius = math.sqrt(self.spots * SPOT_AREA / (2.0 * math.pi * (high - low)))
-        self.directions = wp.array(launch_directions(self.spots), dtype=wp.vec3)
-        self.spot_body = wp.full(self.spots, -1, dtype=wp.int32)
-        self.occupied = wp.zeros(self.spots, dtype=wp.int32)
         # A monkey thrown from a spot overlaps a live one whose center is within two bounding radii.
         self.spawn_reach = 2.0 * float(np.linalg.norm(np.asarray(self.monkey.vertices), axis=1).max())
+        # Spots sit on a sphere around the launcher, at least spawn_reach apart so monkeys thrown
+        # in the same frame never overlap; a spot is reused once no live monkey overlaps it.
+        self.spots = args.launch_spots
+        directions = launch_directions(self.spots)
+        spacing = np.linalg.norm(directions[:, None] - directions[None], axis=-1)
+        np.fill_diagonal(spacing, np.inf)
+        self.launch_radius = self.spawn_reach / float(spacing.min())
+        self.directions = wp.array(directions, dtype=wp.vec3)
+        self.occupied = wp.zeros(self.spots, dtype=wp.int32)
         self.counters = wp.zeros(3, dtype=wp.int32)
         self.alive = wp.zeros(1, dtype=wp.int32)
         self.xforms = wp.zeros(capacity, dtype=wp.transform)
         rng = np.random.default_rng(3)
         self.colors = wp.array(np.asarray(PALETTE)[rng.integers(0, len(PALETTE), capacity)], dtype=wp.vec3)
-        self.materials = wp.array(np.tile((0.15, 1.0, 0.0, 0.0), (capacity, 1)), dtype=wp.vec4)
+        self.materials = wp.array(np.tile((0.7, 0.0, 0.0, 0.0), (capacity, 1)), dtype=wp.vec4)
 
         viewer.set_model(self.model)
         if self.uses_sponza:
@@ -434,12 +426,10 @@ class Example:
             dim=1,
             inputs=[
                 self.dyn,
-                self.state_0.body_q,
                 self.origin,
                 self.launch_radius,
                 self.directions,
                 self.occupied,
-                self.spot_body,
                 self.budget,
                 self.cap,
                 self.prototype,
@@ -532,9 +522,9 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
-        parser.set_defaults(viewer="optix", optix_max_instances=32768)
+        parser.set_defaults(viewer="optix", optix_max_instances=65536)
         parser.add_argument("--max-bodies", type=int, default=24000, help="Monkeys thrown in total.")
-        parser.add_argument("--spawn-rate", type=float, default=400.0, help="Monkeys thrown per simulated second.")
+        parser.add_argument("--spawn-rate", type=float, default=850.0, help="Monkeys thrown per simulated second.")
         parser.add_argument("--substeps", type=int, default=4, help="Physics substeps per frame.")
         parser.add_argument("--iterations", type=int, default=4, help="Solver iterations per substep.")
         parser.add_argument(
