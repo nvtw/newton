@@ -27,6 +27,7 @@ from newton._src.geometry.contact_reduction import (
     compute_voxel_resolution_from_aabb,
     get_face_normal,
     get_slot,
+    refresh_voxel_resolution_kernel,
 )
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -80,6 +81,36 @@ def test_voxel_index_is_scale_independent(test, device):
     indices = wp.empty(5, dtype=int, device=device)
     wp.launch(_voxel_scale_kernel, dim=5, inputs=[indices], device=device)
     np.testing.assert_array_equal(indices.numpy(), [39] * 5)
+
+
+def test_device_voxel_resolution_matches_host(test, device):
+    """Fit the same grid on the device, as a runtime rescale needs, as finalize() fits on the host."""
+    rng = np.random.default_rng(7)
+    extents = np.concatenate(
+        (
+            np.exp(rng.uniform(-5.0, 5.0, (200, 3))),
+            [[1.0, 1.0, 1.0], [1.0, 2.0, 0.0], [1.0, 1e-20, 1e-20], [0.0, 0.0, 0.0], [1.8, 1.8, 0.04]],
+        )
+    ).astype(np.float32)
+    lower = (-0.5 * extents).astype(np.float32)
+    upper = (lower + extents).astype(np.float32)
+    resolution = wp.empty(len(extents), dtype=wp.vec3i, device=device)
+    wp.launch(
+        refresh_voxel_resolution_kernel,
+        dim=len(extents),
+        inputs=[
+            wp.array(np.arange(len(extents)), dtype=wp.int32, device=device),
+            wp.array(lower, dtype=wp.vec3, device=device),
+            wp.array(upper, dtype=wp.vec3, device=device),
+            resolution,
+        ],
+        device=device,
+    )
+    expected = [
+        compute_voxel_resolution_from_aabb(lo.astype(np.float64), hi.astype(np.float64))
+        for lo, hi in zip(lower, upper, strict=True)
+    ]
+    np.testing.assert_array_equal(resolution.numpy(), expected)
 
 
 # =============================================================================
@@ -249,6 +280,12 @@ for device in devices:
         TestContactReduction,
         "test_voxel_index_is_scale_independent",
         test_voxel_index_is_scale_independent,
+        devices=[device],
+    )
+    add_function_test(
+        TestContactReduction,
+        "test_device_voxel_resolution_matches_host",
+        test_device_voxel_resolution_matches_host,
         devices=[device],
     )
     add_function_test(

@@ -585,3 +585,53 @@ def compute_voxel_resolution_from_aabb(aabb_lower, aabb_upper, voxel_budget=NUM_
     while int(np.prod(resolution)) > voxel_budget:
         resolution[np.argmax(resolution)] -= 1
     return tuple(int(n) for n in resolution)
+
+
+@wp.func
+def voxel_resolution_from_aabb(aabb_lower: wp.vec3, aabb_upper: wp.vec3) -> wp.vec3i:
+    """Device version of :func:`compute_voxel_resolution_from_aabb`, in float64 to match it."""
+    budget = wp.static(NUM_VOXEL_DEPTH_SLOTS)
+    size = wp.vec3d(
+        wp.float64(aabb_upper[0]) - wp.float64(aabb_lower[0]),
+        wp.float64(aabb_upper[1]) - wp.float64(aabb_lower[1]),
+        wp.float64(aabb_upper[2]) - wp.float64(aabb_lower[2]),
+    )
+    largest = wp.max(size[0], wp.max(size[1], size[2]))
+    finite = wp.isfinite(size[0]) and wp.isfinite(size[1]) and wp.isfinite(size[2])
+    if not (largest > wp.float64(0.0)) or not finite:
+        return wp.vec3i(1, 1, 1)
+    log_sum = wp.float64(0.0)
+    active = 0
+    for i in range(3):
+        if size[i] > wp.float64(0.0):
+            log_sum += wp.log(size[i] / largest)
+            active += 1
+    edge = wp.exp((log_sum - wp.log(wp.float64(budget))) / wp.float64(active))
+    res = wp.vec3i(0, 0, 0)
+    for i in range(3):
+        # Clip before integer conversion; very slender shapes can request huge grids.
+        cells = wp.clamp(wp.rint(size[i] / largest / edge), wp.float64(1.0), wp.float64(budget))
+        res[i] = int(cells)
+    while res[0] * res[1] * res[2] > budget:
+        # Shrink the first largest axis, as np.argmax does.
+        if res[0] >= res[1] and res[0] >= res[2]:
+            res[0] -= 1
+        elif res[1] >= res[2]:
+            res[1] -= 1
+        else:
+            res[2] -= 1
+    return res
+
+
+@wp.kernel(enable_backward=False)
+def refresh_voxel_resolution_kernel(
+    shapes: wp.array[wp.int32],
+    shape_collision_aabb_lower: wp.array[wp.vec3],
+    shape_collision_aabb_upper: wp.array[wp.vec3],
+    shape_voxel_resolution: wp.array[wp.vec3i],
+):
+    """Recompute the voxel grids of ``shapes`` from their current local AABBs, after a runtime rescale."""
+    shape = shapes[wp.tid()]
+    shape_voxel_resolution[shape] = voxel_resolution_from_aabb(
+        shape_collision_aabb_lower[shape], shape_collision_aabb_upper[shape]
+    )

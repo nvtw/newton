@@ -29,7 +29,7 @@ from ..geometry.contact_data import (
     make_contact_sort_key_with_bits,
 )
 from ..geometry.contact_match import ContactMatcher
-from ..geometry.contact_reduction import MAX_CONTACTS_PER_PAIR, NUM_NORMAL_BINS
+from ..geometry.contact_reduction import MAX_CONTACTS_PER_PAIR, NUM_NORMAL_BINS, refresh_voxel_resolution_kernel
 from ..geometry.contact_reduction_body_pairs import (
     BodyPairReduction,
     build_group_reduction_config,
@@ -2485,6 +2485,8 @@ class CollisionPipeline:
         if extra_shape_count < 0:
             raise ValueError(f"extra_shape_count must be >= 0 (got {extra_shape_count})")
         self.extra_shape_count = int(extra_shape_count)
+        # Shapes whose voxel grids collide() refreshes from their local AABBs (dynamic_shape_scale only).
+        self._rescalable_voxel_shapes: wp.array[wp.int32] | None = None
         if requires_grad is None:
             requires_grad = model.requires_grad
 
@@ -3045,6 +3047,13 @@ class CollisionPipeline:
             # Virtual suffix shapes have no entries in model.shape_type: any of them may be a
             # box. The runtime filter reads the unified type array after binding.
             filter_split_gjk_box_pairs = split_gjk_mpr and box_candidate_count + self.extra_shape_count >= 2
+            # The voxel grids of rescalable shapes follow their current local AABBs, as in a rebuild.
+            shape_voxel_resolution = model._shape_voxel_resolution
+            if dynamic_shape_scale and model.shape_count:
+                rescalable = np.isin(model.shape_type.numpy(), (GeoType.MESH, GeoType.CONVEX_MESH, GeoType.HFIELD))
+                if np.any(rescalable):
+                    shape_voxel_resolution = wp.clone(shape_voxel_resolution)
+                    self._rescalable_voxel_shapes = wp.array(np.flatnonzero(rescalable), dtype=wp.int32, device=device)
             if filter_split_gjk_box_pairs and self.broad_phase_mode == "explicit" and self.extra_shape_count == 0:
                 filter_split_gjk_box_pairs = bool(
                     np.any(np.all(shape_types[explicit_pairs_host] == int(GeoType.BOX), axis=1))
@@ -3086,7 +3095,7 @@ class CollisionPipeline:
                 shape_aabb_lower=shape_aabb_lower,
                 shape_aabb_upper=shape_aabb_upper,
                 contact_writer_warp_func=contact_writer,
-                shape_voxel_resolution=model._shape_voxel_resolution,
+                shape_voxel_resolution=shape_voxel_resolution,
                 hydroelastic_sdf=hydroelastic_sdf,
                 has_meshes=has_meshes,
                 has_heightfields=has_heightfields,
@@ -4021,6 +4030,19 @@ class CollisionPipeline:
         check_unit_scale_sdf = self._shape_unit_scale_sdf.shape[0] > 0 and not wp.get_device(self.device).is_capturing
         if check_unit_scale_sdf and self._unit_scale_sdf_rescaled_host.numpy()[0]:
             raise RuntimeError("Rescaled a unit-scale texture SDF shape; set dynamic_shape_scale=True (slower).")
+        if self._rescalable_voxel_shapes is not None:
+            wp.launch(
+                refresh_voxel_resolution_kernel,
+                dim=self._rescalable_voxel_shapes.shape[0],
+                inputs=[
+                    self._rescalable_voxel_shapes,
+                    model.shape_collision_aabb_lower,
+                    model.shape_collision_aabb_upper,
+                    self.narrow_phase.shape_voxel_resolution,
+                ],
+                device=self.device,
+                record_tape=False,
+            )
 
         # Compute shape AABBs, zero counters, bump generation.
         # Fuses contacts.clear() + broad_phase_pair_count.zero_() + AABB update.
