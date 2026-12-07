@@ -17,7 +17,8 @@ monkey sleeps on its own while the rest of the pile still moves.
 
 The courtyard is the Crytek Sponza atrium when ``Sponza.gltf`` and ``Sponza.bin`` from the
 Khronos glTF-Sample-Assets repository (Cryengine Limited License, not distributed with
-Newton) are in ``newton.examples.get_local_asset_directory("sponza")``. Otherwise it is a
+Newton) are in ``newton.examples.get_local_asset_directory("sponza")``; with the
+repository's texture images next to them, the atrium is rendered textured. Otherwise it is a
 procedural courtyard with two arcade stories and sloped roofs. The Suzanne mesh
 (``assets/suzanne/suzanne.obj``) is decimated from the Suzanne model of the same
 repository, which is CC0-1.0.
@@ -76,7 +77,7 @@ def _load_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
 
 
 _GLTF_DTYPES = {5121: np.uint8, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
-_GLTF_WIDTH = {"SCALAR": 1, "VEC3": 3}
+_GLTF_WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3}
 
 
 def _gltf_accessor(doc: dict, buffers: list[bytes], index: int) -> np.ndarray:
@@ -138,6 +139,51 @@ def sponza_mesh() -> newton.Mesh | None:
     vertices, faces = _load_gltf_triangles(path)
     vertices = _y_up_to_z_up(vertices * SPONZA_SCALE)
     return newton.Mesh(vertices.astype(np.float32), faces.flatten(), compute_inertia=False, color=(0.72, 0.66, 0.55))
+
+
+def sponza_visual_meshes() -> list[newton.Mesh]:
+    """Sponza's render meshes, one per material with its base-color texture.
+
+    Empty when the texture images of the glTF-Sample-Assets Sponza are not installed next to
+    ``Sponza.gltf``; the collision mesh is then rendered instead.
+    """
+    path = Path(newton.examples.get_local_asset_directory("sponza")) / "Sponza.gltf"
+    if not path.exists():
+        return []
+    doc = json.loads(path.read_text())
+    buffers = [(path.parent / buffer["uri"]).read_bytes() for buffer in doc["buffers"]]
+    groups: dict[int, list[dict]] = {}
+    for mesh in doc["meshes"]:
+        for primitive in mesh["primitives"]:
+            if primitive.get("mode", 4) == 4 and "TEXCOORD_0" in primitive["attributes"]:
+                groups.setdefault(primitive.get("material", -1), []).append(primitive)
+    meshes = []
+    for material, primitives in groups.items():
+        pbr = doc["materials"][material].get("pbrMetallicRoughness", {}) if material >= 0 else {}
+        texture = pbr.get("baseColorTexture")
+        image = None
+        if texture is not None:
+            image = path.parent / doc["images"][doc["textures"][texture["index"]]["source"]]["uri"]
+            if not image.exists():
+                return []
+        vertices, faces, uvs, base = [], [], [], 0
+        for primitive in primitives:
+            points = _gltf_accessor(doc, buffers, primitive["attributes"]["POSITION"])
+            vertices.append(points)
+            uvs.append(_gltf_accessor(doc, buffers, primitive["attributes"]["TEXCOORD_0"]))
+            faces.append(_gltf_accessor(doc, buffers, primitive["indices"]).reshape(-1, 3).astype(np.int64) + base)
+            base += len(points)
+        meshes.append(
+            newton.Mesh(
+                _y_up_to_z_up(np.concatenate(vertices).astype(np.float64) * SPONZA_SCALE).astype(np.float32),
+                np.concatenate(faces).astype(np.int32).flatten(),
+                uvs=np.concatenate(uvs).astype(np.float32),
+                texture=None if image is None else str(image),
+                color=tuple(pbr.get("baseColorFactor", (1.0, 1.0, 1.0))[:3]),
+                compute_inertia=False,
+            )
+        )
+    return meshes
 
 
 def _box(center, half) -> tuple[np.ndarray, np.ndarray]:
@@ -343,11 +389,18 @@ class Example:
         # only dips to about half a voxel at a sheet. A contact margin above that depth gives every
         # sheet a solid skin, so monkeys pressed against a wall by the pile cannot squeeze through.
         environment_margin = 0.6 * args.environment_voxel
+        visuals = sponza_visual_meshes() if self.uses_sponza else []
         builder.add_shape_mesh(
             -1,
             mesh=environment,
-            cfg=newton.ModelBuilder.ShapeConfig(mu=FRICTION, gap=CONTACT_GAP, margin=environment_margin),
+            cfg=newton.ModelBuilder.ShapeConfig(
+                mu=FRICTION, gap=CONTACT_GAP, margin=environment_margin, is_visible=not visuals
+            ),
         )
+        # Textured render meshes, when installed, stand in for the collision mesh on screen.
+        visual_cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=False)
+        for visual in visuals:
+            builder.add_shape_mesh(-1, mesh=visual, cfg=visual_cfg)
 
         self.monkey = suzanne_mesh()
         # The prototype only lends its geometry and SDF to the runtime shapes.
