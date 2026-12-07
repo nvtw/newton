@@ -19,6 +19,7 @@ from ..geometry.sdf_texture import (
     texture_sample_sdf,
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
+    texture_sdf_is_far_field,
 )
 from ..geometry.types import GeoType
 from ..utils.heightfield import HeightfieldData, sample_sdf_grad_heightfield, sample_sdf_heightfield
@@ -2393,7 +2394,29 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
             # interpolant, so a resting contact's depth follows the pose instead of
             # stepping between those levels.
             dist_unscaled = texture_sample_sdf(texture_sdf, point_unscaled)
-            direction_unscaled = wp.static(sample_grad)(texture_sdf, point_unscaled)
+            direction_unscaled = wp.vec3(0.0)
+            far_hit = False
+            if (
+                dist_unscaled > 0.0
+                and mesh_id_sdf != wp.uint64(0)
+                and texture_sdf_is_far_field(texture_sdf, point_unscaled)
+            ):
+                # Outside the narrow band, which gap and speculative contacts can reach,
+                # the coarse background grid is off by millimetres and tens of degrees,
+                # so the witness comes from the mesh itself. The point is outside, and
+                # the coarse value errs by less than a coarse cell diagonal, which
+                # bounds the closest-point search.
+                coarse_diagonal = 2.0 * texture_sdf.voxel_radius * texture_sdf.subgrid_size_f
+                query = wp.mesh_query_point_no_sign(mesh_id_sdf, point_unscaled, dist_unscaled + coarse_diagonal)
+                if query.result:
+                    delta = point_unscaled - wp.mesh_eval_position(mesh_id_sdf, query.face, query.u, query.v)
+                    far_dist = wp.length(delta)
+                    if far_dist > 0.0:
+                        far_hit = True
+                        dist_unscaled = far_dist
+                        direction_unscaled = delta / far_dist
+            if not far_hit:
+                direction_unscaled = wp.static(sample_grad)(texture_sdf, point_unscaled)
         if wp.static(use_identity_sdf_scale):
             dist = dist_unscaled
             direction = direction_unscaled

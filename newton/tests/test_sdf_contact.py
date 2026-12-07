@@ -339,6 +339,57 @@ def test_mesh_sdf_normal_at_slab_midplane(test, device, *, reverse_winding=False
                         test.assertLess(float(face_error.min()), 2.0e-6)
 
 
+def test_mesh_sdf_contact_beyond_narrow_band(test, device):
+    """Report exact gaps and normals for contacts outside the texture SDF's narrow band."""
+    with wp.ScopedDevice(device):
+        half = 0.05
+        box = newton.Mesh.create_box(half, half, half, duplicate_vertices=False)
+        # The band and box stop 5 mm from the surface; the gap admits contacts 40 mm away.
+        box.build_sdf(target_voxel_size=0.005, narrow_band_range=(-0.005, 0.005), margin=0.005)
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(density=1000.0, margin=0.0, gap=0.05)
+        builder.add_shape_mesh(-1, mesh=box, cfg=cfg)
+        # Corner to corner, off the diagonal, where the far-field grid is least accurate.
+        offset = np.array([2.0 * half + 0.03, 2.0 * half + 0.02, 2.0 * half + 0.01])
+        body = builder.add_body(xform=wp.transform(wp.vec3(*offset), wp.quat_identity()))
+        builder.add_shape_mesh(body, mesh=box, cfg=cfg)
+        model = builder.finalize()
+        state = model.state()
+        centers = np.array([np.zeros(3), offset])
+
+        def box_distance(p, center):
+            q = np.abs(p - center) - half
+            return np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(axis=-1), 0.0)
+
+        def box_normal(p, center):
+            g = np.maximum(np.abs(p - center) - half, 0.0) * np.sign(p - center)
+            return g / np.linalg.norm(g, axis=-1, keepdims=True)
+
+        for reduce_contacts in (False, True):
+            with test.subTest(reduce_contacts=reduce_contacts):
+                pipeline = newton.CollisionPipeline(model, reduce_contacts=reduce_contacts)
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                test.assertGreater(count, 0)
+                shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+                normals = contacts.rigid_contact_normal.numpy()[:count].astype(np.float64)
+                # Both bodies are unrotated, so body-frame points are offsets from the centers.
+                w0 = contacts.rigid_contact_point0.numpy()[:count] + centers[shape0]
+                w1 = contacts.rigid_contact_point1.numpy()[:count] + centers[1 - shape0]
+                gaps = np.einsum("ij,ij->i", normals, w1 - w0)
+                # The sampled point lies on its own surface; the other witness is derived from it.
+                sampled1 = np.abs(box_distance(w1, centers[1 - shape0])) < np.abs(box_distance(w0, centers[shape0]))
+                exact_gaps = np.where(
+                    sampled1, box_distance(w1, centers[shape0]), box_distance(w0, centers[1 - shape0])
+                )
+                exact_normals = np.where(
+                    sampled1[:, None], box_normal(w1, centers[shape0]), -box_normal(w0, centers[1 - shape0])
+                )
+                np.testing.assert_allclose(gaps, exact_gaps, atol=1.0e-5)
+                np.testing.assert_allclose(normals, exact_normals, atol=1.0e-4)
+
+
 @wp.kernel(enable_backward=False)
 def _flat_witness(
     mesh: wp.uint64,
@@ -1420,6 +1471,12 @@ add_function_test(
     test_mesh_sdf_normal_at_slab_midplane,
     devices=get_cuda_test_devices(),
     reverse_winding=True,
+)
+add_function_test(
+    TestSDFContact,
+    "test_mesh_sdf_contact_beyond_narrow_band",
+    test_mesh_sdf_contact_beyond_narrow_band,
+    devices=get_cuda_test_devices(),
 )
 add_function_test(
     TestSDFContact,

@@ -853,6 +853,20 @@ def _texture_sdf_cell_radius(sdf: TextureSDFData, point: wp.vec3) -> float:
 
 
 @wp.func
+def texture_sdf_is_far_field(sdf: TextureSDFData, local_pos: wp.vec3) -> bool:
+    """Return whether ``local_pos`` lies outside the SDF's narrow band.
+
+    Outside the box or in a cell without subgrid data, the value comes from the
+    coarse background grid (or its clamped extrapolation), which can be off by
+    millimetres in value and tens of degrees in gradient.
+    """
+    if wp.min(local_pos - sdf.sdf_box_lower) < 0.0 or wp.min(sdf.sdf_box_upper - local_pos) < 0.0:
+        return True
+    f = wp.cw_mul(local_pos - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    return _locate_cell(sdf, f).start_slot == SLOT_EMPTY
+
+
+@wp.func
 def _locate_cell_pair(sdf: TextureSDFData, f0: wp.vec3, f1: wp.vec3) -> tuple[_CellLookup, _CellLookup]:
     """Resolve two cells while sharing a common subgrid-slot lookup."""
     loc0 = _locate_cell_coords(sdf, f0)
