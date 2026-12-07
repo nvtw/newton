@@ -9,9 +9,9 @@ outward and downward at up to 11 m/s, about 500 per simulated second. Throws tow
 wall are slower, so no monkey is hammered into it, and no throw rises above the launcher, so
 no monkey clears the roof; the monkeys bounce off the arcades and pile up on the floor and the
 galleries until the pile buries the launcher, at about 43,000 monkeys in Sponza. Every
-monkey is the same concave triangle mesh (999 triangles, ears and open eye sockets included),
-used for rendering and collision alike, and collides through a signed distance field baked
-once for all of them. The courtyard is one static triangle mesh with its own signed distance
+monkey is the same concave triangle mesh (ears and open eye sockets included), rendered with
+999 triangles and collided as a 499-triangle decimation within 4 mm of it (99th percentile)
+through a signed distance field baked once for all of them. The courtyard is one static triangle mesh with its own signed distance
 field. Bodies are created at runtime from device code, so the whole flood runs inside one
 CUDA graph. Speculative contacts catch fast throws before they tunnel into the pile.
 Contacts are solved with graph coloring and mass splitting, and each settled
@@ -21,9 +21,9 @@ The courtyard is the Crytek Sponza atrium when ``Sponza.gltf`` and ``Sponza.bin`
 Khronos glTF-Sample-Assets repository (Cryengine Limited License, not distributed with
 Newton) are in ``newton.examples.get_local_asset_directory("sponza")``; with the
 repository's texture images next to them, the atrium is rendered textured. Otherwise it is a
-procedural courtyard with two arcade stories and sloped roofs. The Suzanne mesh
-(``assets/suzanne/suzanne.obj``) is decimated from the Suzanne model of the same
-repository, which is CC0-1.0.
+procedural courtyard with two arcade stories and sloped roofs. The Suzanne meshes
+(``assets/suzanne/suzanne.obj`` and ``suzanne_collision.obj``) are decimated from the
+Suzanne model of the same repository, which is CC0-1.0.
 
 Success criteria: in test mode, all monkey states stay finite, the live count follows the
 spawn rate up to the cap, and no monkey falls through the ground below the courtyard.
@@ -118,13 +118,24 @@ def _y_up_to_z_up(vertices: np.ndarray) -> np.ndarray:
     return np.stack([vertices[:, 0], -vertices[:, 2], vertices[:, 1]], axis=1)
 
 
-def suzanne_mesh(width: float = SUZANNE_WIDTH) -> newton.Mesh:
-    """The Suzanne collision mesh, ``width`` [m] from ear to ear, centered on its center of mass."""
-    vertices, faces = _load_obj(Path(newton.examples.get_asset_directory()) / "suzanne" / "suzanne.obj")
-    vertices = _y_up_to_z_up(vertices)
-    vertices *= width / np.ptp(vertices[:, 0])
-    probe = newton.Mesh(vertices, faces.flatten())
-    vertices -= np.asarray(probe.com, dtype=np.float64)
+def suzanne_mesh(width: float = SUZANNE_WIDTH, decimated: bool = False) -> newton.Mesh:
+    """The Suzanne mesh, ``width`` [m] from ear to ear, centered on the center of mass of the full mesh.
+
+    ``decimated`` selects the 499-triangle decimation of the 999-triangle mesh. At the default
+    width its surface deviates from the full mesh by 0.6 mm (median) and 3.8 mm (99th percentile),
+    and it halves the edges every mesh-mesh contact pair samples.
+    """
+    folder = Path(newton.examples.get_asset_directory()) / "suzanne"
+    full_vertices, full_faces = _load_obj(folder / "suzanne.obj")
+    full_vertices = _y_up_to_z_up(full_vertices)
+    scale = width / np.ptp(full_vertices[:, 0])
+    center = np.asarray(newton.Mesh(full_vertices * scale, full_faces.flatten()).com, dtype=np.float64)
+    if decimated:
+        vertices, faces = _load_obj(folder / "suzanne_collision.obj")
+        vertices = _y_up_to_z_up(vertices)
+    else:
+        vertices, faces = full_vertices, full_faces
+    vertices = vertices * scale - center
     mesh = newton.Mesh(vertices.astype(np.float32), faces.flatten())
     scale = width / SUZANNE_WIDTH
     mesh.build_sdf(
@@ -424,7 +435,9 @@ class Example:
         for visual in visuals:
             builder.add_shape_mesh(-1, mesh=visual, cfg=visual_cfg)
 
-        self.monkey = suzanne_mesh()
+        # Monkeys collide as the decimated mesh and render as the full one.
+        self.monkey = suzanne_mesh(decimated=True)
+        self.monkey_render = suzanne_mesh()
         # The prototype only lends its geometry and SDF to the runtime shapes.
         self.prototype = builder.add_shape_mesh(
             -1, xform=wp.transform((0.0, 0.0, -500.0), wp.quat_identity()), mesh=self.monkey
@@ -577,7 +590,7 @@ class Example:
             self.xforms,
             self.colors,
             self.materials,
-            geo_src=self.monkey,
+            geo_src=self.monkey_render,
         )
         self.viewer.end_frame()
 
