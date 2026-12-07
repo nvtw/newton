@@ -28,6 +28,8 @@ spawn rate up to the cap, and no monkey falls through the ground below the court
 Runs:
 - `python -m newton.examples phoenx_suzanne_flood`
 - `python -m newton.examples phoenx_suzanne_flood --max-bodies 4000`
+- `python -m newton.examples phoenx_suzanne_flood --max-bodies 36000`
+  - Fills the courtyard until the pile buries the launcher, at about 34,500 monkeys.
 - `python -m newton.examples phoenx_suzanne_flood --viewer null --num-frames 3600`
 - `python -m newton.examples phoenx_suzanne_flood --procedural`
   - Uses the procedural courtyard even when Sponza is installed.
@@ -403,7 +405,11 @@ class Example:
 
         viewer.set_model(self.model)
         if self.uses_sponza:
-            viewer.set_camera(wp.vec3(-13.5, 0.3, 9.0), pitch=-28.0, yaw=0.0)
+            # Inside the courtyard's west end, above the highest throws.
+            viewer.set_camera(wp.vec3(-7.6, 0.3, 9.8), pitch=-34.0, yaw=0.0)
+            if isinstance(viewer, newton.viewer.ViewerOptix):
+                # Direct sun reaches only the open courtyard; brighten the shaded arcades and pile.
+                viewer.exposure = 0.9
         else:
             viewer.set_camera(wp.vec3(-15.0, -13.0, 20.0), pitch=-45.0, yaw=40.0)
 
@@ -530,7 +536,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
-        parser.set_defaults(viewer="optix", optix_max_instances=65536)
+        parser.set_defaults(viewer="optix", optix_max_instances=131072)
         parser.add_argument("--max-bodies", type=int, default=24000, help="Monkeys thrown in total.")
         parser.add_argument("--spawn-rate", type=float, default=500.0, help="Monkeys thrown per simulated second.")
         parser.add_argument("--substeps", type=int, default=4, help="Physics substeps per frame.")
