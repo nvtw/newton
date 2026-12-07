@@ -472,6 +472,14 @@ class SolverPhoenX(SolverBase):
         each row also carries an equal share of its column's torsional and
         rolling friction moment.
 
+        .. note::
+            Contact forces involving sleeping bodies are currently unreliable.
+            Contacts between two sleeping bodies, or between a sleeping body
+            and a static shape, are not collided and report no force. With
+            ``sleeping_granularity="body"`` a sleeper also wakes only when its
+            contacts move, not when its load changes, so load added on top of
+            sleeping bodies is not passed down through them.
+
         ``body_qdd`` is the finite difference of each body's world-frame
         center-of-mass velocity over the outer step, ``(qd_out - qd_in) / dt``,
         so it includes impulses divided by ``dt``.
