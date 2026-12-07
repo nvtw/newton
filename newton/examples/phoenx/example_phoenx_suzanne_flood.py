@@ -57,7 +57,7 @@ SUZANNE_MASS = 2.0  # [kg]
 FRICTION = 0.5
 CONTACT_GAP = 0.02  # [m]
 SDF_RESOLUTION = 64
-DROP_SPEED_MIN, DROP_SPEED_MAX = 1.0, 4.0  # initial downward speed [m/s]
+DROP_SPEED_MIN, DROP_SPEED_MAX = 0.0, 1.0  # initial downward speed [m/s]
 DRIFT_SPEED = 0.5  # largest initial sideways speed per axis [m/s]
 # Speculative contact reach [m]: monkeys dropped from the spawn grid land at up to about
 # 16 m/s, 0.27 m per frame; a reach beyond that finds their contacts before they pass a 2 cm
@@ -383,7 +383,7 @@ class Example:
             environment = courtyard_mesh()
             spawn_center, spawn_half = (0.0, 0.0, 9.0), (7.0, 2.6)
         else:
-            spawn_center, spawn_half = (-0.55, 0.28, 11.6), (6.2, 1.0)
+            spawn_center, spawn_half = (-0.55, 0.28, 12.0), (6.2, 1.0)
         points = np.asarray(environment.vertices)
         self.floor_z = float(points[:, 2].min())
         builder.add_ground_plane(height=self.floor_z - GROUND_DEPTH)
@@ -471,7 +471,7 @@ class Example:
                 viewer.sky_azimuth = -90.0
                 viewer.exposure = 0.9
                 # Light the shaded arcades and the pile near the camera.
-                viewer.headlight_intensity = 10.0
+                viewer.headlight_intensity = 40.0
         else:
             viewer.set_camera(wp.vec3(-15.0, -13.0, 20.0), pitch=-45.0, yaw=40.0)
 

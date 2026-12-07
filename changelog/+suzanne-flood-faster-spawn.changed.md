@@ -1,1 +1,1 @@
-Drop monkeys in the PhoenX Suzanne flood example from a grid of spawn spots spanning the courtyard just above the eaves, 500 per simulated second at 1 to 4 m/s downward, spaced so monkeys dropped together never overlap, and render them matte.
+Drop monkeys in the PhoenX Suzanne flood example from a grid of spawn spots spanning the courtyard just above the eaves, 500 per simulated second at up to 1 m/s downward, spaced so monkeys dropped together never overlap, and render them matte.
