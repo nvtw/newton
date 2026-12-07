@@ -44,12 +44,19 @@ class _FakeOptixApi:
         self.tonemap_saturation = 1.0
         self.sky_parameters = None
         self.camera_look_at = None
+        self.max_bounces = 3
+        self.max_compiled_bounces = 3
 
     def initialize(self):
         return True
 
     def set_use_procedural_sky(self, enabled):
         del enabled
+
+    def set_ray_budget(self, *, max_bounces=None, **kwargs):
+        del kwargs
+        if max_bounces is not None:
+            self.max_bounces = max_bounces
 
     def set_sky_parameters(self, **kwargs):
         self.sky_parameters = kwargs
@@ -597,6 +604,26 @@ class TestViewerOptix(unittest.TestCase):
             with self.assertRaises(ValueError):
                 viewer.grayscale_sky = 1.1
             viewer.close()
+
+    def test_headlight_and_bounce_options(self):
+        """Keep the requested bounces and validate the opt-in camera headlight."""
+        api = _FakeOptixApi()
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api, max_bounces=5)
+        try:
+            self.assertEqual(api.max_bounces, 5)
+            self.assertEqual(viewer.headlight_intensity, 0.0)
+            self.assertIsNone(viewer._headlight_index)
+            viewer.headlight_intensity = 2.0
+            self.assertEqual(viewer.headlight_intensity, 2.0)
+            _position, radius, _color, radiance = viewer._headlight_entry()
+            # The light adds the requested irradiance 1 m away: L * pi * r^2 = intensity.
+            self.assertAlmostEqual(radiance * np.pi * radius**2, 2.0, places=5)
+            with self.assertRaises(ValueError):
+                viewer.headlight_intensity = -1.0
+        finally:
+            viewer.close()
+        with self.assertRaises(ValueError):
+            ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=_FakeOptixApi(), max_bounces=0)
 
     @unittest.skipIf(warp_optix is not None, "Exercise the missing-dependency path only without warp_optix")
     def test_missing_backend_error(self):

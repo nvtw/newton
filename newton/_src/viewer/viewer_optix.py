@@ -215,6 +215,7 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
         exposure: float = 0.68,
         contrast: float = 1.08,
         saturation: float = 1.1,
+        headlight_intensity: float = 0.0,
         **kwargs: Any,
     ):
         """Initialize the OptiX path-tracing viewer.
@@ -236,7 +237,8 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
             samples_per_frame: Path-traced samples per frame when DLSS is disabled.
                 DLSS Ray Reconstruction always consumes one sample per frame.
             max_bounces: Maximum number of path bounces. Lower values render faster
-                but lose some indirect illumination and reflection depth.
+                but lose some indirect illumination and reflection depth. The
+                rendering panel can raise it up to 16.
             direct_light_samples: Direct-light samples evaluated at each surface hit.
             enable_imgui: Enable the interactive ImGui overlay.
             max_instances: Maximum number of OptiX scene instances.
@@ -264,6 +266,9 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
             exposure: Linear display exposure multiplier.
             contrast: Display contrast multiplier.
             saturation: Display saturation multiplier.
+            headlight_intensity: Brightness of a small light that follows the
+                camera, as the irradiance it adds 1 m in front of the camera.
+                ``0`` adds no light.
             **kwargs: Additional arguments forwarded to
                 ``PathTracingViewerBackend``.
         """
@@ -314,6 +319,10 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
         self._sky_azimuth = self._validate_sky_azimuth(sky_azimuth)
         self._sky_intensity = self._validate_sky_intensity(sky_intensity)
         self._grayscale_sky = self._validate_grayscale_sky(grayscale_sky)
+        self._headlight_intensity = self._validate_headlight_intensity(headlight_intensity)
+        self._headlight_index: int | None = None
+        if int(max_bounces) < 1:
+            raise ValueError("max_bounces must be at least 1")
         self.lines = {}
         self._material_arrays: dict[tuple[int, float, float, float], wp.array[wp.vec4]] = {}
         self.arrows = {}
@@ -339,7 +348,9 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
             enable_dlss_rr=enable_dlss_rr,
             dlss_quality=dlss_quality,
             samples_per_frame=samples_per_frame,
-            max_bounces=max_bounces,
+            # Bounces loop in the ray-generation program, so a larger compiled limit costs
+            # nothing; it lets the rendering panel trace deeper than the default.
+            max_bounces=max(int(max_bounces), self._MAX_COMPILED_BOUNCES),
             direct_light_samples=direct_light_samples,
             enable_imgui=False,
             vsync=vsync,
@@ -350,6 +361,7 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
             default_clearcoat=default_clearcoat,
             default_clearcoat_roughness=default_clearcoat_roughness,
         )
+        self.set_ray_budget(max_bounces=int(max_bounces))
         # Prefer overlay arrows for contact debugging. Disks remain opt-in
         # because they add ray-traced geometry to the scene.
         self.show_contact_disks = False
@@ -367,6 +379,58 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
         if enable_imgui and self._presenter is not None:
             self.gui = ViewerGui(self, self._presenter.window)
             self.gui.register_ui_callback(self._ui_populate_rendering_panel, position="rendering")
+
+    _MAX_COMPILED_BOUNCES = 16
+    _HEADLIGHT_RADIUS = 0.05  # [m]
+    _HEADLIGHT_BACKOFF = 0.3  # behind the camera, so the light never shows in view [m]
+
+    @staticmethod
+    def _validate_headlight_intensity(value: float) -> float:
+        value = float(value)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError("headlight_intensity must be finite and nonnegative")
+        return value
+
+    @property
+    def headlight_intensity(self) -> float:
+        """Irradiance the camera headlight adds 1 m in front of the camera; ``0`` disables it."""
+        return self._headlight_intensity
+
+    @headlight_intensity.setter
+    def headlight_intensity(self, value: float) -> None:
+        value = self._validate_headlight_intensity(value)
+        if value != self._headlight_intensity:
+            self._headlight_intensity = value
+            # Rebuilding the scene uploads the new radiance and restarts accumulation.
+            self._scene_dirty = True
+
+    def _headlight_entry(self) -> tuple[tuple[float, float, float], float, tuple[float, float, float], float]:
+        """Renderer-space sphere light that follows the camera."""
+        rotation = self._global_transform[:3, :3]
+        position = rotation @ (self._camera_position - self._HEADLIGHT_BACKOFF * self._physics_camera_front())
+        # A sphere of radiance L and radius r gives an irradiance of L * pi * r^2 / d^2 at distance d.
+        radiance = self._headlight_intensity / (math.pi * self._HEADLIGHT_RADIUS**2)
+        return tuple(float(x) for x in position), self._HEADLIGHT_RADIUS, (1.0, 1.0, 1.0), radiance
+
+    def _flush_scene(self) -> None:
+        """Flush scene changes and move the camera headlight to the camera."""
+        if self._headlight_intensity > 0.0 and self._headlight_index is None:
+            self._scene_dirty = True
+        if self._scene_dirty and (self._headlight_intensity > 0.0 or self._headlight_index is not None):
+            lights = self._api.scene._sphere_lights
+            entry = self._headlight_entry()
+            if self._headlight_index is not None and self._headlight_index < len(lights):
+                lights[self._headlight_index] = entry
+            else:
+                self._headlight_index = self._api.scene.add_light_sphere(*entry)
+        super()._flush_scene()
+        if self._headlight_index is not None and self._api.scene._sphere_light_data is not None:
+            position, radius, color, radiance = self._headlight_entry()
+            row = np.zeros(8, dtype=np.float32)
+            row[:3] = position
+            row[3] = radius
+            row[4:7] = np.asarray(color) * radiance
+            self._api.scene._sphere_light_data[self._headlight_index].assign(row)
 
     @property
     def picking(self):
@@ -696,6 +760,9 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
         )
         if changed:
             self.analytic_light_intensity = analytic_light_intensity
+        changed, headlight_intensity = imgui.slider_float("Headlight", self.headlight_intensity, 0.0, 5.0)
+        if changed:
+            self.headlight_intensity = headlight_intensity
         changed, emissive_material_intensity = imgui.slider_float(
             "Emissive Material Intensity", self.emissive_material_intensity, 0.0, 5.0
         )
