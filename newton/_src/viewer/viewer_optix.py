@@ -14,11 +14,11 @@ import warp as wp
 from ..core.types import override
 from ..geometry.types import GeoType
 from .camera import Camera
+from .gui.viewer_gui import ViewerGui
 from .kernels import update_shape_xforms
 from .optix_recording import LiveMp4Recorder
 from .picking import Picking
 from .viewer import _DEFAULT_LAYER_ID, Layer, ViewerBase
-from .gui.viewer_gui import ViewerGui
 
 try:
     from warp_optix.pathtracing import PathTracingViewerBackend as _PathTracingViewerBackend
@@ -139,6 +139,10 @@ def _apply_optix_plane_checker_material(
     source_index = 0 if len(source) == 1 else index
     material = source[source_index]
     output[index] = wp.vec4(material[0], material[1], u_subdiv, v_subdiv)
+
+
+def _keep_presented_image(_mapped_image: wp.array, _frame_index: int, _elapsed: float) -> None:
+    """Leave the presentation buffer untouched so the last traced image stays on screen."""
 
 
 class _OptixOverlayRenderer:
@@ -590,7 +594,8 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
     def log_state(self, state) -> None:
         """Update shapes efficiently while leaving debug geometry live."""
         self._last_state = state
-        if self.model is None:
+        if self.model is None or self.is_rendering_paused():
+            # A paused image skips the upload; resuming logs the then-current state.
             return
         if not self._log_shapes_packed(state):
             self._log_shapes_graphed(state)
@@ -1424,7 +1429,7 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
                 return
         if self.gui is not None:
             key = self._presenter.pyglet.window.key
-            if symbol in (key.SPACE, key.PERIOD, key.H, key.F, key.ESCAPE):
+            if symbol in (key.SPACE, key.PERIOD, key.H, key.F, key.V, key.ESCAPE):
                 self.gui.handle_key_press(symbol, close_fn=self.close)
                 return
         super().on_key_press(symbol, modifiers)
@@ -1546,6 +1551,13 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
     @override
     def end_frame(self) -> None:
         """Render and present a frame, including while simulation is paused."""
+        if self.is_rendering_paused():
+            # Present the frozen image and UI without rebuilding or tracing the scene, so the
+            # title-bar FPS reports the loop rate without the rendering cost.
+            if self._presenter is not None:
+                self._presenter.render_once(_keep_presented_image)
+            self._update_fps()
+            return
         if self._scene_dirty:
             self._invalidate_shape_update_graphs()
         super().end_frame()
@@ -1554,6 +1566,18 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
             self._recorder.capture(
                 renderer._tonemapper._ldr_output, renderer._render_stream, float(self.time), viewer_fps=self.get_fps()
             )
+
+    @override
+    def set_rendering_paused(self, paused: bool) -> None:
+        """See :meth:`newton.viewer.ViewerBase.set_rendering_paused`."""
+        if bool(paused) == self.is_rendering_paused():
+            return
+        self._rendering_paused = bool(paused)
+        if paused:
+            if self._picking is not None:
+                self._picking.release()
+            if self.gui is not None:
+                self.gui.on_rendering_paused()
 
     @override
     def is_key_down(self, key: str | int) -> bool:

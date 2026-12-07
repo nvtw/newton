@@ -256,6 +256,7 @@ class TestViewerOptix(unittest.TestCase):
         viewer.device = model.device
         viewer.model = model
         viewer.model_changed = False
+        viewer._rendering_paused = False
         viewer.world_offsets = offsets
         viewer.picking_enabled = True
         viewer._picking = Picking(model, world_offsets=offsets)
@@ -327,6 +328,7 @@ class TestViewerOptix(unittest.TestCase):
         viewer._scene_dirty = False
         viewer._transforms_dirty = False
         viewer.model_changed = False
+        viewer._rendering_paused = False
         viewer._shape_instances = {}
         viewer._shape_update_graphs = {17: object()}
         viewer._shape_update_graph_signature = (False, True)
@@ -646,6 +648,43 @@ class TestViewerOptix(unittest.TestCase):
             self.assertEqual(frame.shape, (api.height, api.width, 3))
             self.assertEqual(frame.dtype, wp.uint8)
             np.testing.assert_array_equal(frame.numpy(), pixels[::-1, :, :3])
+        finally:
+            viewer.close()
+
+    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    def test_rendering_pause_skips_uploads_and_tracing(self):
+        """A paused image neither uploads shape state nor traces; resuming traces again."""
+        world = newton.ModelBuilder()
+        body = world.add_body(mass=1.0)
+        world.add_shape_sphere(body, radius=0.1)
+        model = world.finalize(device="cpu")
+        api = _FakeOptixApi()
+        api.render_frame = mock.Mock()
+        viewer = ViewerOptix(
+            width=api.width, height=api.height, device="cpu", headless=True, enable_imgui=False, api=api
+        )
+        try:
+            viewer.model = model
+            with (
+                mock.patch.object(viewer, "_log_shapes_packed", return_value=True) as log_shapes,
+                mock.patch.object(viewer, "_log_gaussian_shapes"),
+                mock.patch.object(viewer, "_log_non_shape_state"),
+                mock.patch.object(viewer, "_flush_scene"),
+            ):
+                viewer.set_rendering_paused(True)
+                self.assertTrue(viewer.is_rendering_paused())
+                viewer.begin_frame(0.0)
+                viewer.log_state(model.state())
+                viewer.end_frame()
+                log_shapes.assert_not_called()
+                api.render_frame.assert_not_called()
+
+                viewer.set_rendering_paused(False)
+                viewer.begin_frame(0.0)
+                viewer.log_state(model.state())
+                viewer.end_frame()
+                log_shapes.assert_called_once()
+                api.render_frame.assert_called_once()
         finally:
             viewer.close()
 

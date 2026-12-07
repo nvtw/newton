@@ -438,12 +438,12 @@ All viewer backends inherit from :class:`~newton.viewer.ViewerBase` and share a 
 - :meth:`~newton.viewer.ViewerBase.is_running` — check whether the viewer is still open (useful as a loop condition)
 - :meth:`~newton.viewer.ViewerBase.is_paused` — check whether the simulation is paused (toggled with ``SPACE`` in :class:`~newton.viewer.ViewerGL`)
 - :meth:`~newton.viewer.ViewerBase.should_step` — call exactly once per frame; returns ``True`` when running, or ``True`` once after a single-step request (triggered with ``.`` or the "Step" button in :class:`~newton.viewer.ViewerGL`) and ``False`` otherwise, including while :class:`~newton.viewer.ViewerGL` replays recorded history; prefer this over composing ``is_paused()`` manually
-- :meth:`~newton.viewer.ViewerBase.set_rendering_paused` / :meth:`~newton.viewer.ViewerBase.is_rendering_paused` — freeze or resume the displayed image independently of simulation stepping in GL and RTX
+- :meth:`~newton.viewer.ViewerBase.set_rendering_paused` / :meth:`~newton.viewer.ViewerBase.is_rendering_paused` — freeze or resume the displayed image independently of simulation stepping in GL, RTX, and OptiX
 - :meth:`~newton.viewer.ViewerBase.close` — close the viewer and release resources
 
-**Rendering pause (GL and RTX):**
+**Rendering pause (GL, RTX, and OptiX):**
 
-Click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
+Press ``V``, click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
 freeze the last displayed image while simulation may continue. UI controls,
 plots, window resize, and close events remain active. Camera navigation and
 scene picking/gizmos are disabled while the image is frozen. The ordinary
@@ -956,6 +956,8 @@ Viewer controls:
       - Toggle the workspace log console
     * - ``SPACE``
       - Pause or continue the simulation
+    * - ``V``
+      - Pause or resume rendering; the simulation keeps running
     * - ``.``
       - Step the simulation by one frame while paused
     * - ``ESC``

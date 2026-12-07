@@ -685,8 +685,9 @@ class ViewerBase(ABC):
     def set_rendering_paused(self, paused: bool) -> None:
         """Freeze or resume the displayed image without changing simulation pause.
 
-        Supported by :class:`~newton.viewer.ViewerGL` and
-        :class:`~newton.viewer.ViewerRTX`, including headless mode.
+        Supported by :class:`~newton.viewer.ViewerGL`,
+        :class:`~newton.viewer.ViewerRTX`, and :class:`~newton.viewer.ViewerOptix`,
+        including headless mode. Press ``V`` to toggle it in their windows.
         Continue calling :meth:`begin_frame`, logging state,
         and :meth:`end_frame` while paused to process events and UI. Resume
         displays the latest state, without replaying intermediate updates.
