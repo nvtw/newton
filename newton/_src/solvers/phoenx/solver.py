@@ -101,7 +101,7 @@ __all__ = ["SolverPhoenX"]
 _AUTO_SINGLE_WORLD_MIN_BODIES = 64
 #: Broad-phase candidate pairs budgeted per shape of one large world.
 _DENSE_WORLD_PAIRS_PER_SHAPE = 32
-#: Shapes of one large world from which the solver's pipeline uses the implicit tree broad phase.
+#: Shapes of one large world from which the solver's own pipeline uses the implicit tree broad phase.
 _IMPLICIT_TREE_MIN_SHAPES = 32768
 
 
@@ -1331,7 +1331,12 @@ class SolverPhoenX(SolverBase):
                 if shape_pairs_are_dense(model) or (runtime_shapes is not None and runtime_shapes.shape_count):
                     # One large world, or shapes added at runtime that no pair list knows:
                     # sweep and prune, with a candidate buffer sized by neighbors per shape.
-                    cp_kwargs["broad_phase"] = "sap"
+                    # The implicit tree finds the pairs of a very large world faster (70k
+                    # shapes: 3.69 against 3.87 ms per step; at 17k shapes sweep and prune
+                    # still wins, 1.96 against 2.12 ms). With rows for runtime shapes the gap
+                    # is wider: 3.75 against 4.28 ms at 66k shapes.
+                    large = int(model.shape_count) >= _IMPLICIT_TREE_MIN_SHAPES
+                    cp_kwargs["broad_phase"] = "tree" if large else "sap"
                     cp_kwargs["shape_pairs_max"] = max(4096, _DENSE_WORLD_PAIRS_PER_SHAPE * int(model.shape_count))
                 model._collision_pipeline = newton.CollisionPipeline(model, **cp_kwargs)
                 if rigid_contact_max is None and tight_rcm is not None:
@@ -1339,22 +1344,17 @@ class SolverPhoenX(SolverBase):
                     model._collision_pipeline.narrow_phase.contact_max_estimated_neighbors = (
                         _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE
                     )
-                if cp_kwargs.get("broad_phase") == "sap" and int(model.shape_count) >= _IMPLICIT_TREE_MIN_SHAPES:
-                    # The implicit tree finds the pairs of a very large world faster (70k
-                    # shapes: 3.69 against 3.87 ms per step; at 17k shapes sweep and prune
-                    # still wins, 1.96 against 2.12 ms). With rows for runtime shapes the gap
-                    # is wider: 3.75 against 4.28 ms at 66k shapes.
-                    tree_kwargs = {"dynamic_rows": model._collision_pipeline._dynamic_rows}
-                    if uses_broad_phase_filter:
-                        tree_kwargs.update(
-                            filter_func=phoenx_sleeping_filter,
-                            filter_data_type=PhoenXSleepingFilterData,
-                            passive_shape=phoenx_passive_shape,
-                        )
-                    model._collision_pipeline.broad_phase = BroadPhaseImplicitTree(
-                        model.shape_world, shape_flags=model.shape_flags, device=model.device, **tree_kwargs
-                    )
                 model._collision_pipeline.contacts()  # forces buffer sizing
+            broad_phase = model._collision_pipeline.broad_phase
+            if (
+                isinstance(broad_phase, BroadPhaseImplicitTree)
+                and model._collision_pipeline._broad_phase_filter_func is phoenx_sleeping_filter
+            ):
+                # Pairs of two sleeping or static shapes are dropped anyway, so the tree
+                # queries only from awake shapes.
+                broad_phase._set_filter_kernels(
+                    phoenx_sleeping_filter, PhoenXSleepingFilterData, passive_shape=phoenx_passive_shape
+                )
         self._deformable_self_contact_enabled = False
         deformable_contact_capacity = 0
         if self._has_deformable_collision:

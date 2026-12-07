@@ -1,0 +1,1 @@
+Add ``CollisionPipeline(broad_phase="tree")`` for the implicit-tree broad phase, also for models with runtime shapes, which previously required ``"sap"``. ``SolverPhoenX`` uses it for its own pipelines of very large worlds, and the Suzanne flood switches to it: its broad phase drops from 6.2 ms to 0.5 ms per frame with 47,000 monkeys and an unchanged contact set.

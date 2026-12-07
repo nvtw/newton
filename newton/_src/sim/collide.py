@@ -1651,7 +1651,7 @@ def _resolve_shape_pairs_max(model: Model, override: int | None, extra_shape_cou
     return int(override)
 
 
-BROAD_PHASE_MODES = ("nxn", "sap", "explicit")
+BROAD_PHASE_MODES = ("nxn", "sap", "tree", "explicit")
 # The fused kernel inlines overlap refinement for every pair, while split
 # kernels refine on a concurrent stream. Splitting pays off once the extra
 # launches amortize: from about 4k lean or 8k full-support pairs.
@@ -1739,7 +1739,9 @@ def _infer_broad_phase_mode_from_instance(
 ) -> str:
     if isinstance(broad_phase, BroadPhaseAllPairs):
         return "nxn"
-    if isinstance(broad_phase, BroadPhaseSAP | BroadPhaseGrid | BroadPhaseImplicitTree):
+    if isinstance(broad_phase, BroadPhaseImplicitTree):
+        return "tree"
+    if isinstance(broad_phase, BroadPhaseSAP | BroadPhaseGrid):
         return "sap"
     if isinstance(broad_phase, BroadPhaseExplicit):
         return "explicit"
@@ -2072,7 +2074,7 @@ class CollisionPipeline:
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
         requires_grad: bool | None = None,
-        broad_phase: Literal["nxn", "sap", "explicit"]
+        broad_phase: Literal["nxn", "sap", "tree", "explicit"]
         | BroadPhaseAllPairs
         | BroadPhaseSAP
         | BroadPhaseGrid
@@ -2192,8 +2194,11 @@ class CollisionPipeline:
                 If None, uses ``model.requires_grad``. Rigid-contact gradients come from
                 :func:`newton.eval_rigid_contact_kinematics` and do not depend on this flag.
             broad_phase:
-                Either a broad phase mode string ("explicit", "nxn", "sap") or
-                a prebuilt broad phase instance for expert usage.
+                Either a broad phase mode string ("explicit", "nxn", "sap", "tree") or
+                a prebuilt broad phase instance for expert usage. ``"tree"`` uses
+                :class:`~newton.geometry.BroadPhaseImplicitTree`, which finds the pairs
+                of very large worlds faster than ``"sap"``. Models with runtime shapes
+                accept ``"sap"`` and ``"tree"``.
             narrow_phase: Optional prebuilt narrow phase instance. Must be
                 provided together with a broad phase instance for expert usage.
                 If its voxel-resolution table is omitted, use the model's table.
@@ -2454,8 +2459,8 @@ class CollisionPipeline:
         if dynamic is not None and dynamic.shape_count + len(dynamic.prototype_shapes) > 0:
             if mode_from_broad_phase is None and broad_phase_instance is None:
                 mode_from_broad_phase = "sap"
-            if mode_from_broad_phase != "sap" or narrow_phase is not None or extra_shape_count:
-                raise ValueError("Models with reserved dynamic shapes require broad_phase='sap'")
+            if mode_from_broad_phase not in ("sap", "tree") or narrow_phase is not None or extra_shape_count:
+                raise ValueError("Models with reserved dynamic shapes require broad_phase='sap' or 'tree'")
             if body_pair_reduction is not None:
                 raise ValueError("Models with reserved dynamic shapes do not support body-pair reduction")
             dynamic_rows = np.zeros(model.shape_count, dtype=bool)
@@ -2602,16 +2607,7 @@ class CollisionPipeline:
             else:
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, None, self.extra_shape_count)
-                self.shape_pairs_excluded = self._build_excluded_pairs(
-                    model, indexed=isinstance(self.broad_phase, BroadPhaseImplicitTree)
-                )
-                excluded = self.shape_pairs_excluded
-                if excluded is None:
-                    self.shape_pairs_excluded_count = 0
-                elif isinstance(excluded, wp.array):
-                    self.shape_pairs_excluded_count = excluded.shape[0]
-                else:
-                    self.shape_pairs_excluded_count = excluded.partners.shape[0]
+                self._set_excluded_pairs(model)
 
             if deterministic and not narrow_phase.deterministic:
                 raise ValueError(
@@ -2676,24 +2672,30 @@ class CollisionPipeline:
                 )
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max, self.extra_shape_count)
-                self.shape_pairs_excluded = self._build_excluded_pairs(model)
-                self.shape_pairs_excluded_count = (
-                    self.shape_pairs_excluded.shape[0] if self.shape_pairs_excluded is not None else 0
-                )
-            elif self.broad_phase_mode == "sap":
+                self._set_excluded_pairs(model)
+            elif self.broad_phase_mode in ("sap", "tree"):
                 if shape_world is None:
-                    raise ValueError("model.shape_world is required for broad_phase=SAP")
+                    raise ValueError(f"model.shape_world is required for broad_phase={self.broad_phase_mode!r}")
                 dynamic_bound = None
                 if dynamic_rows is not None:
                     dynamic_bound = (max(1, model.world_count), _dynamic_max_shapes_per_world(model, dynamic_rows))
-                self.broad_phase = BroadPhaseSAP(
-                    shape_world,
-                    shape_flags=shape_flags,
-                    sort_type="auto",
-                    device=device,
-                    dynamic_world_bound=dynamic_bound,
-                    **bp_filter_kwargs,
-                )
+                if self.broad_phase_mode == "tree":
+                    self.broad_phase = BroadPhaseImplicitTree(
+                        shape_world,
+                        shape_flags=shape_flags,
+                        device=device,
+                        dynamic_rows=dynamic_rows,
+                        **bp_filter_kwargs,
+                    )
+                else:
+                    self.broad_phase = BroadPhaseSAP(
+                        shape_world,
+                        shape_flags=shape_flags,
+                        sort_type="auto",
+                        device=device,
+                        dynamic_world_bound=dynamic_bound,
+                        **bp_filter_kwargs,
+                    )
                 self.shape_pairs_filtered = None
                 if dynamic_bound is not None:
                     # Any world may hold up to the bound, so size by a neighbor budget per shape row
@@ -2704,10 +2706,7 @@ class CollisionPipeline:
                     self.shape_pairs_max = int(shape_pairs_max) if shape_pairs_max is not None else min(natural, budget)
                 else:
                     self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max, self.extra_shape_count)
-                self.shape_pairs_excluded = self._build_excluded_pairs(model)
-                self.shape_pairs_excluded_count = (
-                    self.shape_pairs_excluded.shape[0] if self.shape_pairs_excluded is not None else 0
-                )
+                self._set_excluded_pairs(model)
             else:
                 raise ValueError(f"Unsupported broad phase mode: {self.broad_phase_mode}")
 
@@ -3900,6 +3899,17 @@ class CollisionPipeline:
         cached_sampling = getattr(self.narrow_phase, "sdf_cached_sampling", None)
         if cached_sampling is not None:
             cached_sampling.reset()
+
+    def _set_excluded_pairs(self, model: Model) -> None:
+        """Store the model's excluded shape pairs in the layout the broad phase reads best."""
+        excluded = self._build_excluded_pairs(model, indexed=isinstance(self.broad_phase, BroadPhaseImplicitTree))
+        self.shape_pairs_excluded = excluded
+        if excluded is None:
+            self.shape_pairs_excluded_count = 0
+        elif isinstance(excluded, wp.array):
+            self.shape_pairs_excluded_count = excluded.shape[0]
+        else:
+            self.shape_pairs_excluded_count = excluded.partners.shape[0]
 
     @staticmethod
     def _build_excluded_pairs(model: Model, *, indexed: bool = False) -> wp.array[wp.vec2i] | PairExclusionIndex | None:

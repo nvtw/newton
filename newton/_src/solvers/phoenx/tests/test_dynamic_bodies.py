@@ -16,6 +16,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.broad_phase_implicit_tree import BroadPhaseImplicitTree
 from newton.solvers import phoenx
 
 _HALF = 0.05
@@ -264,7 +265,14 @@ class _Scene:
     """Ground plane plus reserved rows, stepped by one captured collide + step graph."""
 
     def __init__(
-        self, bodies: int, shapes: int, joints: int = 0, prototype: bool = False, worlds: int = 0, **solver_kwargs
+        self,
+        bodies: int,
+        shapes: int,
+        joints: int = 0,
+        prototype: bool = False,
+        worlds: int = 0,
+        broad_phase: str | None = None,
+        **solver_kwargs,
     ):
         builder = newton.ModelBuilder()
         for _ in range(worlds):
@@ -280,6 +288,10 @@ class _Scene:
         self.model = builder.finalize()
         kwargs = {"joint_mode": "maximal_pgs", "step_layout": "single_world", "substeps": 4}
         kwargs.update(solver_kwargs)
+        if broad_phase is not None:
+            kwargs["collision_pipeline"] = newton.CollisionPipeline(
+                self.model, broad_phase=broad_phase, contact_matching="sticky", rigid_contact_max=8 * shapes
+            )
         self.solver = newton.solvers.SolverPhoenX(self.model, **kwargs)
         self.dyn = self.solver.dynamics
         self.state_0 = self.model.state()
@@ -324,6 +336,24 @@ class TestDynamicBodies(unittest.TestCase):
         scene.run(90)
         z = scene.body_q(bodies.numpy())[:, 2]
         np.testing.assert_allclose(z, _HALF, atol=2.0e-3)
+        self.assertEqual(int(scene.dyn.error_count.numpy()[0]), 0)
+
+    def test_tree_broad_phase_spawns_onto_sleeping_body(self):
+        # Runtime shapes work with the implicit tree as with sweep and prune. With sleeping
+        # the tree queries only from awake shapes, so a box spawned above a sleeping box
+        # must still find it.
+        scene = _Scene(bodies=4, shapes=4, broad_phase="tree", sleeping_velocity_threshold=0.05)
+        self.assertIsInstance(scene.model._collision_pipeline.broad_phase, BroadPhaseImplicitTree)
+        bottom = wp.zeros(1, dtype=int)
+        top = wp.zeros(1, dtype=int)
+        x = wp.zeros(1, dtype=float)
+        wp.launch(_spawn_column_kernel, dim=1, inputs=[scene.dyn.data, x, _HALF, bottom])
+        scene.run(90)
+        slot = int(bottom.numpy()[0]) - scene.model._dynamic_capacity.body_start + 1
+        self.assertGreaterEqual(int(scene.solver.world.bodies.island_root.numpy()[slot]), 0)  # asleep
+        wp.launch(_spawn_column_kernel, dim=1, inputs=[scene.dyn.data, x, 0.4, top])
+        scene.run(90)
+        np.testing.assert_allclose(scene.body_q(top.numpy())[0, 2], 3.0 * _HALF, atol=3.0e-3)
         self.assertEqual(int(scene.dyn.error_count.numpy()[0]), 0)
 
     def test_spare_reserved_slots_survive_commit(self):

@@ -33,7 +33,6 @@ from newton.examples.phoenx.ragdoll_pile_scene import (
     ragdoll_positions,
     scene_bounds,
 )
-from newton.geometry import BroadPhaseImplicitTree
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +108,7 @@ class Example:
         self.control = self.model.control()
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
-            broad_phase="sap",
+            broad_phase="tree",
             contact_matching="sticky",
             shape_pairs_max=max(4096, 128 * self.ragdoll_count),
             rigid_contact_max=max(4096, 96 * self.ragdoll_count),
@@ -118,9 +117,6 @@ class Example:
             speculative_contact_gap_max=2.0 * max(float(np.linalg.norm(body.half_extents)) for body in BODIES),
         )
         self.contacts = self.collision_pipeline.contacts()
-        self.collision_pipeline.broad_phase = BroadPhaseImplicitTree(
-            self.model.shape_world, shape_flags=self.model.shape_flags, device=self.model.device
-        )
         self.solver = make_colored_solver(
             self.model,
             self.collision_pipeline,

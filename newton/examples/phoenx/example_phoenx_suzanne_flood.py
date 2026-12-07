@@ -426,7 +426,7 @@ class Example:
         # Own pipeline for the speculative gap; deep concave piles need explicit per-monkey budgets.
         self.pipeline = newton.CollisionPipeline(
             self.model,
-            broad_phase="sap",
+            broad_phase="tree",
             contact_matching="sticky",
             speculative_contact_gap_max=SPECULATIVE_GAP,
             shape_pairs_max=args.pairs_per_body * capacity,
