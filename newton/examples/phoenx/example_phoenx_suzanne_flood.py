@@ -68,7 +68,7 @@ SPECULATIVE_GAP = 0.25
 ELEVATION_RANGE = (-50.0, 0.0)  # throw elevation [deg]
 GROUND_DEPTH = 1.0  # the ground plane lies this far below the courtyard floor [m]
 SPONZA_SCALE = 0.008  # node scale of the Khronos Sponza asset
-PALETTE = ((0.80, 0.05, 0.04), (0.06, 0.55, 0.10), (0.05, 0.18, 0.80), (0.85, 0.65, 0.04))
+PALETTE = ((0.62, 0.20, 0.16), (0.13, 0.29, 0.17), (0.22, 0.31, 0.55), (0.85, 0.65, 0.04))
 
 
 def _load_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
