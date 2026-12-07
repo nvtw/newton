@@ -760,7 +760,7 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
         )
         if changed:
             self.analytic_light_intensity = analytic_light_intensity
-        changed, headlight_intensity = imgui.slider_float("Headlight", self.headlight_intensity, 0.0, 20.0)
+        changed, headlight_intensity = imgui.slider_float("Headlight", self.headlight_intensity, 0.0, 100.0)
         if changed:
             self.headlight_intensity = headlight_intensity
         changed, emissive_material_intensity = imgui.slider_float(
@@ -1487,6 +1487,8 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
                 path = self._recorder.start(self.width, self.height, show_fps=bool(modifiers & key.MOD_SHIFT))
                 if path is not None:
                     print(f"Recording to {path} (press T to stop)")  # noqa: T201
+                else:
+                    print("Recording needs the imageio-ffmpeg package: pip install imageio-ffmpeg")  # noqa: T201
                 return
             if symbol == key.T:
                 path = self._recorder.stop()
