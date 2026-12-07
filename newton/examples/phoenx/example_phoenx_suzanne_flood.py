@@ -4,9 +4,10 @@
 
 Command: python -m newton.examples phoenx_suzanne_flood
 
-A launcher in the middle of an open courtyard throws Suzanne monkeys in every direction at
-5 to 8 m/s, about 500 per simulated second, until 24,000 are alive. The throws stay below the
-courtyard walls; the monkeys bounce off the arcades and pile up on the floor and the galleries. Every
+A launcher in the middle of an open courtyard, just below the eaves, throws Suzanne monkeys
+outward and downward at 6 to 11 m/s, about 500 per simulated second. No throw rises above the
+launcher, so no monkey clears the roof; the monkeys bounce off the arcades and pile up on the
+floor and the galleries until the pile buries the launcher, at about 43,000 monkeys in Sponza. Every
 monkey is the same concave triangle mesh (999 triangles, ears and open eye sockets included),
 used for rendering and collision alike, and collides through a signed distance field baked
 once for all of them. The courtyard is one static triangle mesh with its own signed distance
@@ -29,8 +30,8 @@ spawn rate up to the cap, and no monkey falls through the ground below the court
 Runs:
 - `python -m newton.examples phoenx_suzanne_flood`
 - `python -m newton.examples phoenx_suzanne_flood --max-bodies 4000`
-- `python -m newton.examples phoenx_suzanne_flood --max-bodies 36000`
-  - Fills the courtyard until the pile buries the launcher, at about 34,500 monkeys.
+- `python -m newton.examples phoenx_suzanne_flood --max-bodies 24000`
+  - Stops at 24,000 monkeys, about half full.
 - `python -m newton.examples phoenx_suzanne_flood --viewer null --num-frames 3600`
 - `python -m newton.examples phoenx_suzanne_flood --procedural`
   - Uses the procedural courtyard even when Sponza is installed.
@@ -56,11 +57,11 @@ SUZANNE_MASS = 2.0  # [kg]
 FRICTION = 0.5
 CONTACT_GAP = 0.02  # [m]
 SDF_RESOLUTION = 64
-SPEED_MIN, SPEED_MAX = 5.0, 8.0  # throw speed [m/s]
-# Speculative contact reach [m]: a monkey falling from the top of its throw (about 9 m) lands at
-# about 13 m/s, 0.22 m per frame, so contacts are found before it passes a 2 cm gap into the pile.
+SPEED_MIN, SPEED_MAX = 6.0, 11.0  # throw speed [m/s]
+# Speculative contact reach [m]: monkeys thrown down from the launcher land at up to about
+# 17 m/s; contacts within this reach are found before they pass a 2 cm gap into the pile.
 SPECULATIVE_GAP = 0.25
-ELEVATION_RANGE = (-25.0, 50.0)  # throw elevation [deg]
+ELEVATION_RANGE = (-50.0, 0.0)  # throw elevation [deg]
 GROUND_DEPTH = 1.0  # the ground plane lies this far below the courtyard floor [m]
 SPONZA_SCALE = 0.008  # node scale of the Khronos Sponza asset
 PALETTE = ((0.80, 0.05, 0.04), (0.06, 0.55, 0.10), (0.05, 0.18, 0.80), (0.85, 0.65, 0.04))
@@ -374,7 +375,7 @@ class Example:
             environment = courtyard_mesh()
             self.origin = wp.vec3(0.0, 0.0, 6.5)
         else:
-            self.origin = wp.vec3(-0.5, 0.3, 6.5)
+            self.origin = wp.vec3(-0.5, 0.3, 10.0)
         points = np.asarray(environment.vertices)
         self.floor_z = float(points[:, 2].min())
         builder.add_ground_plane(height=self.floor_z - GROUND_DEPTH)
@@ -459,9 +460,11 @@ class Example:
         viewer.set_model(self.model)
         if self.uses_sponza:
             # Inside the courtyard's west end, above the highest throws.
-            viewer.set_camera(wp.vec3(-7.6, 0.3, 9.8), pitch=-34.0, yaw=0.0)
+            viewer.set_camera(wp.vec3(-7.6, 0.3, 10.4), pitch=-34.0, yaw=0.0)
             if isinstance(viewer, newton.viewer.ViewerOptix):
-                # Direct sun reaches only the open courtyard; brighten the shaded arcades and pile.
+                # The courtyard is 3.4 m wide and 11.4 m deep: point the noon sun along its length
+                # so it reaches the floor, and brighten the shaded arcades.
+                viewer.sky_azimuth = -90.0
                 viewer.exposure = 0.9
         else:
             viewer.set_camera(wp.vec3(-15.0, -13.0, 20.0), pitch=-45.0, yaw=40.0)
@@ -590,12 +593,12 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         parser.set_defaults(viewer="optix", optix_max_instances=131072)
-        parser.add_argument("--max-bodies", type=int, default=24000, help="Monkeys thrown in total.")
+        parser.add_argument("--max-bodies", type=int, default=48000, help="Monkeys thrown in total.")
         parser.add_argument("--spawn-rate", type=float, default=500.0, help="Monkeys thrown per simulated second.")
         parser.add_argument("--substeps", type=int, default=4, help="Physics substeps per frame.")
         parser.add_argument("--iterations", type=int, default=4, help="Solver iterations per substep.")
         parser.add_argument(
-            "--launch-spots", type=int, default=64, help="Spawn spots around the launcher; more allow faster spawning."
+            "--launch-spots", type=int, default=48, help="Spawn spots around the launcher; more allow faster spawning."
         )
         parser.add_argument("--pairs-per-body", type=int, default=32, help="Broad-phase pair capacity per monkey.")
         parser.add_argument("--contacts-per-body", type=int, default=128, help="Rigid contact capacity per monkey.")
