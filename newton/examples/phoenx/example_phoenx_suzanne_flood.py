@@ -4,8 +4,8 @@
 
 Command: python -m newton.examples phoenx_suzanne_flood
 
-Suzanne monkeys drop into an open courtyard from a grid of spots spanning it just above the
-eaves, about 500 per simulated second, thrown downward at 1 to 4 m/s with a little sideways
+Suzanne monkeys drop into an open courtyard from a grid of spots spanning it above the
+roof ridge, about 500 per simulated second, thrown downward at 1 to 4 m/s with a little sideways
 drift, so none is hammered into a wall or flies over the roof. They pile up on the floor and
 the galleries until the pile reaches the spawn grid. Every
 monkey is the same concave triangle mesh (ears and open eye sockets included), rendered with
@@ -377,12 +377,13 @@ class Example:
         builder = newton.ModelBuilder()
         environment = None if args.procedural else sponza_mesh()
         self.uses_sponza = environment is not None
-        # Monkeys drop from a grid over the open courtyard, just above the eaves.
+        # Monkeys drop from a grid over the open courtyard; above Sponza's roof ridge, the pile
+        # can rise past the eaves.
         if environment is None:
             environment = courtyard_mesh()
             spawn_center, spawn_half = (0.0, 0.0, 9.0), (7.0, 2.6)
         else:
-            spawn_center, spawn_half = (-0.55, 0.28, 10.8), (6.2, 1.0)
+            spawn_center, spawn_half = (-0.55, 0.28, 11.6), (6.2, 1.0)
         points = np.asarray(environment.vertices)
         self.floor_z = float(points[:, 2].min())
         builder.add_ground_plane(height=self.floor_z - GROUND_DEPTH)
@@ -594,7 +595,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         parser.set_defaults(viewer="optix", optix_max_instances=131072)
-        parser.add_argument("--max-bodies", type=int, default=48000, help="Monkeys thrown in total.")
+        parser.add_argument("--max-bodies", type=int, default=52000, help="Monkeys thrown in total.")
         parser.add_argument("--spawn-rate", type=float, default=500.0, help="Monkeys thrown per simulated second.")
         parser.add_argument("--substeps", type=int, default=4, help="Physics substeps per frame.")
         parser.add_argument("--iterations", type=int, default=4, help="Solver iterations per substep.")
