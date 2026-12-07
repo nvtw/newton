@@ -105,8 +105,9 @@ def _validate_primitive_sdf_inputs(
 #   ``"hardware"`` path. One ``wp.texture_sample`` for the value, six
 #   centred-difference samples for the gradient. Far fewer texture fetches
 #   per query in principle; routes everything through the GPU's filter unit
-#   (8-bit fixed-point interpolation weights). Used by the mesh-SDF
-#   narrow phase, where the small extra jitter is absorbed by PGS.
+#   (8-bit fixed-point interpolation weights), which step the value by
+#   1/256 of a cell. Used by the mesh-SDF edge search; the contacts it
+#   accepts take their depth from the software path.
 #
 # Paired storage uses two-channel, ``LINEAR``-filtered textures: channel zero
 # stores the sample at X and channel one its +X neighbor. Scalar storage uses
@@ -1798,9 +1799,10 @@ def _texture_sample_sdf_hw_variant(
     coordinate; the texture unit returns the trilinearly filtered value
     using its 8-bit fixed-point interpolation weights. Eight times fewer
     texture fetches than :func:`texture_sample_sdf` for the value-only
-    path; the small interpolation-weight precision loss (~1/256
-    relative) is harmless in PGS / TGS contact solvers but should be
-    avoided in stress-integration paths like hydroelastic contact.
+    path. The interpolation weights step the value by 1/256 of a cell,
+    so use it for searches and culls; a value reported as a contact
+    depth, which a resting body follows, needs :func:`texture_sample_sdf`
+    or :func:`texture_sample_sdf_grad`.
 
     Args:
         sdf: Texture SDF data.
