@@ -469,6 +469,8 @@ class Example:
                 # so it reaches the floor, and brighten the shaded arcades.
                 viewer.sky_azimuth = -90.0
                 viewer.exposure = 0.9
+                # Light the shaded arcades and the pile near the camera.
+                viewer.headlight_intensity = 3.0
         else:
             viewer.set_camera(wp.vec3(-15.0, -13.0, 20.0), pitch=-45.0, yaw=40.0)
 
