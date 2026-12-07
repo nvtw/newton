@@ -337,7 +337,15 @@ class Example:
                 margin=0.1,
                 cache_dir=str(Path(tempfile.gettempdir()) / "newton_suzanne_flood_sdf"),
             )
-        builder.add_shape_mesh(-1, mesh=environment, cfg=newton.ModelBuilder.ShapeConfig(mu=FRICTION, gap=CONTACT_GAP))
+        # Sponza's walls are open single-sided sheets, which no SDF sign resolves: the baked field
+        # only dips to about half a voxel at a sheet. A contact margin above that depth gives every
+        # sheet a solid skin, so monkeys pressed against a wall by the pile cannot squeeze through.
+        environment_margin = 0.6 * args.environment_voxel
+        builder.add_shape_mesh(
+            -1,
+            mesh=environment,
+            cfg=newton.ModelBuilder.ShapeConfig(mu=FRICTION, gap=CONTACT_GAP, margin=environment_margin),
+        )
 
         self.monkey = suzanne_mesh()
         # The prototype only lends its geometry and SDF to the runtime shapes.
