@@ -4897,8 +4897,9 @@ def test_mesh_face_contacts_fit_automatic_capacity(test, device):
     """Hold every contact of mesh pairs that keep many reduced contacts in the automatic capacity.
 
     Also for a supplied pair array whose ground meshes have collision off, since the narrow phase routes them too.
+    The ground is fine enough that the reduction keeps contacts in most cells of the plate's voxel grid.
     """
-    ground = _flat_mesh(8)
+    ground = _flat_mesh(12)
     plate = newton.Mesh.create_box(0.9, 0.9, 0.02, duplicate_vertices=False, compute_inertia=False)
     for supplied in (False, True):
         with test.subTest(supplied=supplied):
