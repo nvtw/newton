@@ -12,7 +12,10 @@ fields; the handle hangs on a revolute joint and is built from capsules.
 
 The scene tests a confined pile of concave bodies inside a thin concave container that
 is itself free to move: the walls must hold the pile without letting monkeys pass through
-them, and the full bucket must tip and pour rather than slide.
+them, and the full bucket must tip and pour rather than slide. Collision runs twice per
+frame (120 Hz): monkeys that fall together have no relative speed to predict a contact
+from, and when the lower one lands the upper one closes the gap within one collision
+step, so at 60 Hz an ear can sink past the middle of its neighbour and stay trapped.
 
 The Suzanne model is CC0-1.0 (Khronos glTF sample assets, see
 ``newton/examples/assets/suzanne/suzanne.obj``).
@@ -340,9 +343,9 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
-        parser.add_argument("--substeps", type=int, default=4, help="PhoenX substeps per collision step.")
+        parser.add_argument("--substeps", type=int, default=2, help="PhoenX substeps per collision step.")
         parser.add_argument("--iterations", type=int, default=4, help="Solver iterations per substep.")
-        parser.add_argument("--collision-steps", type=int, default=1, help="Collision steps per frame.")
+        parser.add_argument("--collision-steps", type=int, default=2, help="Collision steps per frame.")
         return parser
 
 
