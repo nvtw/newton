@@ -760,7 +760,7 @@ class ViewerOptix(_PathTracingViewerBackend, ViewerBase):
         )
         if changed:
             self.analytic_light_intensity = analytic_light_intensity
-        changed, headlight_intensity = imgui.slider_float("Headlight", self.headlight_intensity, 0.0, 5.0)
+        changed, headlight_intensity = imgui.slider_float("Headlight", self.headlight_intensity, 0.0, 20.0)
         if changed:
             self.headlight_intensity = headlight_intensity
         changed, emissive_material_intensity = imgui.slider_float(
