@@ -5,9 +5,10 @@
 Command: python -m newton.examples phoenx_suzanne_flood
 
 A launcher in the middle of an open courtyard, just below the eaves, throws Suzanne monkeys
-outward and downward at 6 to 11 m/s, about 500 per simulated second. No throw rises above the
-launcher, so no monkey clears the roof; the monkeys bounce off the arcades and pile up on the
-floor and the galleries until the pile buries the launcher, at about 43,000 monkeys in Sponza. Every
+outward and downward at up to 11 m/s, about 500 per simulated second. Throws toward a nearby
+wall are slower, so no monkey is hammered into it, and no throw rises above the launcher, so
+no monkey clears the roof; the monkeys bounce off the arcades and pile up on the floor and the
+galleries until the pile buries the launcher, at about 43,000 monkeys in Sponza. Every
 monkey is the same concave triangle mesh (999 triangles, ears and open eye sockets included),
 used for rendering and collision alike, and collides through a signed distance field baked
 once for all of them. The courtyard is one static triangle mesh with its own signed distance
@@ -57,7 +58,10 @@ SUZANNE_MASS = 2.0  # [kg]
 FRICTION = 0.5
 CONTACT_GAP = 0.02  # [m]
 SDF_RESOLUTION = 64
-SPEED_MIN, SPEED_MAX = 6.0, 11.0  # throw speed [m/s]
+SPEED_MAX = 11.0  # throw speed [m/s]
+# A throw takes at least this long to reach the wall ahead of its spot [s], so monkeys thrown
+# at a nearby wall are slow instead of being hammered into it.
+WALL_TIME = 0.3
 # Speculative contact reach [m]: monkeys thrown down from the launcher land at up to about
 # 17 m/s; contacts within this reach are found before they pass a 2 cm gap into the pile.
 SPECULATIVE_GAP = 0.25
@@ -292,6 +296,7 @@ def _spawn_kernel(
     origin: wp.vec3,
     radius: float,
     directions: wp.array[wp.vec3],
+    speeds: wp.array[float],
     occupied: wp.array[wp.int32],
     budget: int,
     cap: int,
@@ -317,7 +322,7 @@ def _spawn_kernel(
             counters[2] = counters[2] + 1
             rng = wp.rand_init(4321, frame * n + spot)
             axis = wp.normalize(wp.vec3(wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0)))
-            speed = wp.randf(rng, SPEED_MIN, SPEED_MAX)
+            speed = speeds[spot] * wp.randf(rng, 0.55, 1.0)
             spin = wp.vec3(wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0))
             body_desc = phoenx.BodyDesc()
             body_desc.pose = wp.transform(start, wp.quat_from_axis_angle(axis, wp.randf(rng, 0.0, 6.28)))
@@ -337,6 +342,22 @@ def _spawn_kernel(
                 shape.prototype = prototype
                 phoenx.add_shape(dyn, body, shape)
                 alive[0] = alive[0] + 1
+
+
+@wp.kernel
+def _spot_speed_kernel(
+    environment: wp.uint64,
+    origin: wp.vec3,
+    radius: float,
+    directions: wp.array[wp.vec3],
+    speeds: wp.array[float],
+):
+    """Cap each spot's throw speed so a monkey needs at least ``WALL_TIME`` to reach the wall ahead."""
+    i = wp.tid()
+    direction = directions[i]
+    hit = wp.mesh_query_ray(environment, origin + direction * radius, direction, 1.0e6)
+    room = wp.where(hit.result, hit.t, 1.0e6)
+    speeds[i] = wp.min(room / WALL_TIME, SPEED_MAX)
 
 
 @wp.kernel
@@ -449,6 +470,18 @@ class Example:
         np.fill_diagonal(spacing, np.inf)
         self.launch_radius = self.spawn_reach / float(spacing.min())
         self.directions = wp.array(directions, dtype=wp.vec3)
+        self.speeds = wp.empty(self.spots, dtype=float)
+        walls = wp.Mesh(
+            points=wp.array(np.asarray(environment.vertices), dtype=wp.vec3),
+            indices=wp.array(np.asarray(environment.indices, dtype=np.int32).ravel(), dtype=wp.int32),
+        )
+        wp.launch(
+            _spot_speed_kernel,
+            dim=self.spots,
+            inputs=[walls.id, self.origin, self.launch_radius, self.directions],
+            outputs=[self.speeds],
+        )
+        wp.synchronize_device()  # keep the temporary ray-cast mesh alive until the caps are set
         self.occupied = wp.zeros(self.spots, dtype=wp.int32)
         self.counters = wp.zeros(3, dtype=wp.int32)
         self.alive = wp.zeros(1, dtype=wp.int32)
@@ -499,6 +532,7 @@ class Example:
                 self.origin,
                 self.launch_radius,
                 self.directions,
+                self.speeds,
                 self.occupied,
                 self.budget,
                 self.cap,
