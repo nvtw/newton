@@ -51,7 +51,9 @@ SHAPE_CFG = newton.ModelBuilder.ShapeConfig(
     is_hydroelastic=False,
 )
 MESH_SDF_MAX_RESOLUTION = 512
-MESH_SDF_NARROW_BAND_RANGE = (-0.005, 0.005)
+# Contacts reach both shapes' gaps, so each SDF's outer band and margin cover twice
+# the gap; beyond the band, contacts fall back to slower closest-point mesh queries.
+MESH_SDF_NARROW_BAND_RANGE = (-0.005, 2.0 * SHAPE_CFG.gap)
 # Persist cooked SDFs across runs so the (slow) cook only happens once.
 # Entries are content-addressed, so leftovers from older runs are harmless.
 MESH_SDF_CACHE_DIR = Path(tempfile.gettempdir()) / "newton_sdf_cache"
@@ -96,7 +98,7 @@ def load_mesh_with_sdf(
     mesh.build_sdf(
         max_resolution=MESH_SDF_MAX_RESOLUTION,
         narrow_band_range=MESH_SDF_NARROW_BAND_RANGE,
-        margin=shape_cfg.gap if shape_cfg and shape_cfg.gap is not None else 0.05,
+        margin=2.0 * shape_cfg.gap if shape_cfg and shape_cfg.gap is not None else 0.05,
         cache_dir=MESH_SDF_CACHE_DIR,
     )
     return mesh, center_vec
