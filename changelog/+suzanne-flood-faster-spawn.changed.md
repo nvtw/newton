@@ -1,1 +1,1 @@
-Throw monkeys in the PhoenX Suzanne flood example about twice as fast, at 850 per simulated second, from launch spots spaced so monkeys thrown together never overlap, and render them matte.
+Throw monkeys in the PhoenX Suzanne flood example more gently, at 5 to 8 m/s and below the courtyard walls, 500 per simulated second, from launch spots spaced so monkeys thrown together never overlap, and render them matte.

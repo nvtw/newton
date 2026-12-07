@@ -5,8 +5,8 @@
 Command: python -m newton.examples phoenx_suzanne_flood
 
 A launcher in the middle of an open courtyard throws Suzanne monkeys in every direction at
-8 to 13 m/s, about 850 per simulated second, until 24,000 are alive. The monkeys bounce off
-the arcades, pile up on the floor and the galleries, and land on the sloped roofs. Every
+5 to 8 m/s, about 500 per simulated second, until 24,000 are alive. The throws stay below the
+courtyard walls; the monkeys bounce off the arcades and pile up on the floor and the galleries. Every
 monkey is the same concave triangle mesh (999 triangles, ears and open eye sockets included),
 used for rendering and collision alike, and collides through a signed distance field baked
 once for all of them. The courtyard is one static triangle mesh with its own signed distance
@@ -53,11 +53,11 @@ SUZANNE_MASS = 2.0  # [kg]
 FRICTION = 0.5
 CONTACT_GAP = 0.02  # [m]
 SDF_RESOLUTION = 64
-SPEED_MIN, SPEED_MAX = 8.0, 13.0  # throw speed [m/s]
-# Speculative contact reach [m]: a thrown monkey covers up to SPEED_MAX / 60 s = 0.22 m per frame,
-# so contacts are found before it can pass through a 2 cm gap into the pile.
+SPEED_MIN, SPEED_MAX = 5.0, 8.0  # throw speed [m/s]
+# Speculative contact reach [m]: a monkey falling from the top of its throw (about 9 m) lands at
+# about 13 m/s, 0.22 m per frame, so contacts are found before it passes a 2 cm gap into the pile.
 SPECULATIVE_GAP = 0.25
-ELEVATION_RANGE = (-25.0, 60.0)  # throw elevation [deg]
+ELEVATION_RANGE = (-25.0, 50.0)  # throw elevation [deg]
 GROUND_DEPTH = 1.0  # the ground plane lies this far below the courtyard floor [m]
 SPONZA_SCALE = 0.008  # node scale of the Khronos Sponza asset
 PALETTE = ((0.80, 0.05, 0.04), (0.06, 0.55, 0.10), (0.05, 0.18, 0.80), (0.85, 0.65, 0.04))
@@ -532,7 +532,7 @@ class Example:
         parser = newton.examples.create_parser()
         parser.set_defaults(viewer="optix", optix_max_instances=65536)
         parser.add_argument("--max-bodies", type=int, default=24000, help="Monkeys thrown in total.")
-        parser.add_argument("--spawn-rate", type=float, default=850.0, help="Monkeys thrown per simulated second.")
+        parser.add_argument("--spawn-rate", type=float, default=500.0, help="Monkeys thrown per simulated second.")
         parser.add_argument("--substeps", type=int, default=4, help="Physics substeps per frame.")
         parser.add_argument("--iterations", type=int, default=4, help="Solver iterations per substep.")
         parser.add_argument(
