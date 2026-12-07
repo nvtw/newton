@@ -1,1 +1,1 @@
-Throw monkeys in the PhoenX Suzanne flood example more gently, at 5 to 8 m/s and below the courtyard walls, 500 per simulated second, from launch spots spaced so monkeys thrown together never overlap, and render them matte.
+Drop monkeys in the PhoenX Suzanne flood example from a grid of spawn spots spanning the courtyard just above the eaves, 500 per simulated second at 1 to 4 m/s downward, spaced so monkeys dropped together never overlap, and render them matte.

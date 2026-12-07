@@ -1,1 +1,1 @@
-Throw Suzanne flood monkeys toward nearby walls more slowly, so they no longer get hammered through the single-sided Sponza walls.
+Fix Suzanne flood monkeys being hammered through the single-sided Sponza walls by sideways throws, and hooking into the pile when they land, by dropping them from above with a speculative contact reach that covers their landing speed.

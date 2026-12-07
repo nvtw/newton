@@ -4,11 +4,10 @@
 
 Command: python -m newton.examples phoenx_suzanne_flood
 
-A launcher in the middle of an open courtyard, just below the eaves, throws Suzanne monkeys
-outward and downward at up to 11 m/s, about 500 per simulated second. Throws toward a nearby
-wall are slower, so no monkey is hammered into it, and no throw rises above the launcher, so
-no monkey clears the roof; the monkeys bounce off the arcades and pile up on the floor and the
-galleries until the pile buries the launcher, at about 43,000 monkeys in Sponza. Every
+Suzanne monkeys drop into an open courtyard from a grid of spots spanning it just above the
+eaves, about 500 per simulated second, thrown downward at 1 to 4 m/s with a little sideways
+drift, so none is hammered into a wall or flies over the roof. They pile up on the floor and
+the galleries until the pile reaches the spawn grid. Every
 monkey is the same concave triangle mesh (ears and open eye sockets included), rendered with
 999 triangles and collided as a 499-triangle decimation within 4 mm of it (99th percentile)
 through a signed distance field baked once for all of them. The courtyard is one static triangle mesh with its own signed distance
@@ -58,14 +57,12 @@ SUZANNE_MASS = 2.0  # [kg]
 FRICTION = 0.5
 CONTACT_GAP = 0.02  # [m]
 SDF_RESOLUTION = 64
-SPEED_MAX = 11.0  # throw speed [m/s]
-# A throw takes at least this long to reach the wall ahead of its spot [s], so monkeys thrown
-# at a nearby wall are slow instead of being hammered into it.
-WALL_TIME = 0.3
-# Speculative contact reach [m]: monkeys thrown down from the launcher land at up to about
-# 17 m/s; contacts within this reach are found before they pass a 2 cm gap into the pile.
-SPECULATIVE_GAP = 0.25
-ELEVATION_RANGE = (-50.0, 0.0)  # throw elevation [deg]
+DROP_SPEED_MIN, DROP_SPEED_MAX = 1.0, 4.0  # initial downward speed [m/s]
+DRIFT_SPEED = 0.5  # largest initial sideways speed per axis [m/s]
+# Speculative contact reach [m]: monkeys dropped from the spawn grid land at up to about
+# 16 m/s, 0.27 m per frame; a reach beyond that finds their contacts before they pass a 2 cm
+# gap into the pile (at 0.25 m, landing monkeys hooked into the pile up to 37 mm deep).
+SPECULATIVE_GAP = 0.35
 GROUND_DEPTH = 1.0  # the ground plane lies this far below the courtyard floor [m]
 SPONZA_SCALE = 0.008  # node scale of the Khronos Sponza asset
 PALETTE = ((0.62, 0.20, 0.16), (0.13, 0.29, 0.17), (0.22, 0.31, 0.55), (0.85, 0.65, 0.04))
@@ -268,16 +265,12 @@ def courtyard_mesh() -> newton.Mesh:
     )
 
 
-def launch_directions(count: int) -> np.ndarray:
-    """Unit throw directions spread evenly over the elevation band (Fibonacci spiral)."""
-    low, high = (math.sin(math.radians(e)) for e in ELEVATION_RANGE)
-    golden = math.pi * (3.0 - math.sqrt(5.0))
-    directions = []
-    for i in range(count):
-        z = low + (high - low) * (i + 0.5) / count
-        r = math.sqrt(1.0 - z * z)
-        directions.append((r * math.cos(golden * i), r * math.sin(golden * i), z))
-    return np.asarray(directions, dtype=np.float32)
+def spawn_spots(center: tuple[float, float, float], half: tuple[float, float], spacing: float) -> np.ndarray:
+    """Spawn spots on a horizontal grid of half size ``half`` around ``center``, at least
+    ``spacing`` apart so monkeys dropped in the same frame never overlap [m]."""
+    xs, ys = (np.linspace(-h, h, int(2.0 * h // spacing) + 1) if h > 0.0 else np.zeros(1) for h in half)
+    grid = np.stack(np.meshgrid(xs + center[0], ys + center[1], indexing="ij"), axis=-1).reshape(-1, 2)
+    return np.column_stack([grid, np.full(len(grid), center[2])]).astype(np.float32)
 
 
 @wp.kernel
@@ -285,9 +278,7 @@ def _occupied_spots_kernel(
     dyn: phoenx.DynamicsData,
     body_q: wp.array[wp.transform],
     body_start: int,
-    origin: wp.vec3,
-    radius: float,
-    directions: wp.array[wp.vec3],
+    spots: wp.array[wp.vec3],
     reach: float,
     occupied: wp.array[wp.int32],
 ):
@@ -296,18 +287,15 @@ def _occupied_spots_kernel(
     if not phoenx.is_body_active(dyn, body):
         return
     position = wp.transform_get_translation(body_q[body])
-    for spot in range(directions.shape[0]):
-        if wp.length(position - (origin + directions[spot] * radius)) < reach:
+    for spot in range(spots.shape[0]):
+        if wp.length(position - spots[spot]) < reach:
             occupied[spot] = 1
 
 
 @wp.kernel
 def _spawn_kernel(
     dyn: phoenx.DynamicsData,
-    origin: wp.vec3,
-    radius: float,
-    directions: wp.array[wp.vec3],
-    speeds: wp.array[float],
+    spots: wp.array[wp.vec3],
     occupied: wp.array[wp.int32],
     budget: int,
     cap: int,
@@ -316,28 +304,30 @@ def _spawn_kernel(
     counters: wp.array[wp.int32],
     alive: wp.array[wp.int32],
 ):
-    """Throw up to ``budget`` monkeys from spots no live monkey overlaps.
+    """Drop up to ``budget`` monkeys from spots no live monkey overlaps.
 
     ``counters`` holds ``[frame, spawned this frame, total spawned]``. One thread visits the
     spots in a fixed order: device-side :func:`phoenx.add_body` hands out rows in call order,
     so a serial loop keeps the spawned set and its body rows deterministic.
     """
-    n = directions.shape[0]
+    n = spots.shape[0]
     frame = counters[0]
     for i in range(n):
         spot = (i + frame * 17) % n
-        direction = directions[spot]
-        start = origin + direction * radius
         if occupied[spot] == 0 and counters[1] < budget and counters[2] < cap:
             counters[1] = counters[1] + 1
             counters[2] = counters[2] + 1
             rng = wp.rand_init(4321, frame * n + spot)
             axis = wp.normalize(wp.vec3(wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0), wp.randf(rng, -1.0, 1.0)))
-            speed = speeds[spot] * wp.randf(rng, 0.55, 1.0)
+            velocity = wp.vec3(
+                wp.randf(rng, -DRIFT_SPEED, DRIFT_SPEED),
+                wp.randf(rng, -DRIFT_SPEED, DRIFT_SPEED),
+                -wp.randf(rng, DROP_SPEED_MIN, DROP_SPEED_MAX),
+            )
             spin = wp.vec3(wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0), wp.randf(rng, -4.0, 4.0))
             body_desc = phoenx.BodyDesc()
-            body_desc.pose = wp.transform(start, wp.quat_from_axis_angle(axis, wp.randf(rng, 0.0, 6.28)))
-            body_desc.velocity = wp.spatial_vector(direction * speed, spin)
+            body_desc.pose = wp.transform(spots[spot], wp.quat_from_axis_angle(axis, wp.randf(rng, 0.0, 6.28)))
+            body_desc.velocity = wp.spatial_vector(velocity, spin)
             body_desc.mass = SUZANNE_MASS
             body_desc.inertia = inertia
             body = phoenx.add_body(dyn, body_desc)
@@ -353,22 +343,6 @@ def _spawn_kernel(
                 shape.prototype = prototype
                 phoenx.add_shape(dyn, body, shape)
                 alive[0] = alive[0] + 1
-
-
-@wp.kernel
-def _spot_speed_kernel(
-    environment: wp.uint64,
-    origin: wp.vec3,
-    radius: float,
-    directions: wp.array[wp.vec3],
-    speeds: wp.array[float],
-):
-    """Cap each spot's throw speed so a monkey needs at least ``WALL_TIME`` to reach the wall ahead."""
-    i = wp.tid()
-    direction = directions[i]
-    hit = wp.mesh_query_ray(environment, origin + direction * radius, direction, 1.0e6)
-    room = wp.where(hit.result, hit.t, 1.0e6)
-    speeds[i] = wp.min(room / WALL_TIME, SPEED_MAX)
 
 
 @wp.kernel
@@ -403,11 +377,12 @@ class Example:
         builder = newton.ModelBuilder()
         environment = None if args.procedural else sponza_mesh()
         self.uses_sponza = environment is not None
+        # Monkeys drop from a grid over the open courtyard, just above the eaves.
         if environment is None:
             environment = courtyard_mesh()
-            self.origin = wp.vec3(0.0, 0.0, 6.5)
+            spawn_center, spawn_half = (0.0, 0.0, 9.0), (7.0, 2.6)
         else:
-            self.origin = wp.vec3(-0.5, 0.3, 10.0)
+            spawn_center, spawn_half = (-0.55, 0.28, 10.8), (6.2, 1.0)
         points = np.asarray(environment.vertices)
         self.floor_z = float(points[:, 2].min())
         builder.add_ground_plane(height=self.floor_z - GROUND_DEPTH)
@@ -475,27 +450,9 @@ class Example:
 
         # A monkey thrown from a spot overlaps a live one whose center is within two bounding radii.
         self.spawn_reach = 2.0 * float(np.linalg.norm(np.asarray(self.monkey.vertices), axis=1).max())
-        # Spots sit on a sphere around the launcher, at least spawn_reach apart so monkeys thrown
-        # in the same frame never overlap; a spot is reused once no live monkey overlaps it.
-        self.spots = args.launch_spots
-        directions = launch_directions(self.spots)
-        spacing = np.linalg.norm(directions[:, None] - directions[None], axis=-1)
-        np.fill_diagonal(spacing, np.inf)
-        self.launch_radius = self.spawn_reach / float(spacing.min())
-        self.directions = wp.array(directions, dtype=wp.vec3)
-        self.speeds = wp.empty(self.spots, dtype=float)
-        walls = wp.Mesh(
-            points=wp.array(np.asarray(environment.vertices), dtype=wp.vec3),
-            indices=wp.array(np.asarray(environment.indices, dtype=np.int32).ravel(), dtype=wp.int32),
-        )
-        wp.launch(
-            _spot_speed_kernel,
-            dim=self.spots,
-            inputs=[walls.id, self.origin, self.launch_radius, self.directions],
-            outputs=[self.speeds],
-        )
-        wp.synchronize_device()  # keep the temporary ray-cast mesh alive until the caps are set
-        self.occupied = wp.zeros(self.spots, dtype=wp.int32)
+        # A spot is reused once no live monkey overlaps it.
+        self.spots = wp.array(spawn_spots(spawn_center, spawn_half, self.spawn_reach), dtype=wp.vec3)
+        self.occupied = wp.zeros(self.spots.shape[0], dtype=wp.int32)
         self.counters = wp.zeros(3, dtype=wp.int32)
         self.alive = wp.zeros(1, dtype=wp.int32)
         self.xforms = wp.zeros(capacity, dtype=wp.transform)
@@ -505,7 +462,7 @@ class Example:
 
         viewer.set_model(self.model)
         if self.uses_sponza:
-            # Inside the courtyard's west end, above the highest throws.
+            # Inside the courtyard's west end, at the height of the spawn grid.
             viewer.set_camera(wp.vec3(-7.6, 0.3, 10.4), pitch=-34.0, yaw=0.0)
             if isinstance(viewer, newton.viewer.ViewerOptix):
                 # The courtyard is 3.4 m wide and 11.4 m deep: point the noon sun along its length
@@ -530,9 +487,7 @@ class Example:
                 self.dyn,
                 self.state_0.body_q,
                 self.body_start,
-                self.origin,
-                self.launch_radius,
-                self.directions,
+                self.spots,
                 self.spawn_reach,
                 self.occupied,
             ],
@@ -542,10 +497,7 @@ class Example:
             dim=1,
             inputs=[
                 self.dyn,
-                self.origin,
-                self.launch_radius,
-                self.directions,
-                self.speeds,
+                self.spots,
                 self.occupied,
                 self.budget,
                 self.cap,
@@ -644,9 +596,6 @@ class Example:
         parser.add_argument("--spawn-rate", type=float, default=500.0, help="Monkeys thrown per simulated second.")
         parser.add_argument("--substeps", type=int, default=4, help="Physics substeps per frame.")
         parser.add_argument("--iterations", type=int, default=4, help="Solver iterations per substep.")
-        parser.add_argument(
-            "--launch-spots", type=int, default=48, help="Spawn spots around the launcher; more allow faster spawning."
-        )
         parser.add_argument("--pairs-per-body", type=int, default=32, help="Broad-phase pair capacity per monkey.")
         parser.add_argument("--contacts-per-body", type=int, default=128, help="Rigid contact capacity per monkey.")
         parser.add_argument(
