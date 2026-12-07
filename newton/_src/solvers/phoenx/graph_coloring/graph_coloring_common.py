@@ -135,20 +135,15 @@ def partitioning_adjacency_count_kernel(
         wp.atomic_add(adjacency_section_end_indices, vertex, 1)
 
 
-@wp.kernel(enable_backward=False)
-def partitioning_adjacency_store_kernel(
+@wp.func
+def _adjacency_store_element(
+    tid: int,
     adjacency_section_end_indices: wp.array[int],
     vertex_to_adjacent_elements: wp.array[int],
     partition_data_concat: wp.array[wp.int64],
     color_tags: wp.array[wp.int32],
     elements: wp.array[ElementInteractionData],
-    num_elements: wp.array[int],
 ):
-    tid = wp.tid()
-
-    if tid >= num_elements[0]:
-        return
-
     el = elements[tid]
     for j in range(MAX_BODIES):
         vertex = element_interaction_data_get(el, j)
@@ -161,6 +156,52 @@ def partitioning_adjacency_store_kernel(
     partition_data_concat[tid] = _UNPARTITIONED | wp.int64(tid)
     # Mirror of colour bits for the greedy kernel's 4-byte hot-path reads.
     color_tags[tid] = wp.int32(0)
+
+
+@wp.kernel(enable_backward=False)
+def partitioning_adjacency_store_kernel(
+    adjacency_section_end_indices: wp.array[int],
+    vertex_to_adjacent_elements: wp.array[int],
+    partition_data_concat: wp.array[wp.int64],
+    color_tags: wp.array[wp.int32],
+    elements: wp.array[ElementInteractionData],
+    num_elements: wp.array[int],
+):
+    tid = wp.tid()
+    if tid >= num_elements[0]:
+        return
+    _adjacency_store_element(
+        tid, adjacency_section_end_indices, vertex_to_adjacent_elements, partition_data_concat, color_tags, elements
+    )
+
+
+@wp.kernel(enable_backward=False)
+def incremental_adjacency_store_and_reset_kernel(
+    adjacency_section_end_indices: wp.array[int],
+    vertex_to_adjacent_elements: wp.array[int],
+    partition_data_concat: wp.array[wp.int64],
+    color_tags: wp.array[wp.int32],
+    elements: wp.array[ElementInteractionData],
+    num_elements: wp.array[int],
+    interaction_id_to_partition: wp.array[int],
+    remaining_ids: wp.array[int],
+    current_color: wp.array[int],
+    num_remaining: wp.array[int],
+    partition_count: wp.array[int],
+):
+    """Store the adjacency and reset the incremental loop state in one pass."""
+    tid = wp.tid()
+    if tid == 0:
+        current_color[0] = 0
+        num_remaining[0] = num_elements[0]
+        partition_count[0] = 0
+    if tid >= num_elements[0]:
+        return
+    _adjacency_store_element(
+        tid, adjacency_section_end_indices, vertex_to_adjacent_elements, partition_data_concat, color_tags, elements
+    )
+    interaction_id_to_partition[tid] = -1
+    remaining_ids[tid] = tid
 
 
 # Jones-Plassmann MIS kernel (shared).
@@ -821,19 +862,6 @@ def partitioning_coloring_incremental_kernel(
 
 
 @wp.kernel(enable_backward=False)
-def incremental_init_kernel(
-    current_color: wp.array[int],
-    num_remaining: wp.array[int],
-    partition_count: wp.array[int],
-    num_elements: wp.array[int],
-):
-    """Single-thread loop-state init."""
-    current_color[0] = 0
-    num_remaining[0] = num_elements[0]
-    partition_count[0] = 0
-
-
-@wp.kernel(enable_backward=False)
 def warm_start_periodic_invalidate_kernel(
     invalidate_counter: wp.array[int],
     cache_num_entries: wp.array[int],
@@ -898,17 +926,6 @@ def incremental_begin_sweep_kernel(
 
 
 @wp.kernel(enable_backward=False)
-def incremental_fill_minus_one_kernel(
-    arr: wp.array[int],
-    num_elements: wp.array[int],
-):
-    tid = wp.tid()
-    if tid >= num_elements[0]:
-        return
-    arr[tid] = -1
-
-
-@wp.kernel(enable_backward=False)
 def incremental_init_remaining_ids_kernel(
     remaining_ids: wp.array[int],
     num_elements: wp.array[int],
@@ -931,9 +948,14 @@ def incremental_reset_loop_state_csr_kernel(
     color_starts: wp.array[int],
     overflow_flag: wp.array[int],
     num_elements: wp.array[int],
+    greedy_color_count: wp.array[int],
+    greedy_color_offsets: wp.array[int],
 ):
-    """Reset per-element coloring state and CSR build scalars."""
+    """Reset per-element coloring state, the greedy colour counters and CSR build scalars."""
     tid = wp.tid()
+    if tid < greedy_color_count.shape[0]:
+        greedy_color_count[tid] = wp.int32(0)
+        greedy_color_offsets[tid] = wp.int32(0)
     if tid == wp.int32(0):
         current_color[0] = wp.int32(0)
         num_remaining[0] = num_elements[0]

@@ -44,15 +44,13 @@ from newton._src.solvers.phoenx.graph_coloring.graph_coloring_common import (
     greedy_overflow_spill_kernel,
     greedy_reset_init_kernel,
     greedy_scatter_elements_by_color_kernel,
+    incremental_adjacency_store_and_reset_kernel,
     incremental_begin_sweep_kernel,
-    incremental_fill_minus_one_kernel,
-    incremental_init_kernel,
     incremental_init_remaining_ids_kernel,
     incremental_reset_loop_state_csr_kernel,
     incremental_tile_compact_csr_and_advance_kernel,
     incremental_tile_compact_remaining_and_advance_kernel,
     partitioning_adjacency_count_kernel,
-    partitioning_adjacency_store_kernel,
     partitioning_coloring_incremental_greedy_kernel,
     partitioning_coloring_incremental_kernel,
     partitioning_prepare_kernel,
@@ -676,7 +674,7 @@ class IncrementalContactPartitioner:
         scan_variable_length(self._adjacency_section_end_indices, num_elements, inclusive=False)
 
         wp.launch(
-            partitioning_adjacency_store_kernel,
+            incremental_adjacency_store_and_reset_kernel,
             dim=self.max_num_interactions,
             inputs=[
                 self._adjacency_section_end_indices,
@@ -685,28 +683,12 @@ class IncrementalContactPartitioner:
                 self._color_tags,
                 elements,
                 num_elements,
+                self._interaction_id_to_partition,
+                self._remaining_ids,
+                self._current_color,
+                self._num_remaining,
+                self._partition_count,
             ],
-            device=self._overflow_flag.device,
-        )
-
-        wp.launch(
-            incremental_fill_minus_one_kernel,
-            dim=self.max_num_interactions,
-            inputs=[self._interaction_id_to_partition, num_elements],
-            device=self._overflow_flag.device,
-        )
-
-        wp.launch(
-            incremental_init_remaining_ids_kernel,
-            dim=self.max_num_interactions,
-            inputs=[self._remaining_ids, num_elements],
-            device=self._overflow_flag.device,
-        )
-
-        wp.launch(
-            incremental_init_kernel,
-            dim=1,
-            inputs=[self._current_color, self._num_remaining, self._partition_count, num_elements],
             device=self._overflow_flag.device,
         )
 
@@ -895,7 +877,7 @@ class IncrementalContactPartitioner:
         """Capture-safe body of :meth:`build_csr` (no host reads)."""
         wp.launch(
             incremental_reset_loop_state_csr_kernel,
-            dim=self.max_num_interactions,
+            dim=max(self.max_num_interactions, int(GREEDY_MAX_COLORS)),
             inputs=[
                 self._partition_data_concat,
                 self._color_tags,
@@ -906,6 +888,8 @@ class IncrementalContactPartitioner:
                 self._color_starts,
                 self._overflow_flag,
                 self._num_elements,
+                self._greedy_color_count,
+                self._greedy_color_offsets,
             ],
             device=self._overflow_flag.device,
         )
@@ -992,19 +976,8 @@ class IncrementalContactPartitioner:
     def _build_csr_greedy_inner(self) -> None:
         """Capture-safe body of :meth:`build_csr_greedy`."""
         wp.launch(
-            greedy_reset_init_kernel,
-            dim=int(GREEDY_MAX_COLORS),
-            inputs=[
-                self._overflow_flag,
-                self._greedy_color_count,
-                self._greedy_color_offsets,
-                int(GREEDY_MAX_COLORS),
-            ],
-            device=self._overflow_flag.device,
-        )
-        wp.launch(
             incremental_reset_loop_state_csr_kernel,
-            dim=self.max_num_interactions,
+            dim=max(self.max_num_interactions, int(GREEDY_MAX_COLORS)),
             inputs=[
                 self._partition_data_concat,
                 self._color_tags,
@@ -1015,6 +988,8 @@ class IncrementalContactPartitioner:
                 self._color_starts,
                 self._overflow_flag,
                 self._num_elements,
+                self._greedy_color_count,
+                self._greedy_color_offsets,
             ],
             device=self._overflow_flag.device,
         )

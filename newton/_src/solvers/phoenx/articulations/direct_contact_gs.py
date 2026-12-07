@@ -74,7 +74,16 @@ def _build_direct_contact_candidates_kernel(
     interactions: wp.array2d[wp.int32],
     reset_owner: wp.bool,
 ):
+    # One thread per slot of the largest of the contact, response and schedule capacities.
     column = wp.tid()
+    if column < response.contact_mechanism.shape[0]:
+        response.contact_mechanism[column] = wp.int32(-1)
+        response.contact_column[column] = wp.int32(-1)
+    if column < response.column_mechanism0.shape[0]:
+        response.column_mechanism0[column] = wp.int32(-1)
+        response.column_mechanism1[column] = wp.int32(-1)
+    if column >= interactions.shape[0]:
+        return
     if reset_owner:
         columns.articulation_owner[column] = wp.int32(-1)
     if column >= num_columns[0]:
@@ -1218,14 +1227,10 @@ class DirectContactRunSchedule:
         response topology or the bodies' inverse mass or motion type.
         """
         self.section_end.zero_()
-        self.response.contact_mechanism.fill_(-1)
-        self.response.contact_column.fill_(-1)
-        self.response.column_mechanism0.fill_(-1)
-        self.response.column_mechanism1.fill_(-1)
         self.response.reset_rhs_tasks()
         wp.launch(
             _build_direct_contact_candidates_kernel,
-            dim=self.capacity,
+            dim=max(self.capacity, self.response.contact_mechanism.shape[0], self.response.column_mechanism0.shape[0]),
             inputs=[
                 columns,
                 self.response.data,
