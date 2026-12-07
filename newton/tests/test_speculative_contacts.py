@@ -1320,6 +1320,34 @@ def test_speculative_mesh_sdf_candidates(test, device):
     test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
 
+def test_speculative_mesh_sdf_pair_search_keeps_capped_reach(test, device):
+    """Admit mesh-SDF contacts within one capped extension when both shapes approach."""
+    cap = 0.1
+    counts = {}
+    for separation in (0.09, 0.15):
+        cube = newton.Mesh.create_box(0.05, compute_normals=False, compute_uvs=False)
+        cube.build_sdf(device=device, max_resolution=32)
+        builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+        builder.rigid_gap = 0.0
+        offset = 0.5 * separation + 0.05
+        body_a = builder.add_body(xform=wp.transform(wp.vec3(-offset, 0.0, 0.0)))
+        builder.add_shape_mesh(body_a, mesh=cube)
+        builder.body_qd[body_a] = (10.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        body_b = builder.add_body(xform=wp.transform(wp.vec3(offset, 0.0, 0.0)))
+        builder.add_shape_mesh(body_b, mesh=cube)
+        builder.body_qd[body_b] = (-10.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        model = builder.finalize(device=device)
+
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", speculative_contact_gap_max=cap)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts, dt=0.02)
+        counts[separation] = int(contacts.rigid_contact_count.numpy()[0])
+
+    # Each shape's own extension reaches the cap, but admission predicts at most one cap per pair.
+    test.assertGreater(counts[0.09], 0)
+    test.assertEqual(counts[0.15], 0)
+
+
 def test_speculative_axial_shapes_reach_triangle_mesh(test, device):
     """Retain separated sphere and capsule contacts against a triangle mesh."""
     for shape_type in ("sphere", "capsule"):
@@ -1893,6 +1921,12 @@ add_function_test(
     TestSpeculativeMeshContacts,
     "test_speculative_mesh_sdf_candidates",
     test_speculative_mesh_sdf_candidates,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sdf_pair_search_keeps_capped_reach",
+    test_speculative_mesh_sdf_pair_search_keeps_capped_reach,
     devices=get_cuda_test_devices(),
 )
 add_function_test(

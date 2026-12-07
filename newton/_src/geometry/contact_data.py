@@ -195,6 +195,23 @@ def contact_separation(contact_data: ContactData) -> float:
 
 
 @wp.func
+def speculative_pair_search_gap(
+    search_gap_a: float, search_gap_b: float, base_gap_a: float, base_gap_b: float, extension_cap: float
+) -> float:
+    """Return a pair's search gap: authored gaps plus at most one capped speculative extension [m].
+
+    Each shape's search gap carries its own extension, capped at ``extension_cap``, but speculative
+    admission (:func:`compute_contact_predictive_score`) predicts at most ``extension_cap`` per pair,
+    so a search beyond the authored gaps plus that cap finds nothing it would admit.
+    """
+    search_gap_sum = search_gap_a + search_gap_b
+    base_gap_sum = base_gap_a + base_gap_b
+    if search_gap_sum - base_gap_sum <= extension_cap:
+        return search_gap_sum
+    return base_gap_sum + extension_cap
+
+
+@wp.func
 def mesh_search_envelope(gap_sum: float, margin_sum: float) -> float:
     """Allow for float32 rounding in the writer's inclusive margin subtraction."""
     if margin_sum == 0.0:

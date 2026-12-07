@@ -4590,6 +4590,12 @@ class NarrowPhase:
                                 shape_transform,
                                 shape_source,
                                 shape_gap,
+                                shape_base_gap,
+                                (
+                                    max_speculative_extension
+                                    if self.speculative and self.speculative_contact_velocity_filter
+                                    else float("inf")
+                                ),
                                 texture_sdf_data,
                                 self._texture_sdf_cell_bounds,
                                 self._mesh_edge_cluster_extents,

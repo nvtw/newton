@@ -8,7 +8,13 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from ..geometry.contact_data import SHAPE_PAIR_HFIELD_BIT, SHAPE_PAIR_INDEX_MASK, ContactData, mesh_search_envelope
+from ..geometry.contact_data import (
+    SHAPE_PAIR_HFIELD_BIT,
+    SHAPE_PAIR_INDEX_MASK,
+    ContactData,
+    mesh_search_envelope,
+    speculative_pair_search_gap,
+)
 from ..geometry.sdf_texture import (
     TextureSDFCellBounds,
     TextureSDFData,
@@ -1908,6 +1914,8 @@ def mark_mesh_mesh_edge_modes(
     shape_transform: wp.array[wp.transform],
     shape_source: wp.array[wp.uint64],
     shape_gap: wp.array[float],
+    shape_base_gap: wp.array[float],
+    pair_extension_cap: float,
     texture_sdf_table: wp.array[TextureSDFData],
     texture_sdf_cell_bounds: wp.array[TextureSDFCellBounds],
     mesh_edge_cluster_extents: wp.array[wp.vec4],
@@ -1998,9 +2006,14 @@ def mark_mesh_mesh_edge_modes(
                 edge_radius_scale = wp.max(
                     wp.max(wp.abs(inv_sdf_scale[0]), wp.abs(inv_sdf_scale[1])), wp.abs(inv_sdf_scale[2])
                 ) * wp.max(wp.max(wp.abs(mesh_scale_tri[0]), wp.abs(mesh_scale_tri[1])), wp.abs(mesh_scale_tri[2]))
-                contact_threshold = mesh_search_envelope(
-                    shape_gap[shape_a] + shape_gap[shape_b], scale_data_tri[3] + scale_data_sdf[3]
+                pair_gap = speculative_pair_search_gap(
+                    shape_gap[shape_a],
+                    shape_gap[shape_b],
+                    shape_base_gap[shape_a],
+                    shape_base_gap[shape_b],
+                    pair_extension_cap,
                 )
+                contact_threshold = mesh_search_envelope(pair_gap, scale_data_tri[3] + scale_data_sdf[3])
                 threshold_unscaled = contact_threshold / min_sdf_scale
                 sdf_lower = texture_sdf.sdf_box_lower
                 sdf_upper = texture_sdf.sdf_box_upper
@@ -2531,8 +2544,17 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
             else:
                 has_hfield = False
 
-            gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
             base_gap_sum = shape_base_gap[shape_a] + shape_base_gap[shape_b]
+            if wp.static(speculative):
+                gap_sum = speculative_pair_search_gap(
+                    shape_gap[shape_a],
+                    shape_gap[shape_b],
+                    shape_base_gap[shape_a],
+                    shape_base_gap[shape_b],
+                    max_speculative_extension,
+                )
+            else:
+                gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
 
             for mode in range(2):
                 tri_shape = shape_a if mode == 0 else shape_b
@@ -3142,8 +3164,17 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
             else:
                 has_hfield = False
 
-            gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
             base_gap_sum = shape_base_gap[shape_a] + shape_base_gap[shape_b]
+            if wp.static(speculative):
+                gap_sum = speculative_pair_search_gap(
+                    shape_gap[shape_a],
+                    shape_gap[shape_b],
+                    shape_base_gap[shape_a],
+                    shape_base_gap[shape_b],
+                    max_speculative_extension,
+                )
+            else:
+                gap_sum = shape_gap[shape_a] + shape_gap[shape_b]
 
             for mode in range(2):
                 # A mode whose edge search provably accepts nothing (see
