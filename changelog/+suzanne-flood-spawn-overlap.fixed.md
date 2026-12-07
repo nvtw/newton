@@ -1,0 +1,1 @@
+Fix the PhoenX Suzanne flood example throwing new monkeys into monkeys that rest or bounce back near a launch spot, which left pairs locked 30 to 60 mm deep in each other and kept the settled pile awake.

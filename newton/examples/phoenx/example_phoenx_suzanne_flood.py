@@ -219,12 +219,34 @@ def launch_directions(count: int) -> np.ndarray:
 
 
 @wp.kernel
+def _occupied_spots_kernel(
+    dyn: phoenx.DynamicsData,
+    body_q: wp.array[wp.transform],
+    body_start: int,
+    origin: wp.vec3,
+    radius: float,
+    directions: wp.array[wp.vec3],
+    reach: float,
+    occupied: wp.array[wp.int32],
+):
+    """Flag the spots a live monkey is close enough to overlap a monkey thrown from there."""
+    body = body_start + wp.tid()
+    if not phoenx.is_body_active(dyn, body):
+        return
+    position = wp.transform_get_translation(body_q[body])
+    for spot in range(directions.shape[0]):
+        if wp.length(position - (origin + directions[spot] * radius)) < reach:
+            occupied[spot] = 1
+
+
+@wp.kernel
 def _spawn_kernel(
     dyn: phoenx.DynamicsData,
     body_q: wp.array[wp.transform],
     origin: wp.vec3,
     radius: float,
     directions: wp.array[wp.vec3],
+    occupied: wp.array[wp.int32],
     spot_body: wp.array[wp.int32],
     budget: int,
     cap: int,
@@ -233,7 +255,7 @@ def _spawn_kernel(
     counters: wp.array[wp.int32],
     alive: wp.array[wp.int32],
 ):
-    """Throw up to ``budget`` monkeys from spots whose last monkey has flown clear.
+    """Throw up to ``budget`` monkeys from unoccupied spots whose last monkey has flown clear.
 
     ``counters`` holds ``[frame, spawned this frame, total spawned]``. One thread visits the
     spots in a fixed order: device-side :func:`phoenx.add_body` hands out rows in call order,
@@ -246,8 +268,8 @@ def _spawn_kernel(
         direction = directions[spot]
         start = origin + direction * radius
         last = spot_body[spot]
-        clear = True
-        if last >= 0 and phoenx.is_body_active(dyn, last):
+        clear = occupied[spot] == 0
+        if clear and last >= 0 and phoenx.is_body_active(dyn, last):
             if wp.length(wp.transform_get_translation(body_q[last]) - start) < LAUNCH_CLEARANCE:
                 clear = False
         if clear and counters[1] < budget and counters[2] < cap:
@@ -369,6 +391,9 @@ class Example:
         self.launch_radius = math.sqrt(self.spots * SPOT_AREA / (2.0 * math.pi * (high - low)))
         self.directions = wp.array(launch_directions(self.spots), dtype=wp.vec3)
         self.spot_body = wp.full(self.spots, -1, dtype=wp.int32)
+        self.occupied = wp.zeros(self.spots, dtype=wp.int32)
+        # A monkey thrown from a spot overlaps a live one whose center is within two bounding radii.
+        self.spawn_reach = 2.0 * float(np.linalg.norm(np.asarray(self.monkey.vertices), axis=1).max())
         self.counters = wp.zeros(3, dtype=wp.int32)
         self.alive = wp.zeros(1, dtype=wp.int32)
         self.xforms = wp.zeros(capacity, dtype=wp.transform)
@@ -389,6 +414,21 @@ class Example:
             self.graph = capture.graph
 
     def simulate(self):
+        self.occupied.zero_()
+        wp.launch(
+            _occupied_spots_kernel,
+            dim=self.cap,
+            inputs=[
+                self.dyn,
+                self.state_0.body_q,
+                self.body_start,
+                self.origin,
+                self.launch_radius,
+                self.directions,
+                self.spawn_reach,
+                self.occupied,
+            ],
+        )
         wp.launch(
             _spawn_kernel,
             dim=1,
@@ -398,6 +438,7 @@ class Example:
                 self.origin,
                 self.launch_radius,
                 self.directions,
+                self.occupied,
                 self.spot_body,
                 self.budget,
                 self.cap,
