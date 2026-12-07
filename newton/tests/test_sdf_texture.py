@@ -438,7 +438,7 @@ def test_texture_sdf_construction(test, device):
 
 
 def test_texture_sdf_integer_voxel_sampling(test, device):
-    """Match direct voxel reads to interpolation within float32 rounding."""
+    """Match direct voxel reads to interpolation within one quantization step."""
     mesh = _create_box_mesh()
     wp_mesh = wp.Mesh(
         points=wp.array(mesh.vertices, dtype=wp.vec3, device=device),
@@ -470,7 +470,10 @@ def test_texture_sdf_integer_voxel_sampling(test, device):
         device=device,
     )
 
-    np.testing.assert_allclose(direct.numpy(), interpolated.numpy(), rtol=2.0e-5, atol=2.0e-6)
+    # A vertex shared with a coarse-grid cell can be read from its float coarse value
+    # on one path and its uint16 subgrid texel on the other: one quantization step apart.
+    quantization_step = float(tex_sdf.subgrids_sdf_value_range) / 65535.0
+    np.testing.assert_allclose(direct.numpy(), interpolated.numpy(), rtol=0.0, atol=quantization_step)
 
 
 def test_texture_voxel_corners_match_across_coarse_fine_boundary(test, device):
@@ -1448,6 +1451,42 @@ def test_uint16_vs_float32_texture_accuracy(test, device):
         test.assertLess(mean_angle, 1.0, f"UINT16 vs FLOAT32 mean gradient angle: {mean_angle:.4f} deg")
 
 
+def test_uint16_texture_covers_narrow_band_subgrids(test, device):
+    """Quantized subgrids keep the values of samples a subgrid radius past the band.
+
+    A subgrid is kept when its center lies within the band plus its radius, so its
+    far corner lies up to two radii past the band. A narrow band makes the subgrid
+    radius dominate, and the box's corners are far from its surface.
+    """
+    mesh = _create_box_mesh()
+    wp_mesh = wp.Mesh(
+        points=wp.array(mesh.vertices, dtype=wp.vec3, device=device),
+        indices=wp.array(mesh.indices, dtype=wp.int32, device=device),
+        support_winding_number=True,
+    )
+    textures = [
+        create_texture_sdf_from_mesh(
+            wp_mesh,
+            margin=0.3,
+            narrow_band_range=(-0.01, 0.01),
+            max_resolution=32,
+            quantization_mode=mode,
+            device=device,
+        )[0]
+        for mode in (QuantizationMode.FLOAT32, QuantizationMode.UINT16)
+    ]
+    rng = np.random.default_rng(3)
+    query_np = rng.uniform(-0.75, 0.75, size=(20000, 3)).astype(np.float32)
+    query_points = wp.array(query_np, dtype=wp.vec3, device=device)
+    values = []
+    for texture in textures:
+        result = wp.zeros(len(query_np), dtype=float, device=device)
+        wp.launch(_sample_texture_sdf_kernel, dim=len(query_np), inputs=[texture, query_points, result], device=device)
+        values.append(result.numpy())
+    test.assertGreater(float(np.max(values[0])), 0.2)
+    np.testing.assert_allclose(values[1], values[0], atol=1.0e-4)
+
+
 def _generate_sphere_query_points(radius: float = 0.5, num_points: int = 3000, seed: int = 42) -> np.ndarray:
     """Generate random query points distributed around a sphere surface."""
     rng = np.random.default_rng(seed)
@@ -1954,6 +1993,12 @@ add_function_test(TestTextureSDF, "test_uint16_vs_nanovdb_distance", test_uint16
 add_function_test(TestTextureSDF, "test_uint16_vs_nanovdb_gradient", test_uint16_vs_nanovdb_gradient, devices=devices)
 add_function_test(
     TestTextureSDF, "test_uint16_vs_float32_texture_accuracy", test_uint16_vs_float32_texture_accuracy, devices=devices
+)
+add_function_test(
+    TestTextureSDF,
+    "test_uint16_texture_covers_narrow_band_subgrids",
+    test_uint16_texture_covers_narrow_band_subgrids,
+    devices=devices,
 )
 add_function_test(
     TestTextureSDF, "test_build_sdf_texture_format_parameter", test_build_sdf_texture_format_parameter, devices=devices

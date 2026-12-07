@@ -101,7 +101,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-CACHE_FORMAT_VERSION: int = 2
+CACHE_FORMAT_VERSION: int = 3
 """Version of the on-disk cooked-SDF cache format.
 
 Bump when the dictionary returned by

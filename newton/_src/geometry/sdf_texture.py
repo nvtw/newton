@@ -2276,9 +2276,10 @@ def _build_sparse_sdf(
     required_np = subgrid_required.numpy()
     num_required = int(np.sum(required_np))
 
-    # Conservative quantization bounds from narrow band range
-    global_sdf_min = -narrow_band_thickness - subgrid_radius
-    global_sdf_max = narrow_band_thickness + subgrid_radius
+    # A subgrid is kept when its center lies within the band plus its radius, so its
+    # samples reach one more radius out; quantize over that range so none saturate.
+    global_sdf_min = -narrow_band_thickness - 2.0 * subgrid_radius
+    global_sdf_max = narrow_band_thickness + 2.0 * subgrid_radius
     sdf_range = global_sdf_max - global_sdf_min
     if sdf_range < 1e-10:
         sdf_range = 1.0
@@ -3135,9 +3136,10 @@ def create_texture_sdf_from_volume(
 
     num_required = int(np.sum(subgrid_required))
 
-    # Conservative quantization bounds from narrow band range
-    global_sdf_min = threshold_inner
-    global_sdf_max = threshold_outer
+    # Samples of a kept subgrid reach one radius past its center's threshold;
+    # quantize over that range so none saturate.
+    global_sdf_min = threshold_inner - subgrid_radius
+    global_sdf_max = threshold_outer + subgrid_radius
     sdf_range = global_sdf_max - global_sdf_min
     if sdf_range < 1e-10:
         sdf_range = 1.0
