@@ -947,6 +947,8 @@ class PhoenXWorld:
         self._has_maximal_dynamic_bodies = True
         self._joint_pgs_ownership_active = False
         self._joint_pgs_all_disabled = False
+        #: Set by the solver when joints are solved as blocks inside the contact sweeps.
+        self.penetration_free_joint_sweeps = False
 
         self.num_worlds: int = int(num_worlds)
         if self.num_worlds <= 0:
@@ -3962,6 +3964,8 @@ class PhoenXWorld:
         refresh_self_contacts = (
             self._self_contact_refresh and contacts is not None and not reuse_partition and not self._sleeping_enabled
         )
+        if self._penetration_free_data is not None:
+            self._penetration_free.begin_step(self._penetration_free_data, self.bodies)
         for k in range(self.substeps):
             self._current_substep_index = k
             if refresh_self_contacts and k > 0:
@@ -4059,7 +4063,31 @@ class PhoenXWorld:
             if reduced_after_regular:
                 self._begin_reduced_substep()
             if self._penetration_free_data is not None:
-                self._penetration_free.limit_velocities(self._penetration_free_data, self.bodies, self.substep_dt)
+                direct = getattr(self, "_direct_equality_system", None)
+                projector = self._maximal_tree_projector
+                project = None
+                if self.penetration_free_joint_sweeps and self.num_joints > 0:
+                    # Joint blocks live in the contact sweeps: a sweep carries the limiter's corrections
+                    # through the joints, the last one with the position bias.
+                    def project(last, idt=idt):
+                        if last:
+                            self._dispatcher.solve(idt)
+                        else:
+                            self._dispatcher.relax(idt)
+
+                elif direct is not None and direct.enabled:
+
+                    def project(last, direct=direct):
+                        direct.solve(use_bias=last)
+
+                elif projector is not None:
+
+                    def project(last, projector=projector):
+                        projector.project(use_bias=last)
+
+                self._penetration_free.limit_velocities(
+                    self._penetration_free_data, self.bodies, self.substep_dt, project=project
+                )
             if self._temporal_velocity_sum is not None:
                 self._integrate_positions_temporal()
             else:
@@ -7462,7 +7490,7 @@ class PhoenXWorld:
             device=self.device,
         )
 
-    def set_penetration_free(self, data: PhoenXPenetrationFree | None) -> None:
+    def set_penetration_free(self, data, body_group: np.ndarray | None = None) -> None:
         """Certify rigid substep motion against ``data`` in subsequent steps, or stop when ``None``.
 
         Raises:
@@ -7483,7 +7511,7 @@ class PhoenXWorld:
         ):
             raise ValueError("penetration-free collisions do not support cloth or soft-body constraints")
         if self._penetration_free is None:
-            self._penetration_free = PhoenXPenetrationFree(self.num_bodies, self.device)
+            self._penetration_free = PhoenXPenetrationFree(self.num_bodies, self.device, body_group)
         self._penetration_free_data = data
 
     def _integrate_positions(self) -> None:

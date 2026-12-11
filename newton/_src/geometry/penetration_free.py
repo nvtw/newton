@@ -153,6 +153,13 @@ class PenetrationFreeConfig:
     separating direction of the pair. Solvers without support reject the
     resulting :class:`~newton.Contacts` buffer.
 
+    The certified shapes include their :attr:`~newton.ModelBuilder.ShapeConfig.margin`.
+    Real geometry therefore never overlaps (strict mode) when the two margins of
+    every pair sum to at least :attr:`tolerance`: the overlap of the margin-inflated
+    shapes is then at most the tolerance, so the underlying shapes keep a
+    clearance of ``margin_a + margin_b - overlap >= 0``. With zero margins the
+    real shapes may overlap by up to :attr:`tolerance`.
+
     The guarantee covers pairs that overlap by at most :attr:`tolerance` at
     detection time. Pairs that already overlap more, for example bodies
     created interpenetrating, are released to the solver's contacts and
@@ -173,6 +180,16 @@ class PenetrationFreeConfig:
     under load; PhoenX contacts rest about 0.5-1 mm deep in a stack of 0.2 m
     boxes. Contacts that rest at the tolerance keep their bodies at their
     limits, where truncation slows sliding and toppling.
+    """
+
+    strict: bool = False
+    """Require that real geometry can never overlap.
+
+    The certificate bounds the overlap of margin-inflated shapes by :attr:`tolerance`. With
+    ``strict`` the pipeline rejects models in which a collidable shape has a
+    :attr:`~newton.ModelBuilder.ShapeConfig.margin` below half the tolerance, because the two
+    margins of a pair then no longer sum to the tolerance and the underlying shapes could
+    overlap. Static shapes need the margin too, since they pair with dynamic ones.
     """
 
     budget_velocity_scale: float = 2.0
@@ -338,10 +355,14 @@ def penetration_free_capacities(model, config: PenetrationFreeConfig) -> tuple[i
     return int(config.max_constraints or default), int(config.max_triangle_work or default)
 
 
-def validate_penetration_free_model(model) -> None:
-    """Raise :class:`ValueError` if ``model`` contains collision geometry the mode cannot certify."""
+def validate_penetration_free_model(model, config: PenetrationFreeConfig | None = None) -> None:
+    """Raise :class:`ValueError` if ``model`` contains collision geometry the mode cannot certify.
+
+    With ``config.strict`` every collidable shape must also carry a margin of at least half the tolerance.
+    """
     if model.shape_count == 0:
         return
+    shape_margin = model.shape_margin.numpy()
     shape_type = model.shape_type.numpy()
     shape_body = model.shape_body.numpy()
     shape_scale = model.shape_scale.numpy()
@@ -355,6 +376,11 @@ def validate_penetration_free_model(model) -> None:
         infinite_plane = t == int(GeoType.PLANE) and shape_scale[s][0] == 0.0 and shape_scale[s][1] == 0.0
         if infinite_plane and int(shape_body[s]) >= 0:
             raise ValueError(f"penetration-free collisions require infinite plane shape {s} to be static")
+        if config is not None and config.strict and float(shape_margin[s]) < 0.5 * config.tolerance:
+            raise ValueError(
+                f"strict penetration-free collisions require every shape margin to be at least half the tolerance "
+                f"({0.5 * config.tolerance:g} m); shape {s} has margin {float(shape_margin[s]):g} m"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -962,7 +988,10 @@ def _best_direction(a: _Feature, b: _Feature, hint: wp.vec3, tolerance: float):
             if not separated:
                 refined = n_sep
     if wp.length(n) <= 0.5:
+        # The direction between the features, normalized: the length test below rejects short vectors.
         n = b.pos - a.pos
+        if wp.length(n) > 1.0e-9:
+            n = wp.normalize(n)
 
     normal = wp.vec3(0.0, 0.0, 1.0)
     s_a = float(0.0)

@@ -14,13 +14,71 @@ import warp as wp
 import newton
 from newton._src.geometry.penetration_free import (
     ConstraintFeature,
+    _best_direction,
+    _posed_feature,
     halfspace_motion_fraction,
     screw_motion_delta,
 )
+from newton._src.geometry.types import GeoType
 from newton.geometry import PenetrationFreeConfig
 from newton.solvers import SolverXPBD
 
 _DT = 1.0 / 60.0
+
+
+@wp.kernel(enable_backward=False)
+def _sphere_pair_direction_kernel(
+    centers: wp.array[wp.vec3],
+    radius_a: float,
+    radius_b: float,
+    hint: wp.vec3,
+    tolerance: float,
+    # output
+    normals: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    fa = ConstraintFeature()
+    fa.local_pos = wp.vec3(0.0)
+    fa.local_rot = wp.quat_identity()
+    fa.shape_type = int(GeoType.SPHERE)
+    fa.scale = wp.vec3(radius_a, 0.0, 0.0)
+    fa.aux = wp.vec3(0.0)
+    fa.margin = 0.0
+    fa.reach = 0.0
+    fb = ConstraintFeature()
+    fb.local_pos = wp.vec3(0.0)
+    fb.local_rot = wp.quat_identity()
+    fb.shape_type = int(GeoType.SPHERE)
+    fb.scale = wp.vec3(radius_b, 0.0, 0.0)
+    fb.aux = wp.vec3(0.0)
+    fb.margin = 0.0
+    fb.reach = 0.0
+    a = _posed_feature(fa, wp.vec3(0.0), wp.quat_identity())
+    b = _posed_feature(fb, centers[i], wp.quat_identity())
+    n, _s_a, _s_b = _best_direction(a, b, hint, tolerance)
+    normals[i] = n
+
+
+class TestPenetrationFreeDirection(unittest.TestCase):
+    def test_shallow_sphere_overlap_certifies_the_center_line(self):
+        # Shallow overlaps can give MPR a degenerate normal. The direction must then still be
+        # the line between the centers, or a stale hint wins and the pair is released as deeply overlapping.
+        rng = np.random.default_rng(1)
+        count, radius_a, radius_b = 2000, 0.09, 0.04
+        direction = rng.normal(size=(count, 3))
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+        depth = rng.uniform(0.0, 3.0e-3, size=count)
+        centers = (direction * (radius_a + radius_b - depth)[:, None]).astype(np.float32)
+        normals = wp.zeros(count, dtype=wp.vec3, device="cpu")
+        wp.launch(
+            _sphere_pair_direction_kernel,
+            dim=count,
+            inputs=[wp.array(centers, dtype=wp.vec3, device="cpu"), radius_a, radius_b, wp.vec3(0.0, 0.0, 1.0), 2.0e-3],
+            outputs=[normals],
+            device="cpu",
+        )
+        cosine = np.einsum("ij,ij->i", normals.numpy(), direction)
+        self.assertGreater(float(cosine.min()), 0.99)
 
 
 class TestPenetrationFreeContract(unittest.TestCase):
@@ -33,10 +91,39 @@ class TestPenetrationFreeContract(unittest.TestCase):
         pipeline = newton.CollisionPipeline(model, penetration_free=PenetrationFreeConfig())
         contacts = pipeline.contacts()
         state_0, state_1 = model.state(), model.state()
-        pipeline.collide(state_0, contacts)
+        pipeline.collide(state_0, contacts, dt=_DT)
         solver = SolverXPBD(model)
         with self.assertRaisesRegex(ValueError, "penetration-free"):
             solver.step(state_0, state_1, None, contacts, _DT)
+
+    def test_strict_mode_requires_margins(self):
+        for margin, expect_error in ((0.0, True), (0.9e-3, True), (1.0e-3, False)):
+            builder = newton.ModelBuilder()
+            builder.default_shape_cfg.margin = margin
+            builder.add_ground_plane()
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.1)
+            model = builder.finalize(device="cpu")
+            config = PenetrationFreeConfig(tolerance=2.0e-3, strict=True)
+            with self.subTest(margin=margin):
+                if expect_error:
+                    with self.assertRaisesRegex(ValueError, "margin"):
+                        newton.CollisionPipeline(model, penetration_free=config)
+                else:
+                    newton.CollisionPipeline(model, penetration_free=config)
+
+    def test_collide_requires_positive_dt(self):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device="cpu")
+        pipeline = newton.CollisionPipeline(model, penetration_free=PenetrationFreeConfig())
+        contacts = pipeline.contacts()
+        state = model.state()
+        for dt in (None, 0.0):
+            with self.assertRaisesRegex(ValueError, "dt"):
+                pipeline.collide(state, contacts, dt=dt)
 
     def test_dynamic_infinite_plane_is_rejected(self):
         builder = newton.ModelBuilder()
@@ -58,7 +145,7 @@ class TestPenetrationFreeContract(unittest.TestCase):
         model = builder.finalize(device="cpu")
         pipeline = newton.CollisionPipeline(model, broad_phase="nxn", penetration_free=PenetrationFreeConfig())
         contacts = pipeline.contacts()
-        pipeline.collide(model.state(), contacts)
+        pipeline.collide(model.state(), contacts, dt=_DT)
         data = contacts._penetration_free
         self.assertEqual(int(data.recovery_count.numpy()[0]), 1)
         self.assertEqual(int(data.constraint_count.numpy()[0]), 0)

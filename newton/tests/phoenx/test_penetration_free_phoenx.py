@@ -289,6 +289,83 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
                 lowest[i] = min(lowest[i], _lowest_point(kind, params, body_q[i]))
         return run, lowest, run.state_0.body_q.numpy(), measures
 
+    def test_margin_above_tolerance_keeps_real_shapes_apart(self):
+        """Strict mode: with margins summing to the tolerance, real geometry never overlaps."""
+        builder = newton.ModelBuilder()
+        builder.default_shape_cfg.margin = _TOLERANCE
+        _add_ground(builder, "box")
+        tilt = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 0.3, 0.0)), 0.7)
+        measures = []
+        for i, kind in enumerate(_SHAPES):
+            body = builder.add_body(xform=wp.transform((1.5 * i - 5.0, 0.0, 1.0), tilt))
+            measures.append(_add_shape(builder, body, kind))
+        run = _make_run(builder, penetration_free=PenetrationFreeConfig(tolerance=_TOLERANCE))
+        qd = run.state_0.body_qd.numpy()
+        qd[:, 2] = -60.0
+        qd[:, 3:] = (3.0, 1.0, 0.0)
+        run.state_0.body_qd.assign(qd)
+        lowest = np.full(len(_SHAPES), np.inf)
+        for _ in range(90):
+            run.step()
+            body_q = run.state_0.body_q.numpy()
+            for i, (measure, params) in enumerate(measures):
+                lowest[i] = min(lowest[i], _lowest_point(measure, params, body_q[i]))
+        for i, kind in enumerate(_SHAPES):
+            with self.subTest(shape=kind):
+                self.assertGreaterEqual(lowest[i], -_MEASURE_SLACK)
+        self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
+
+    def _chain_slam(self, penetration_free):
+        """Drop a ball-jointed chain of boxes end first onto the ground; return the run, lowest point, joint error."""
+        count, half = 5, 0.1
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        links, joints = [], []
+        for i in range(count):
+            link = builder.add_link(
+                xform=wp.transform((0.0, 0.0, 0.6 + 2.0 * half * i), wp.quat_identity()),
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3) * 0.01),
+            )
+            builder.add_shape_box(link, hx=half, hy=half, hz=half * 0.95)
+            if i == 0:
+                joints.append(builder.add_joint_free(link))
+            else:
+                joints.append(
+                    builder.add_joint_ball(
+                        links[-1],
+                        link,
+                        parent_xform=wp.transform((0.0, 0.0, half), wp.quat_identity()),
+                        child_xform=wp.transform((0.0, 0.0, -half), wp.quat_identity()),
+                    )
+                )
+            links.append(link)
+        builder.add_articulation(joints)
+        run = _make_run(builder, penetration_free=penetration_free)
+        qd = run.state_0.body_qd.numpy()
+        qd[:, 2] = -30.0
+        run.state_0.body_qd.assign(qd)
+        lowest = np.inf
+        worst_joint = 0.0
+        for _ in range(90):
+            run.step()
+            body_q = run.state_0.body_q.numpy()
+            for i in range(count):
+                lowest = min(lowest, _lowest_point("poly", (_box_mesh_data(half, half, half * 0.95)[0],), body_q[i]))
+            for i in range(1, count):
+                a, b = body_q[i - 1], body_q[i]
+                anchor_a = a[:3] + _rotation_matrix(a[3:]) @ np.array([0.0, 0.0, half])
+                anchor_b = b[:3] + _rotation_matrix(b[3:]) @ np.array([0.0, 0.0, -half])
+                worst_joint = max(worst_joint, float(np.linalg.norm(anchor_a - anchor_b)))
+        return run, lowest, worst_joint
+
+    def test_jointed_chain_keeps_joints_and_clearance(self):
+        run, lowest, worst_joint = self._chain_slam(PenetrationFreeConfig(tolerance=_TOLERANCE))
+        self.assertGreaterEqual(lowest, -_TOLERANCE - _MEASURE_SLACK)
+        # Bodies that truncate alone, or a limiter that ignores joints, tear the chain apart.
+        self.assertLess(worst_joint, 2.0e-3)
+        self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
+
     def _check_ground(self, ground: str):
         run, lowest, body_q, measures = self._drop_all_shapes(ground, PenetrationFreeConfig(tolerance=_TOLERANCE))
         for i, (kind, (measure, params)) in enumerate(zip(_SHAPES, measures, strict=True)):

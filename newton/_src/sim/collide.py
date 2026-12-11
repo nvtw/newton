@@ -3494,7 +3494,7 @@ class CollisionPipeline:
             if requires_grad:
                 raise ValueError("penetration_free does not support requires_grad=True")
             penetration_free.validate()
-            validate_penetration_free_model(model)
+            validate_penetration_free_model(model, penetration_free)
             self._penetration_free = penetration_free
             self._penetration_free_capacities = penetration_free_capacities(model, penetration_free)
             with wp.ScopedDevice(device):
@@ -4054,7 +4054,8 @@ class CollisionPipeline:
                 detection. Use :meth:`refit_soft_self_contact_bvh` directly
                 when an explicit full rebuild is needed.
             dt: Collision-update horizon [s]. Required when speculative
-                contacts are enabled. ``0.0`` disables velocity adaptation for
+                contacts or ``penetration_free`` are enabled; penetration-free mode
+                needs the positive time advanced before the next call. ``0.0`` disables velocity adaptation for
                 this call. Ignored when speculative contacts are disabled. See
                 :ref:`Speculative contacts <speculative-contacts>`.
         """
@@ -4227,7 +4228,12 @@ class CollisionPipeline:
             pf_data = contacts._penetration_free
             if pf_data is None or pf_data.body_count != model.body_count:
                 raise ValueError("penetration_free requires a Contacts buffer allocated by this pipeline's contacts()")
-            self._penetration_free_prepare(state, pf_data, 0.0 if dt is None else float(dt))
+            if dt is None or not dt > 0.0:
+                raise ValueError(
+                    "penetration_free requires collide(..., dt=...) with the positive time the solver advances "
+                    "before the next collision update; the motion budgets derive from it"
+                )
+            self._penetration_free_prepare(state, pf_data, float(dt))
             self._penetration_free_expand_aabbs(pf_data, 1.0)
 
         self._run_broad_phase(

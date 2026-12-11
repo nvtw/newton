@@ -25,6 +25,7 @@ the status mask.
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from newton._src.geometry.penetration_free import (
@@ -62,6 +63,13 @@ _REFERENCE_ROTATION_TOLERANCE = 1.0e-5
 
 LIMITER_RESERVE = 0.1
 """Fraction of the tolerance the velocity limiter keeps between a feature and its limit."""
+
+STATISTIC_CONSTRAINT_TRUNCATIONS = wp.constant(0)
+STATISTIC_BUDGET_TRUNCATIONS = wp.constant(1)
+STATISTIC_COUNT = 2
+
+LIMITER_PROJECT_EVERY = 2
+"""Limiter passes between projections of the joint velocity constraints."""
 
 LIMITER_ITERATIONS = 8
 """Passes of the velocity limiter per substep; each applies the most needed correction of every body."""
@@ -151,65 +159,145 @@ def _limiter_key(constraints: Constraints, bodies: BodyContainer, c: int, side: 
     return (level << wp.uint64(32)) | wp.uint64((c * 2 + side) * 2 + k)
 
 
-@wp.func
-def _limiter_target(constraints: Constraints, bodies: BodyContainer, c: int, side: int) -> int:
+@wp.kernel(enable_backward=False)
+def _count_body_rows_kernel(constraints: Constraints, bodies: BodyContainer, counts: wp.array[wp.int32]):
+    """Count the limiter rows of every limited body."""
+    c, side = wp.tid()
     if c >= pair_count(constraints):
-        return 0
-    slot = constraints.body[c][side] + 1
-    if slot <= 0 or not _limited_body(bodies, slot):
-        return 0
-    return slot
-
-
-@wp.kernel(enable_backward=False)
-def _select_limiter_row_kernel(
-    constraints: Constraints,
-    bodies: BodyContainer,
-    dt: float,
-    reserve: float,
-    # output
-    best: wp.array[wp.uint64],
-):
-    """Find each body's row needing the largest velocity correction."""
-    c, side, k = wp.tid()
-    slot = _limiter_target(constraints, bodies, c, side)
-    if slot == 0:
         return
-    key = _limiter_key(constraints, bodies, c, side, k, dt, reserve)
-    if key != wp.uint64(0):
-        wp.atomic_max(best, slot, key)
+    slot = constraints.body[c][side] + 1
+    if slot > 0 and _limited_body(bodies, slot):
+        wp.atomic_add(counts, slot, 1)
 
 
 @wp.kernel(enable_backward=False)
-def _apply_limiter_row_kernel(
+def _fill_body_rows_kernel(
     constraints: Constraints,
     bodies: BodyContainer,
+    row_start: wp.array[wp.int32],
+    # outputs
+    cursor: wp.array[wp.int32],
+    rows: wp.array[wp.int32],
+):
+    """List the constraint sides of every limited body, ``c * 2 + side``."""
+    c, side = wp.tid()
+    if c >= pair_count(constraints):
+        return
+    slot = constraints.body[c][side] + 1
+    if slot > 0 and _limited_body(bodies, slot):
+        rows[row_start[slot] + wp.atomic_add(cursor, slot, 1)] = c * 2 + side
+
+
+@wp.kernel(enable_backward=False)
+def _limit_bodies_kernel(
+    constraints: Constraints,
+    bodies: BodyContainer,
+    row_start: wp.array[wp.int32],
+    rows: wp.array[wp.int32],
     dt: float,
     reserve: float,
-    best: wp.array[wp.uint64],
+    iterations: int,
     # outputs
     pseudo_v: wp.array[wp.vec3],
     pseudo_w: wp.array[wp.vec3],
+    fraction: wp.array[wp.float32],
+    group_alpha: wp.array[wp.float32],
+    group_velocity: wp.array[wp.float32],
+    group_budget: wp.array[wp.float32],
 ):
-    """Apply each body's selected row and clear the selection for the next pass."""
+    """Limit each body's velocity against its own rows, applying the most needed correction per pass.
+
+    A row depends only on its body's velocity, so the passes run in sequence
+    inside the thread instead of across launches. The launch also resets the
+    motion fractions that the commit of this substep lowers, which saves
+    separate reset launches.
+    """
     slot = wp.tid()
-    key = best[slot]
-    if key == wp.uint64(0):
+    fraction[slot] = 1.0
+    group_alpha[slot] = 1.0
+    group_velocity[slot] = 1.0
+    group_budget[slot] = 1.0
+    if slot == 0 or not _limited_body(bodies, slot):
         return
-    best[slot] = wp.uint64(0)
-    row = int(key & wp.uint64(0xFFFFFFFF))
-    c = row // 4
-    side = (row // 2) % 2
-    k = row % 2
-    real, pseudo, n, rn, _mass = _limiter_row(constraints, bodies, c, side, k, dt, reserve)
+    first = row_start[slot]
+    last = row_start[slot + 1]
+    if first == last:
+        return
     inv_inertia = mat33_from_sym6(bodies.inverse_inertia_world[slot])
     inv_mass = bodies.inverse_mass[slot]
-    dpv = -inv_mass * pseudo * n
-    dpw = -pseudo * (inv_inertia * rn)
-    bodies.velocity[slot] = bodies.velocity[slot] - inv_mass * real * n + dpv
-    bodies.angular_velocity[slot] = bodies.angular_velocity[slot] - real * (inv_inertia * rn) + dpw
-    pseudo_v[slot] = pseudo_v[slot] + dpv
-    pseudo_w[slot] = pseudo_w[slot] + dpw
+    for _ in range(iterations):
+        best = wp.uint64(0)
+        for entry in range(first, last):
+            row = rows[entry]
+            for k in range(2):
+                key = _limiter_key(constraints, bodies, row // 2, row % 2, k, dt, reserve)
+                if key > best:
+                    best = key
+        if best == wp.uint64(0):
+            break
+        best_row = int(best & wp.uint64(0xFFFFFFFF))
+        c = best_row // 4
+        side = (best_row // 2) % 2
+        k = best_row % 2
+        real, pseudo, n, rn, _mass = _limiter_row(constraints, bodies, c, side, k, dt, reserve)
+        dpv = -inv_mass * pseudo * n
+        dpw = -pseudo * (inv_inertia * rn)
+        bodies.velocity[slot] = bodies.velocity[slot] - inv_mass * real * n + dpv
+        bodies.angular_velocity[slot] = bodies.angular_velocity[slot] - real * (inv_inertia * rn) + dpw
+        pseudo_v[slot] = pseudo_v[slot] + dpv
+        pseudo_w[slot] = pseudo_w[slot] + dpw
+
+
+@wp.func
+def _body_alpha(
+    bodies: BodyContainer,
+    i: int,
+    fraction: wp.array[wp.float32],
+    status: wp.array[wp.int32],
+    body_budget: wp.array[wp.float32],
+    body_radius: wp.array[wp.float32],
+    body_used: wp.array[wp.float32],
+    body_blocked: wp.array[wp.int32],
+):
+    """Return ``(alpha, travel, budget_fraction)`` of one body's own substep motion."""
+    b = i - 1
+    dx, _axis, angle = screw_motion_delta(
+        bodies.position_prev_substep[i], bodies.orientation_prev_substep[i], bodies.position[i], bodies.orientation[i]
+    )
+    travel = screw_motion_travel(dx, angle, body_radius[b])
+    budget_fraction = motion_budget_fraction(body_used[b], body_budget[b], travel)
+    alpha = wp.min(fraction[i], budget_fraction)
+    if (status[0] & STATUS_FATAL_MASK) != 0 or body_blocked[b] != 0:
+        alpha = 0.0
+    return alpha, travel, budget_fraction
+
+
+@wp.kernel(enable_backward=False)
+def _group_fraction_kernel(
+    bodies: BodyContainer,
+    fraction: wp.array[wp.float32],
+    status: wp.array[wp.int32],
+    body_budget: wp.array[wp.float32],
+    body_radius: wp.array[wp.float32],
+    body_used: wp.array[wp.float32],
+    body_blocked: wp.array[wp.int32],
+    body_group: wp.array[wp.int32],
+    # outputs
+    group_alpha: wp.array[wp.float32],
+    group_velocity: wp.array[wp.float32],
+    group_budget: wp.array[wp.float32],
+):
+    """Take the smallest admissible fraction over each group of jointed bodies."""
+    i = wp.tid()
+    if i == 0 or not _limited_body(bodies, i):
+        return
+    alpha, _travel, budget_fraction = _body_alpha(
+        bodies, i, fraction, status, body_budget, body_radius, body_used, body_blocked
+    )
+    g = body_group[i]
+    wp.atomic_min(group_alpha, g, alpha)
+    wp.atomic_min(group_velocity, g, wp.min(fraction[i], 1.0))
+    wp.atomic_min(group_budget, g, budget_fraction)
 
 
 @wp.kernel(enable_backward=False)
@@ -223,8 +311,19 @@ def _commit_dynamic_kernel(
     body_blocked: wp.array[wp.int32],
     pseudo_v: wp.array[wp.vec3],
     pseudo_w: wp.array[wp.vec3],
+    body_group: wp.array[wp.int32],
+    group_alpha: wp.array[wp.float32],
+    group_velocity: wp.array[wp.float32],
+    group_budget: wp.array[wp.float32],
+    use_groups: int,
+    # output
+    statistics: wp.array[wp.int32],
 ):
-    """Commit the admissible fraction of each dynamic body's substep motion and drop limiter pseudo-velocity."""
+    """Commit the admissible fraction of each dynamic body's substep motion and drop limiter pseudo-velocity.
+
+    Bodies joined to each other commit one common fraction, so a truncation
+    keeps their relative joint motion instead of tearing the joints.
+    """
     i = wp.tid()
     if i == 0 or not _limited_body(bodies, i):
         return
@@ -236,12 +335,20 @@ def _commit_dynamic_kernel(
     x0 = bodies.position_prev_substep[i]
     q0 = bodies.orientation_prev_substep[i]
     dx, axis, angle = screw_motion_delta(x0, q0, bodies.position[i], bodies.orientation[i])
-    travel = screw_motion_travel(dx, angle, body_radius[b])
-    budget_fraction = motion_budget_fraction(body_used[b], body_budget[b], travel)
-    alpha = wp.min(fraction[i], budget_fraction)
-    if (status[0] & STATUS_FATAL_MASK) != 0 or body_blocked[b] != 0:
-        alpha = 0.0
+    alpha, travel, budget_fraction = _body_alpha(
+        bodies, i, fraction, status, body_budget, body_radius, body_used, body_blocked
+    )
+    velocity_fraction = fraction[i]
+    if use_groups != 0:
+        g = body_group[i]
+        alpha = group_alpha[g]
+        velocity_fraction = group_velocity[g]
+        budget_fraction = group_budget[g]
     if alpha < 1.0:
+        if budget_fraction < velocity_fraction:
+            wp.atomic_add(statistics, STATISTIC_BUDGET_TRUNCATIONS, 1)
+        else:
+            wp.atomic_add(statistics, STATISTIC_CONSTRAINT_TRUNCATIONS, 1)
         if budget_fraction < 1.0:
             wp.atomic_or(status, 0, STATUS_BUDGET_EXHAUSTED)
         x, q = screw_motion_interpolate(x0, q0, dx, axis, angle, alpha)
@@ -249,7 +356,7 @@ def _commit_dynamic_kernel(
         bodies.orientation[i] = q
         # Only a constraint removes approach velocity. A budget cut keeps the
         # velocity so the next detection grants a budget matching the motion.
-        velocity_scale = wp.min(fraction[i], 1.0)
+        velocity_scale = wp.min(velocity_fraction, 1.0)
         bodies.velocity[i] = bodies.velocity[i] * velocity_scale
         bodies.angular_velocity[i] = bodies.angular_velocity[i] * velocity_scale
         bodies.inverse_inertia_world[i] = sym6_from_mat33(
@@ -287,14 +394,40 @@ def _verify_kinematic_kernel(
 class PhoenXPenetrationFree:
     """Per-world scratch and launches for penetration-free substep certification."""
 
-    def __init__(self, num_bodies: int, device):
+    def __init__(self, num_bodies: int, device, body_group: np.ndarray | None = None):
         self.device = device
         self.num_bodies = int(num_bodies)
         n = max(self.num_bodies, 1)
+        self.use_groups = False
+        self.body_group = wp.zeros(n, dtype=wp.int32, device=device)
+        self.group_alpha = wp.ones(n, dtype=wp.float32, device=device)
+        self.group_velocity = wp.ones(n, dtype=wp.float32, device=device)
+        self.group_budget = wp.ones(n, dtype=wp.float32, device=device)
+        if body_group is not None:
+            self.set_groups(body_group)
+        self.statistics = wp.zeros(STATISTIC_COUNT, dtype=wp.int32, device=device)
+        """Body-substeps truncated by a constraint and by the motion budget since construction."""
         self.fraction = wp.ones(n, dtype=wp.float32, device=device)
         self.pseudo_v = wp.zeros(n, dtype=wp.vec3, device=device)
         self.pseudo_w = wp.zeros(n, dtype=wp.vec3, device=device)
-        self._best_row = wp.zeros(n, dtype=wp.uint64, device=device)
+        # Per body, the constraint sides that limit it, as a CSR list built once per step.
+        self._row_count = wp.zeros(n + 1, dtype=wp.int32, device=device)
+        self._row_cursor = wp.zeros(n + 1, dtype=wp.int32, device=device)
+        self._row_start = wp.zeros(n + 1, dtype=wp.int32, device=device)
+        self._rows = None
+
+    def set_groups(self, body_group: np.ndarray) -> None:
+        """Commit one common motion fraction per group of bodies joined to each other.
+
+        Args:
+            body_group: Group id per body slot (slot 0 is the world), each below the slot count.
+        """
+        groups = np.asarray(body_group, dtype=np.int32)
+        if groups.shape != (max(self.num_bodies, 1),):
+            raise ValueError(f"body_group must have shape ({max(self.num_bodies, 1)},), got {groups.shape}")
+        self.body_group.assign(groups)
+        # Groups of one body commit on their own; skip the extra pass when no group has two members.
+        self.use_groups = bool(np.any(np.bincount(groups[1:], minlength=1) > 1)) if groups.size > 1 else False
 
     def check_reference(self, data: PenetrationFreeData, body_q: wp.array, bodies: BodyContainer) -> None:
         """Flag a state that does not continue from the last certified commit."""
@@ -314,8 +447,9 @@ class PhoenXPenetrationFree:
             return
         wp.copy(data.body_tracked_q, body_q, count=data.body_count)
 
-    def _limit(self, data: PenetrationFreeData, bodies: BodyContainer) -> None:
-        wp.launch(_reset_fraction_kernel, dim=self.num_bodies, outputs=[self.fraction], device=self.device)
+    def _limit(self, data: PenetrationFreeData, bodies: BodyContainer, reset: bool = True) -> None:
+        if reset:
+            wp.launch(_reset_fraction_kernel, dim=self.num_bodies, outputs=[self.fraction], device=self.device)
         launch_limit_motion(
             data,
             bodies.position_prev_substep,
@@ -326,8 +460,40 @@ class PhoenXPenetrationFree:
             self.fraction,
         )
 
-    def limit_velocities(self, data: PenetrationFreeData, bodies: BodyContainer, dt: float) -> None:
-        """Re-place the pair limits, then remove velocity that would carry dynamic features past them."""
+    def begin_step(self, data: PenetrationFreeData, bodies: BodyContainer) -> None:
+        """List the limiter rows of every body; the constraint set only changes with the collision update."""
+        if self.num_bodies <= 1 or data.body_count == 0:
+            return
+        capacity = data.constraints.body.shape[0]
+        if self._rows is None or self._rows.shape[0] < 2 * capacity:
+            self._rows = wp.zeros(2 * capacity, dtype=wp.int32, device=self.device)
+        self._row_count.zero_()
+        self._row_cursor.zero_()
+        wp.launch(
+            _count_body_rows_kernel,
+            dim=(capacity, 2),
+            inputs=[data.constraints, bodies],
+            outputs=[self._row_count],
+            device=self.device,
+            max_blocks=data.max_blocks,
+        )
+        wp.utils.array_scan(self._row_count, self._row_start, inclusive=False)
+        wp.launch(
+            _fill_body_rows_kernel,
+            dim=(capacity, 2),
+            inputs=[data.constraints, bodies, self._row_start],
+            outputs=[self._row_cursor, self._rows],
+            device=self.device,
+            max_blocks=data.max_blocks,
+        )
+
+    def limit_velocities(self, data: PenetrationFreeData, bodies: BodyContainer, dt: float, project=None) -> None:
+        """Re-place the pair limits, then remove velocity that would carry dynamic features past them.
+
+        This is a velocity-space projection onto the half-spaces in the mass metric. With ``project``,
+        the limiter alternates with a projection onto the joint constraints, so a correction on one
+        body reaches the bodies it is joined to instead of tearing the joint.
+        """
         if self.num_bodies <= 1 or data.body_count == 0:
             return
         launch_place_limits(
@@ -342,31 +508,58 @@ class PhoenXPenetrationFree:
             dt,
         )
         reserve = LIMITER_RESERVE * float(data.config.tolerance)
-        rows = (data.constraints.body.shape[0], 2, 2)
-        inputs = [data.constraints, bodies, float(dt), reserve]
-        self._best_row.zero_()
-        for _ in range(LIMITER_ITERATIONS):
+        stages = 1
+        if project is not None:
+            stages = max(LIMITER_ITERATIONS // LIMITER_PROJECT_EVERY, 1)
+        for stage in range(stages):
             wp.launch(
-                _select_limiter_row_kernel,
-                dim=rows,
-                inputs=inputs,
-                outputs=[self._best_row],
-                device=self.device,
-                max_blocks=data.max_blocks,
-            )
-            wp.launch(
-                _apply_limiter_row_kernel,
+                _limit_bodies_kernel,
                 dim=self.num_bodies,
-                inputs=[*inputs, self._best_row],
-                outputs=[self.pseudo_v, self.pseudo_w],
+                inputs=[
+                    data.constraints,
+                    bodies,
+                    self._row_start,
+                    self._rows,
+                    float(dt),
+                    reserve,
+                    LIMITER_ITERATIONS // stages,
+                ],
+                outputs=[
+                    self.pseudo_v,
+                    self.pseudo_w,
+                    self.fraction,
+                    self.group_alpha,
+                    self.group_velocity,
+                    self.group_budget,
+                ],
                 device=self.device,
             )
+            if project is not None:
+                # Joints carry each limiter correction to the bodies they connect to.
+                project(stage + 1 == stages)
 
     def constrain_dynamic(self, data: PenetrationFreeData, bodies: BodyContainer) -> None:
         """Truncate the integrated substep motion of dynamic bodies."""
         if self.num_bodies <= 1 or data.body_count == 0:
             return
-        self._limit(data, bodies)
+        self._limit(data, bodies, reset=False)
+        if self.use_groups:
+            wp.launch(
+                _group_fraction_kernel,
+                dim=self.num_bodies,
+                inputs=[
+                    bodies,
+                    self.fraction,
+                    data.status,
+                    data.body_budget,
+                    data.body_radius,
+                    data.body_used,
+                    data.constraints.body_blocked,
+                    self.body_group,
+                ],
+                outputs=[self.group_alpha, self.group_velocity, self.group_budget],
+                device=self.device,
+            )
         wp.launch(
             _commit_dynamic_kernel,
             dim=self.num_bodies,
@@ -380,7 +573,13 @@ class PhoenXPenetrationFree:
                 data.constraints.body_blocked,
                 self.pseudo_v,
                 self.pseudo_w,
+                self.body_group,
+                self.group_alpha,
+                self.group_velocity,
+                self.group_budget,
+                int(self.use_groups),
             ],
+            outputs=[self.statistics],
             device=self.device,
         )
 

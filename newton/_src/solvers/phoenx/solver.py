@@ -2343,6 +2343,31 @@ class SolverPhoenX(SolverBase):
         self._import_body_state(state_in, consume_fresh=False)
         self.world.wake_on_external_input()
 
+    def _penetration_free_groups(self) -> np.ndarray:
+        """Return the group id per body slot: bodies joined by a joint share one, see ``PhoenXPenetrationFree.set_groups``."""
+        groups = getattr(self, "_pf_groups_cache", None)
+        if groups is not None:
+            return groups
+        slots = int(self.world.num_bodies)
+        parent = np.arange(max(slots, 1), dtype=np.int32)
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = int(parent[i])
+            return i
+
+        joint_parent = self.model.joint_parent.numpy()
+        joint_child = self.model.joint_child.numpy()
+        for p, c in zip(joint_parent, joint_child, strict=True):
+            if p >= 0 and c >= 0:
+                a, b = find(int(p) + 1), find(int(c) + 1)
+                if a != b:
+                    parent[max(a, b)] = min(a, b)
+        groups = np.array([find(i) for i in range(max(slots, 1))], dtype=np.int32)
+        self._pf_groups_cache = groups
+        return groups
+
     def step(
         self,
         state_in: State,
@@ -2486,7 +2511,10 @@ class SolverPhoenX(SolverBase):
             shape_aabb_upper = getattr(np_, "shape_aabb_upper", None)
 
         penetration_free = contacts._penetration_free if contacts is not None else None
-        self.world.set_penetration_free(penetration_free)
+        self.world.penetration_free_joint_sweeps = self._joint_solver == "block_pgs"
+        self.world.set_penetration_free(
+            penetration_free, self._penetration_free_groups() if penetration_free is not None else None
+        )
         if penetration_free is not None:
             self.world._penetration_free.check_reference(penetration_free, state_in.body_q, self.world.bodies)
 
