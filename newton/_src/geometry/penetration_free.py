@@ -394,7 +394,7 @@ def validate_penetration_free_model(model, config: PenetrationFreeConfig | None 
         infinite_plane = t == int(GeoType.PLANE) and shape_scale[s][0] == 0.0 and shape_scale[s][1] == 0.0
         if infinite_plane and int(shape_body[s]) >= 0:
             raise ValueError(f"penetration-free collisions require infinite plane shape {s} to be static")
-        if config is not None and config.strict and float(shape_margin[s]) < 0.5 * config.tolerance:
+        if config is not None and config.strict and float(shape_margin[s]) < 0.5 * config.tolerance * (1.0 - 1.0e-5):
             raise ValueError(
                 f"strict penetration-free collisions require every shape margin to be at least half the tolerance "
                 f"({0.5 * config.tolerance:g} m); shape {s} has margin {float(shape_margin[s]):g} m"

@@ -12,6 +12,8 @@ runtime and fired into one side; the failure starts there and propagates through
 house. ``--impact-time`` delays the shot, and a negative value keeps the house standing.
 Drag a card with the right mouse button to pick it. The scene follows the house-of-cards benchmark of Song et al., "A Splitting
 Architecture for Exact Reduced Coulomb Friction" (2026), also shown as a MuJoCo demo.
+``--penetration-free`` certifies every substep with DAT (Chen et al., SIGGRAPH 2026), which bounds how far
+a card can pass into another; it costs about 20 % of the frame time and does not make taller houses stand.
 ``--card-thickness 0.3`` uses the thickness of real playing cards.
 
 The default solver takes sixteen substeps per frame with six iterations each. Refreshing
@@ -28,6 +30,7 @@ the projectiles knock cards down, and at the end no card corner lies deeper than
 card thickness below the ground or inside another card.
 """
 
+import argparse
 import itertools
 import logging
 import math
@@ -37,6 +40,7 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.geometry import PenetrationFreeConfig
 from newton.solvers import SolverPhoenX, phoenx
 
 logger = logging.getLogger(__name__)
@@ -136,8 +140,18 @@ class Example:
         # A negative impact time never fires.
         self.impact_frame = round(args.impact_time / self.frame_dt) if args.impact_time >= 0.0 else -1
 
+        # Penetration-free mode certifies the margin-inflated shapes. Margins of half the tolerance
+        # keep the cards themselves apart, so no card can pass through another or the ground.
+        self.penetration_free = None
+        margin = 0.0
+        if args.penetration_free:
+            tolerance = args.dat_tolerance * 1.0e-3
+            self.penetration_free = PenetrationFreeConfig(tolerance=tolerance, strict=args.dat_strict)
+            margin = 0.5 * tolerance if args.dat_strict else 0.0
+        self.margin = margin
+
         builder = newton.ModelBuilder()
-        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=FRICTION, gap=CONTACT_GAP))
+        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=FRICTION, gap=CONTACT_GAP, margin=margin))
         thickness = args.card_thickness * 1.0e-3
         self.thickness = thickness
         card = newton.ModelBuilder.ShapeConfig(
@@ -145,6 +159,7 @@ class Example:
             mu=FRICTION,
             restitution=0.0,
             gap=CONTACT_GAP,
+            margin=margin,
         )
         self.flat = []
         if args.levels < 1:
@@ -167,6 +182,7 @@ class Example:
             self.model,
             contact_matching="sticky",
             speculative_contact_gap_max=SPECULATIVE_GAP_MAX,
+            penetration_free=self.penetration_free,
         )
         # Equal contact intervals preserve the requested substep duration and count.
         self.contact_updates_per_frame = math.gcd(args.substeps, 4)
@@ -308,6 +324,25 @@ class Example:
         parser.add_argument("--iterations", type=int, default=6, help="Solver iterations per substep.")
         parser.add_argument("--contact-hertz", type=float, default=None, help="Contact spring frequency [Hz].")
         parser.add_argument("--levels", type=int, default=LEVELS, help="Levels of the house (26 cards at 4).")
+        parser.add_argument(
+            "--penetration-free",
+            action="store_true",
+            help="Certify every substep with penetration-free collisions (DAT): no card passes through another.",
+        )
+        parser.add_argument(
+            "--dat-strict",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Give the shapes margins of half the tolerance so the cards themselves never overlap. "
+            "Needs a tolerance well below the card thickness, which the authored clearances do not leave room for.",
+        )
+        parser.add_argument(
+            "--dat-tolerance",
+            type=float,
+            default=2.0,
+            help="Penetration tolerance of --penetration-free [mm]. Smaller values make the house stiffer: "
+            "below about 1 mm the projectiles no longer knock it down.",
+        )
         parser.add_argument(
             "--impact-time", type=float, default=6.7, help="Time the projectiles are fired [s]; negative never fires."
         )

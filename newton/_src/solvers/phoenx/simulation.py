@@ -7500,6 +7500,11 @@ class PhoenXWorld:
             device=self.device,
         )
 
+    def prepare_penetration_free(self, body_group: np.ndarray | None = None) -> None:
+        """Allocate the penetration-free scratch and joint groups ahead of the first, possibly captured, step."""
+        if self._penetration_free is None:
+            self._penetration_free = PhoenXPenetrationFree(self.num_bodies, self.device, body_group)
+
     def set_penetration_free(self, data, body_group: np.ndarray | None = None) -> None:
         """Certify rigid substep motion against ``data`` in subsequent steps, or stop when ``None``.
 
