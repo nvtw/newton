@@ -396,6 +396,19 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
                 self.assertTrue(np.all(np.isfinite(run.state_0.body_q.numpy())))
                 self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
 
+    def test_reduced_auto_backend_avoids_the_fused_substep(self):
+        # "auto" would pick the fused dense substep on CUDA, which cannot certify its motion.
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        link = builder.add_link(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), mass=1.0)
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_articulation([builder.add_joint_free(link)])
+        run = _make_run(builder, penetration_free=PenetrationFreeConfig(), joint_mode="reduced")
+        self.assertEqual(run.solver.reduced_backend, "aba")
+        for _ in range(30):
+            run.step()
+        self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
+
     def _check_ground(self, ground: str):
         run, lowest, body_q, measures = self._drop_all_shapes(ground, PenetrationFreeConfig(tolerance=_TOLERANCE))
         for i, (kind, (measure, params)) in enumerate(zip(_SHAPES, measures, strict=True)):

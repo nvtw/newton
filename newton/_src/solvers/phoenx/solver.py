@@ -1668,6 +1668,11 @@ class SolverPhoenX(SolverBase):
                         return None
                     return None if dense_substep_blockers(candidate) else candidate
 
+                pipeline = getattr(model, "_collision_pipeline", None)
+                if self.reduced_backend == "auto" and getattr(pipeline, "_penetration_free", None) is not None:
+                    # The fused dense substep integrates and publishes poses in one kernel, which leaves
+                    # no place to certify the motion of penetration-free collisions.
+                    self.reduced_backend = "aba"
                 if self.reduced_backend != "aba":
                     # The dense backend pays off through its fused substep; "auto" keeps the
                     # articulated-body recurrences wherever that cannot run every tree.

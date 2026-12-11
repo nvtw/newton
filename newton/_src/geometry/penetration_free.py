@@ -181,7 +181,8 @@ class PenetrationFreeConfig:
     :class:`~newton.solvers.SolverPhoenX` supports the mode for
     maximal-coordinate rigid bodies in every joint mode, and for
     reduced-coordinate articulations (``joint_mode="reduced"`` or
-    ``"hybrid"``) with ``reduced_backend="aba"``. Bodies joined to each other
+    ``"hybrid"``) with ``reduced_backend="aba"``; ``"auto"`` picks it when the
+    pipeline is passed to the solver. Bodies joined to each other
     truncate together so joints do not tear.
 
     .. experimental::

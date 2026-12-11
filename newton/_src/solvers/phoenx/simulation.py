@@ -7513,7 +7513,7 @@ class PhoenXWorld:
         if self._reduced_articulation is not None and self._reduced_articulation.fused_substep is not None:
             raise ValueError(
                 "penetration-free collisions with reduced-coordinate articulations need the unfused substep: "
-                "create the solver with reduced_backend='aba'"
+                "pass the penetration-free collision pipeline to the solver (collision_pipeline=...) or create it with reduced_backend='aba'"
             )
         if (
             self.num_cloth_triangles > 0
