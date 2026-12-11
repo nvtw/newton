@@ -315,7 +315,7 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
                 self.assertGreaterEqual(lowest[i], -_MEASURE_SLACK)
         self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
 
-    def _chain_slam(self, penetration_free, speed=30.0, **solver_kwargs):
+    def _chain_slam(self, penetration_free, speed=30.0, joint="ball", **solver_kwargs):
         """Drop a ball-jointed chain of boxes end first onto the ground; return the run, lowest point, joint error."""
         count, half = 5, 0.1
         builder = newton.ModelBuilder()
@@ -331,12 +331,15 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
             if i == 0:
                 joints.append(builder.add_joint_free(link))
             else:
+                add_joint = builder.add_joint_ball if joint == "ball" else builder.add_joint_revolute
+                extra = {} if joint == "ball" else {"axis": (0.0, 1.0, 0.0)}
                 joints.append(
-                    builder.add_joint_ball(
+                    add_joint(
                         links[-1],
                         link,
                         parent_xform=wp.transform((0.0, 0.0, half), wp.quat_identity()),
                         child_xform=wp.transform((0.0, 0.0, -half), wp.quat_identity()),
+                        **extra,
                     )
                 )
             links.append(link)
@@ -373,10 +376,20 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
     def test_reduced_chain_keeps_clearance(self):
         # Reduced trees certify the integrated substep of every link and commit one fraction of
         # the whole tree's joint-space motion; the joints cannot tear.
-        for speed in (5.0, 30.0, 60.0):
-            with self.subTest(speed=speed):
+        for speed, joint, mode in (
+            (5.0, "ball", "reduced"),
+            (30.0, "ball", "reduced"),
+            (60.0, "ball", "reduced"),
+            (30.0, "revolute", "reduced"),
+            (30.0, "ball", "hybrid"),
+        ):
+            with self.subTest(speed=speed, joint=joint, mode=mode):
                 run, lowest, worst_joint = self._chain_slam(
-                    PenetrationFreeConfig(tolerance=_TOLERANCE), speed, joint_mode="reduced", reduced_backend="aba"
+                    PenetrationFreeConfig(tolerance=_TOLERANCE),
+                    speed,
+                    joint,
+                    joint_mode=mode,
+                    reduced_backend="aba",
                 )
                 self.assertGreaterEqual(lowest, -_TOLERANCE - _MEASURE_SLACK)
                 self.assertLess(worst_joint, 1.0e-3)
