@@ -4719,6 +4719,76 @@ def _phoenx_body_poses_kernel(bodies: BodyContainer, body_com: wp.array[wp.vec3]
     body_q[body] = wp.transform(position, rotation)
 
 
+@wp.func
+def _interpolate_quaternion_coordinates(
+    start: wp.array[wp.float32], end: wp.array[wp.float32], k: wp.int32, scale: wp.float32
+) -> wp.quat:
+    """Return the rotation a fraction ``scale`` of the way from the quaternion at ``start[k]`` to ``end[k]``."""
+    q0 = wp.quat(start[k], start[k + 1], start[k + 2], start[k + 3])
+    q1 = wp.quat(end[k], end[k + 1], end[k + 2], end[k + 3])
+    relative = q1 * wp.quat_inverse(q0)
+    if relative[3] < wp.float32(0.0):
+        relative = wp.quat(-relative[0], -relative[1], -relative[2], -relative[3])
+    sine = wp.length(wp.vec3(relative[0], relative[1], relative[2]))
+    if sine < wp.float32(1.0e-12):
+        return q0
+    axis = wp.vec3(relative[0], relative[1], relative[2]) / sine
+    angle = wp.float32(2.0) * wp.atan2(sine, relative[3])
+    return wp.normalize(wp.quat_from_axis_angle(axis, angle * scale) * q0)
+
+
+@wp.kernel(enable_backward=False)
+def _truncate_articulations_kernel(
+    articulation_start: wp.array[wp.int32],
+    articulation_end: wp.array[wp.int32],
+    joint_type: wp.array[wp.int32],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    fraction: wp.array[wp.float32],
+    joint_q_start_of_substep: wp.array[wp.float32],
+    # in/out
+    joint_q: wp.array[wp.float32],
+    joint_qd_internal: wp.array[wp.float32],
+    joint_qd_public: wp.array[wp.float32],
+    midpoint_flag: wp.array[wp.int32],
+):
+    """Cut each tree's integrated substep back to ``fraction`` of the way from its start coordinates.
+
+    The next publication only reads the coordinates (every tree is flagged integrated): a
+    truncated tree gets its coordinates interpolated between the substep's start and end,
+    quaternions along the shortest rotation, and its rates scaled by the same fraction. The
+    publication rewrites the public rates of every joint except a floating root's, which keep
+    the values the advance published, so those are scaled here.
+    """
+    articulation = wp.tid()
+    midpoint_flag[articulation] = wp.int32(1)
+    scale = fraction[articulation]
+    if scale >= wp.float32(1.0):
+        return
+    for joint in range(articulation_start[articulation], articulation_end[articulation]):
+        q_begin = joint_q_start[joint]
+        q_end = joint_q_start[joint + wp.int32(1)]
+        kind = joint_type[joint]
+        quaternion_at = wp.int32(-1)
+        if kind == JointType.FREE or kind == JointType.DISTANCE:
+            quaternion_at = q_begin + wp.int32(3)
+        elif kind == JointType.BALL:
+            quaternion_at = q_begin
+        for k in range(q_begin, q_end):
+            if k < quaternion_at or k >= quaternion_at + wp.int32(4) or quaternion_at < wp.int32(0):
+                start = joint_q_start_of_substep[k]
+                joint_q[k] = start + scale * (joint_q[k] - start)
+        if quaternion_at >= wp.int32(0):
+            q = _interpolate_quaternion_coordinates(joint_q_start_of_substep, joint_q, quaternion_at, scale)
+            joint_q[quaternion_at] = q[0]
+            joint_q[quaternion_at + wp.int32(1)] = q[1]
+            joint_q[quaternion_at + wp.int32(2)] = q[2]
+            joint_q[quaternion_at + wp.int32(3)] = q[3]
+        for k in range(joint_qd_start[joint], joint_qd_start[joint + wp.int32(1)]):
+            joint_qd_internal[k] = joint_qd_internal[k] * scale
+            joint_qd_public[k] = joint_qd_public[k] * scale
+
+
 class ReducedPhoenXArticulation:
     """Graph-stable bridge between common Newton articulation state and PhoenX bodies."""
 
@@ -4896,6 +4966,7 @@ class ReducedPhoenXArticulation:
         # Fused substep of dense trees with private contacts, installed by the solver. A relax
         # step leaves its factor for the next biased step at the same pose.
         self.fused_substep = None
+        self._joint_q_start_of_substep = None
         self._relaxed_pose_factored = False
         self.owned_joint_mask_np = self.tree_joint_mask_np.copy()
         self.owned_joint_mask_np[self.loop_system.joint_indices_np] = True
@@ -5388,6 +5459,42 @@ class ReducedPhoenXArticulation:
                 include_coriolis=True,
             )
         self._publish_state(dt, restore_linear_momentum=True)
+
+    def snapshot_configuration(self) -> None:
+        """Remember the coordinates a substep starts from, for :meth:`truncate_substep`."""
+        if self._joint_q_start_of_substep is None:
+            self._joint_q_start_of_substep = wp.zeros_like(self.state.joint_q)
+        wp.copy(self._joint_q_start_of_substep, self.state.joint_q)
+
+    def truncate_substep(self, fraction: wp.array, dt: float) -> None:
+        """Replace the integrated substep with ``fraction`` of it per articulation.
+
+        Call after :meth:`end_substep`, with :meth:`snapshot_configuration` taken before it.
+        ``fraction`` holds one value in ``[0, 1]`` per articulation; trees at ``1`` keep their step.
+        """
+        if self.fused_substep is not None:
+            raise RuntimeError("a fused reduced substep cannot be truncated; use reduced_backend='aba'")
+        wp.launch(
+            _truncate_articulations_kernel,
+            dim=int(self.model.articulation_count),
+            inputs=[
+                self.model.articulation_start,
+                self.model.articulation_end,
+                self.model.joint_type,
+                self.model.joint_q_start,
+                self.model.joint_qd_start,
+                fraction,
+                self._joint_q_start_of_substep,
+            ],
+            outputs=[
+                self.state.joint_q,
+                self.system.joint_qd_internal,
+                self.state.joint_qd,
+                self.system.midpoint.flag,
+            ],
+            device=self.model.device,
+        )
+        self._publish_state(dt, restore_linear_momentum=False)
 
     def sync_bodies(self) -> None:
         """Write reduced link pose and COM twist into PhoenX body storage."""

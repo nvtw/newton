@@ -18,6 +18,13 @@ Unlike truncation, it keeps tangential and rotational motion, so resting piles
 slide and topple instead of jamming. Truncation stays the rigorous
 certificate for whatever the limiter's linearization misses.
 
+Reduced-coordinate trees (``reduced`` and ``hybrid`` joint modes with
+``reduced_backend="aba"``) integrate in joint space. Their substep is
+certified after integration: every link's start-to-end screw motion is
+checked, and the tree is republished at the smallest admissible fraction of
+its joint-space motion with its rates scaled alike. The fused dense substep
+has no hook for this and is rejected.
+
 Kinematic bodies follow prescribed targets and cannot be truncated. Their
 substep motion is checked after interpolation and violations are recorded in
 the status mask.
@@ -47,6 +54,7 @@ from newton._src.geometry.penetration_free import (
     side_normal,
 )
 from newton._src.solvers.phoenx.body import (
+    MOTION_ARTICULATED,
     MOTION_DYNAMIC,
     MOTION_KINEMATIC,
     BodyContainer,
@@ -366,6 +374,64 @@ def _commit_dynamic_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def _snapshot_articulated_kernel(bodies: BodyContainer, fraction: wp.array[wp.float32]):
+    """Start the certification of reduced links: remember their pose and reset the fractions."""
+    slot = wp.tid()
+    fraction[slot] = 1.0
+    if slot == 0 or bodies.motion_type[slot] != MOTION_ARTICULATED:
+        return
+    bodies.position_prev_substep[slot] = bodies.position[slot]
+    bodies.orientation_prev_substep[slot] = bodies.orientation[slot]
+
+
+@wp.kernel(enable_backward=False)
+def _articulation_fraction_kernel(
+    bodies: BodyContainer,
+    articulation_start: wp.array[wp.int32],
+    articulation_end: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    fraction: wp.array[wp.float32],
+    status: wp.array[wp.int32],
+    body_budget: wp.array[wp.float32],
+    body_radius: wp.array[wp.float32],
+    body_blocked: wp.array[wp.int32],
+    # in/out
+    body_used: wp.array[wp.float32],
+    # outputs
+    articulation_fraction: wp.array[wp.float32],
+    statistics: wp.array[wp.int32],
+):
+    """Take the smallest admissible motion fraction over the links of each reduced tree."""
+    a = wp.tid()
+    alpha = float(1.0)
+    budget_alpha = float(1.0)
+    for joint in range(articulation_start[a], articulation_end[a]):
+        i = joint_child[joint] + 1
+        link_alpha, _travel, budget_fraction = _body_alpha(
+            bodies, i, fraction, status, body_budget, body_radius, body_used, body_blocked
+        )
+        alpha = wp.min(alpha, link_alpha)
+        budget_alpha = wp.min(budget_alpha, budget_fraction)
+    for joint in range(articulation_start[a], articulation_end[a]):
+        i = joint_child[joint] + 1
+        dx, _axis, angle = screw_motion_delta(
+            bodies.position_prev_substep[i],
+            bodies.orientation_prev_substep[i],
+            bodies.position[i],
+            bodies.orientation[i],
+        )
+        travel = screw_motion_travel(dx, angle, body_radius[i - 1])
+        body_used[i - 1] = body_used[i - 1] + alpha * travel
+    if alpha < 1.0:
+        if budget_alpha < 1.0:
+            wp.atomic_or(status, 0, STATUS_BUDGET_EXHAUSTED)
+            wp.atomic_add(statistics, STATISTIC_BUDGET_TRUNCATIONS, 1)
+        else:
+            wp.atomic_add(statistics, STATISTIC_CONSTRAINT_TRUNCATIONS, 1)
+    articulation_fraction[a] = alpha
+
+
+@wp.kernel(enable_backward=False)
 def _verify_kinematic_kernel(
     bodies: BodyContainer,
     fraction: wp.array[wp.float32],
@@ -405,6 +471,7 @@ class PhoenXPenetrationFree:
         self.group_budget = wp.ones(n, dtype=wp.float32, device=device)
         if body_group is not None:
             self.set_groups(body_group)
+        self.articulation_fraction = None
         self.statistics = wp.zeros(STATISTIC_COUNT, dtype=wp.int32, device=device)
         """Body-substeps truncated by a constraint and by the motion budget since construction."""
         self.fraction = wp.ones(n, dtype=wp.float32, device=device)
@@ -582,6 +649,61 @@ class PhoenXPenetrationFree:
             outputs=[self.statistics],
             device=self.device,
         )
+
+    def begin_reduced_substep(self, data: PenetrationFreeData, bodies: BodyContainer, reduced) -> None:
+        """Remember the poses and coordinates of reduced trees before their substep integration."""
+        if self.num_bodies <= 1 or data.body_count == 0:
+            return
+        wp.launch(
+            _snapshot_articulated_kernel,
+            dim=self.num_bodies,
+            inputs=[bodies],
+            outputs=[self.fraction],
+            device=self.device,
+        )
+        reduced.snapshot_configuration()
+
+    def constrain_reduced(self, data: PenetrationFreeData, bodies: BodyContainer, reduced, dt: float) -> None:
+        """Certify the integrated substep of every reduced tree and republish the admissible fraction.
+
+        All links of a tree commit one common fraction of their joint-space motion, the smallest
+        any link needs. The certificate interpolates each link along the screw between its start
+        and end pose, while the republished motion follows the joint-space path, so the two differ
+        by the path's curvature within the substep; the tolerance reserve and the limit's slack
+        absorb it.
+        """
+        if self.num_bodies <= 1 or data.body_count == 0:
+            return
+        count = int(reduced.model.articulation_count)
+        if self.articulation_fraction is None or self.articulation_fraction.shape[0] < count:
+            self.articulation_fraction = wp.ones(max(count, 1), dtype=wp.float32, device=self.device)
+        launch_limit_motion(
+            data,
+            bodies.position_prev_substep,
+            bodies.orientation_prev_substep,
+            bodies.position,
+            bodies.orientation,
+            1,
+            self.fraction,
+        )
+        wp.launch(
+            _articulation_fraction_kernel,
+            dim=count,
+            inputs=[
+                bodies,
+                reduced.model.articulation_start,
+                reduced.model.articulation_end,
+                reduced.model.joint_child,
+                self.fraction,
+                data.status,
+                data.body_budget,
+                data.body_radius,
+                data.constraints.body_blocked,
+            ],
+            outputs=[data.body_used, self.articulation_fraction, self.statistics],
+            device=self.device,
+        )
+        reduced.truncate_substep(self.articulation_fraction, dt)
 
     def verify_kinematic(self, data: PenetrationFreeData, bodies: BodyContainer) -> None:
         """Check the interpolated substep motion of kinematic bodies."""

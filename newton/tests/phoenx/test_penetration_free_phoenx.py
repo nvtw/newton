@@ -200,7 +200,7 @@ def _advance_body_x_kernel(body_q: wp.array[wp.transform], body: int, dx: float)
     body_q[body] = wp.transform(wp.transform_get_translation(X) + wp.vec3(dx, 0.0, 0.0), wp.transform_get_rotation(X))
 
 
-def _make_run(builder, *, penetration_free, broad_phase="sap", pre_frame=None):
+def _make_run(builder, *, penetration_free, broad_phase="sap", pre_frame=None, **solver_kwargs):
     model = builder.finalize(device=require_cuda_graph_capture("Penetration-free PhoenX tests"))
     pipeline = newton.CollisionPipeline(
         model,
@@ -208,7 +208,7 @@ def _make_run(builder, *, penetration_free, broad_phase="sap", pre_frame=None):
         contact_matching="sticky",
         penetration_free=penetration_free,
     )
-    solver = SolverPhoenX(model, collision_pipeline=pipeline)
+    solver = SolverPhoenX(model, collision_pipeline=pipeline, **solver_kwargs)
     return _CapturedRun(model, pipeline, solver, model.state(), pre_frame)
 
 
@@ -315,7 +315,7 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
                 self.assertGreaterEqual(lowest[i], -_MEASURE_SLACK)
         self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
 
-    def _chain_slam(self, penetration_free):
+    def _chain_slam(self, penetration_free, speed=30.0, **solver_kwargs):
         """Drop a ball-jointed chain of boxes end first onto the ground; return the run, lowest point, joint error."""
         count, half = 5, 0.1
         builder = newton.ModelBuilder()
@@ -341,10 +341,14 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
                 )
             links.append(link)
         builder.add_articulation(joints)
-        run = _make_run(builder, penetration_free=penetration_free)
+        run = _make_run(builder, penetration_free=penetration_free, **solver_kwargs)
         qd = run.state_0.body_qd.numpy()
-        qd[:, 2] = -30.0
+        qd[:, 2] = -speed
         run.state_0.body_qd.assign(qd)
+        if solver_kwargs.get("joint_mode") == "reduced":
+            joint_qd = run.state_0.joint_qd.numpy()
+            joint_qd[2] = -speed
+            run.state_0.joint_qd.assign(joint_qd)
         lowest = np.inf
         worst_joint = 0.0
         for _ in range(90):
@@ -365,6 +369,19 @@ class TestPenetrationFreePhoenX(unittest.TestCase):
         # Bodies that truncate alone, or a limiter that ignores joints, tear the chain apart.
         self.assertLess(worst_joint, 2.0e-3)
         self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
+
+    def test_reduced_chain_keeps_clearance(self):
+        # Reduced trees certify the integrated substep of every link and commit one fraction of
+        # the whole tree's joint-space motion; the joints cannot tear.
+        for speed in (5.0, 30.0, 60.0):
+            with self.subTest(speed=speed):
+                run, lowest, worst_joint = self._chain_slam(
+                    PenetrationFreeConfig(tolerance=_TOLERANCE), speed, joint_mode="reduced", reduced_backend="aba"
+                )
+                self.assertGreaterEqual(lowest, -_TOLERANCE - _MEASURE_SLACK)
+                self.assertLess(worst_joint, 1.0e-3)
+                self.assertTrue(np.all(np.isfinite(run.state_0.body_q.numpy())))
+                self.assertEqual(run.failure_bits(), 0, f"status bits seen: {run.status_seen:#x}")
 
     def _check_ground(self, ground: str):
         run, lowest, body_q, measures = self._drop_all_shapes(ground, PenetrationFreeConfig(tolerance=_TOLERANCE))

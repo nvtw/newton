@@ -1,0 +1,1 @@
+Support reduced-coordinate articulations in PhoenX penetration-free collisions (`joint_mode="reduced"` or `"hybrid"` with `reduced_backend="aba"`): each tree commits the admissible fraction of its joint-space substep motion.

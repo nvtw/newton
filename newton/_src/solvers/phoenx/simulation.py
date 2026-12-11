@@ -4102,10 +4102,20 @@ class PhoenXWorld:
                 # substep motion, after all position writers have run.
                 self._penetration_free.constrain_dynamic(self._penetration_free_data, self.bodies)
             if self._reduced_articulation is not None:
+                certify_reduced = self._penetration_free_data is not None
+                if certify_reduced:
+                    self._penetration_free.begin_reduced_substep(
+                        self._penetration_free_data, self.bodies, self._reduced_articulation
+                    )
                 self._reduced_articulation.end_substep(
                     self.substep_dt,
                     split_dynamics=True,
                 )
+                if certify_reduced:
+                    # Commit only the certified fraction of every reduced tree's substep motion.
+                    self._penetration_free.constrain_reduced(
+                        self._penetration_free_data, self.bodies, self._reduced_articulation, self.substep_dt
+                    )
             self._refresh_owned_relax_geometry(idt)
             if self._joint_couplings is not None:
                 self._joint_couplings.solve(
@@ -7495,14 +7505,16 @@ class PhoenXWorld:
 
         Raises:
             ValueError: If the world contains position-level writers or
-                reduced-coordinate articulations, whose pose updates bypass
-                the certification hook.
+                a fused reduced substep, whose pose updates bypass the certification hook.
         """
         if data is None:
             self._penetration_free_data = None
             return
-        if self._reduced_articulation is not None:
-            raise ValueError("penetration-free collisions do not support reduced-coordinate articulations")
+        if self._reduced_articulation is not None and self._reduced_articulation.fused_substep is not None:
+            raise ValueError(
+                "penetration-free collisions with reduced-coordinate articulations need the unfused substep: "
+                "create the solver with reduced_backend='aba'"
+            )
         if (
             self.num_cloth_triangles > 0
             or self.num_cloth_bending > 0
