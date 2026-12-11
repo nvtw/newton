@@ -161,11 +161,28 @@ class PenetrationFreeConfig:
     real shapes may overlap by up to :attr:`tolerance`.
 
     The guarantee covers pairs that overlap by at most :attr:`tolerance` at
-    detection time. Pairs that already overlap more, for example bodies
-    created interpenetrating, are released to the solver's contacts and
-    counted in :attr:`PenetrationFreeData.recovery_count` until a later
-    detection finds them within the tolerance. Motion that exceeds a
-    constraint or a budget is truncated, which can remove kinetic energy.
+    detection time. A pair up to half a tolerance beyond it, such as one that
+    rests at its limit and rounds past it, stays certified without room to
+    approach. Pairs that already overlap more, for example bodies created
+    interpenetrating, are released to the solver's contacts and counted in
+    :attr:`PenetrationFreeData.recovery_count` until a later detection finds
+    them within the tolerance.
+
+    Every body is limited on its own, against its share of the room of each
+    pair, so the certificate holds whatever the other bodies do. The price is
+    that a limit removes velocity from one body without an opposite impulse on
+    its partner: energy and momentum are not conserved while a limit acts, and
+    a fast body can lose speed even while its partner recedes. Nothing changes
+    for motion that stays inside the limits. Call
+    :meth:`~newton.CollisionPipeline.collide` with the positive ``dt`` the
+    solver advances before the next collision update; the motion budgets
+    derive from it.
+
+    :class:`~newton.solvers.SolverPhoenX` supports the mode for
+    maximal-coordinate rigid bodies in every joint mode, and for
+    reduced-coordinate articulations (``joint_mode="reduced"`` or
+    ``"hybrid"``) with ``reduced_backend="aba"``. Bodies joined to each other
+    truncate together so joints do not tear.
 
     .. experimental::
 
