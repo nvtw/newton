@@ -41,12 +41,14 @@ method details. For symptom-driven diagnosis and parameter tuning, start with
 Choosing a Solver
 -----------------
 
-MuJoCo, Kamino, VBD, and Steel currently have dedicated backend guides:
+MuJoCo, Kamino, VBD, Style3D and Steel currently have dedicated backend guides:
 
 - :doc:`MuJoCo <mujoco>` — generalized-coordinate rigid-body simulation and
   MuJoCo or MJCF workflows.
 - :doc:`Kamino <kamino>` — constrained rigid mechanisms with kinematic loops
   and hard frictional contacts; experimental.
+- :doc:`Style3D <style3d>` — cloth and free affine rigid bodies with two-way
+  particle-shape contact coupling.
 - :doc:`VBD <vbd>` — unified simulation of cloth, soft bodies, and rigid
   bodies in a single VBD-based solver; experimental.
 - :doc:`Steel <steel>`: Skild AI's generalized-coordinate rigid-body solver,
@@ -119,7 +121,7 @@ Supported Features
      - ✅ :sup:`4`
      - ✅ :sup:`4`
      - ❌
-     - 🟨 CPU only
+     - 🟨 CPU; partial on GPU
    * - :class:`~newton.solvers.SolverSemiImplicit`
      - Semi-implicit
      - ✅
@@ -140,7 +142,7 @@ Supported Features
      - ✅
    * - :class:`~newton.solvers.SolverStyle3D`
      - Implicit
-     - ❌
+     - ✅ affine body dynamics
      - ❌
      - ✅
      - ✅
@@ -171,7 +173,9 @@ Supported Features
 | :sup:`2` ``basic`` means Newton includes several examples that use these solvers in diffsim workflows,
   see :ref:`Differentiability` for further details.
 | :sup:`3` Run-to-run determinism with ``deterministic=wp.DeterministicMode.RUN_TO_RUN``
-  (MuJoCo's CPU backend is deterministic regardless of that argument);
+  (MuJoCo's CPU backend is deterministic regardless of that argument; MuJoCo Warp
+  selects its deterministic kernels but does not guarantee bitwise determinism for
+  every model, see :ref:`mujoco-determinism`);
   see :doc:`/concepts/determinism` for limitations and performance trade-offs.
 | :sup:`4` Simulated as MuJoCo flexes; particles that belong to no spring,
   triangle, or tetrahedron are not simulated. See :ref:`mujoco-flexes`.
@@ -204,10 +208,25 @@ formulation.
   :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverKamino`,
   :class:`~newton.solvers.SolverStyle3D`, and
   :class:`~newton.solvers.SolverImplicitMPM`.
+- :ref:`Material pair friction` (experimental): :class:`~newton.solvers.SolverKamino` and
+  :class:`~newton.solvers.SolverXPBD`. :class:`~newton.solvers.SolverMuJoCo`
+  does not consume this table. It uses explicit geometry pairs keyed by shape
+  and world, including ``mujoco:pair_friction``, ``mujoco:pair_solref``, and
+  ``mujoco:pair_condim``. Consuming the shared material table in MuJoCo is
+  follow-up work alongside the friction-randomization use case in
+  `issue #5079 <https://github.com/newton-physics/newton/issues/5079>`_.
+  That integration needs to define precedence with explicit geometry pairs
+  and support both collision pipelines. Solver-specific parameters remain
+  on geometry pairs; custom attributes on material pairs require a separate
+  API design.
 - ``ke`` / ``kd``: :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`,
-  :class:`~newton.solvers.SolverMuJoCo`, and
-  :class:`~newton.solvers.SolverVBD`. :class:`~newton.solvers.SolverSteel`
+  :class:`~newton.solvers.SolverMuJoCo`,
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts), and
+  :class:`~newton.solvers.SolverVBD`. :class:`~newton.solvers.SolverKamino`
+  PADMM/SCC uses the arithmetic mean of the two shapes for contacts without
+  a per-contact stiffness when ``config.constraints.contact_compliance=True``.
+  :class:`~newton.solvers.SolverSteel`
   and :class:`~newton.solvers.SolverKamino` also use ``kd / ke`` when
   :ref:`hydroelastic damping <hydroelastic-contact-damping>` is enabled with
   ``HydroelasticSDF.Config(generate_damping=True)``; ``kh``
@@ -218,7 +237,8 @@ formulation.
 - ``kf`` / ``ka``: :class:`~newton.solvers.SolverFeatherstone` and
   :class:`~newton.solvers.SolverSemiImplicit`; ``kf`` is also used by
   :class:`~newton.solvers.SolverMuJoCo`
-  (see :ref:`mujoco-contact-friction-solreffriction`).
+  (see :ref:`mujoco-contact-friction-solreffriction`) and
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts).
 - ``restitution``: :class:`~newton.solvers.SolverSteel` (arithmetic mean of
   the two shapes, for contacts closing faster than ``restitution_velocity_threshold``
   at the start of the step, unless ``enable_restitution=False``),
@@ -233,7 +253,8 @@ formulation.
   :class:`~newton.solvers.SolverVBD`, and :class:`~newton.solvers.SolverKamino`
   with the LOX backend (torsional and rolling friction share its elliptic
   friction budget). Other solvers apply sliding friction only, and warn if they
-  solve rigid contacts. :class:`~newton.solvers.SolverSteel` provides
+  solve rigid contacts, except :class:`~newton.solvers.SolverStyle3D`, which
+  does not warn. :class:`~newton.solvers.SolverSteel` provides
   experimental torsion on shapes whose mode enables torsional friction and that also set
   ``steel:min_torsional_patch_radius``, and experimental torsional and rolling
   friction on the contacts of free bodies.
@@ -242,15 +263,16 @@ formulation.
   the LOX backend of :class:`~newton.solvers.SolverKamino`, and the free-body
   contacts of :class:`~newton.solvers.SolverSteel` (larger of the two shapes),
   on contacts whose ``friction_mode`` enables them.
-- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static` and
-  carried into :class:`~newton.solvers.SolverKamino`'s material tables, but no
-  built-in solver distinguishes static from dynamic friction in its contact
-  model yet; all of them use ``mu``.
+- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static`. Built-in
+  solvers use ``mu`` for per-shape friction. :class:`~newton.solvers.SolverXPBD`
+  supports a separate static coefficient through :ref:`Material pair friction`.
 - ``kh``: consumed by hydroelastic contact generation for Newton-generated
   contacts used by :class:`~newton.solvers.SolverFeatherstone`,
-  :class:`~newton.solvers.SolverSemiImplicit`, and
-  :class:`~newton.solvers.SolverMuJoCo` when ``use_mujoco_contacts=False``. See
-  :ref:`Hydroelastic Contacts`.
+  :class:`~newton.solvers.SolverSemiImplicit`,
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts),
+  :class:`~newton.solvers.SolverMuJoCo` when ``use_mujoco_contacts=False``, and
+  :class:`~newton.solvers.SolverSteel` and :class:`~newton.solvers.SolverKamino`
+  with the contact compliance options above. See :ref:`Hydroelastic Contacts`.
 
 .. _Joint feature support:
 
@@ -408,7 +430,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - Scalar joints and isotropic BALL springs
      - ROD ``joint_rest_q`` only
-     - |no|
+     - ROD ``joint_rest_q`` only
    * - :attr:`~newton.Model.joint_friction`
      - |no|
      - |yes| :sup:`16`
@@ -435,7 +457,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - 🟨 :sup:`12`
      - |yes| :sup:`7`
-     - |no|
+     - |yes| :sup:`25`
    * - :attr:`~newton.Model.joint_effort_limit`
      - |no|
      - |yes| :sup:`18`
@@ -457,10 +479,11 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
 
 | :sup:`2` Not enforced for BALL joints in SemiImplicit.
 
-SemiImplicit angular springs use principal coordinates in [-pi, pi). Crossing
-that boundary produces a force jump of ``2*pi*stiffness`` and can destabilize
-motion near it. Use Featherstone or MuJoCo for boundary-crossing or multi-turn
-motion; see :ref:`passive-joint-springs` for details.
+SemiImplicit angular springs use the continuous hinge coordinate carried in
+``State.joint_q`` for REVOLUTE and one-axis D6 joints, so crossing the -pi/pi
+boundary no longer produces a force jump. After a body-only reset, call
+``solver.reset(state, world_mask)`` to re-anchor winding from the body poses.
+See :ref:`passive-joint-springs` for details.
 
 **Actuation and control**
 
@@ -573,6 +596,8 @@ motion; see :ref:`passive-joint-springs` for details.
 | :sup:`22` Steel enforces JOINT equalities between two REVOLUTE or PRISMATIC joints of one articulation, using their constant and linear ``polycoef`` terms, and CONNECT and WELD equalities through the loop joints the MJCF and USD importers convert them to. It rejects any other enabled equality row.
 | :sup:`23` PhoenX enforces each mimic relationship as one soft bilateral row per follower coordinate, with the stiff default spring and damping ratio of its other joint rows. ``joint_mode="reduced"`` solves rows between joints of one tree through the tree's articulated-body factor (REVOLUTE, PRISMATIC and D6 joints); ``"maximal_direct"`` and ``"maximal_pgs"`` apply them as body torques or forces across REVOLUTE and PRISMATIC joints before the joint sweeps, and reject other joint types. Coefficients are read every step. Rows that join a reduced and a maximal joint, sleeping, ``solver_scheme="tgs"`` and ``temporal_iterations`` are rejected.
 | :sup:`24` PhoenX enforces JOINT equalities like its mimic rows (:sup:`23`), using all five ``polycoef`` terms and the rows' enabled flags; a row without a second joint fixes the first joint's coordinate to ``polycoef[0]``. A DoF selector picks one DoF of a multi-DoF reduced joint. CONNECT and WELD equalities are enforced through the loop joints the MJCF and USD importers convert them to; other equality rows are ignored.
+| :sup:`25` Kamino's PADMM and SCC backends use positive limit gains as implicit spring-dampers when constructed with
+  ``config.constraints.limit_compliance=True`` (off by default); otherwise, and with LOX, limits are hard.
 
 .. _Particle-body attachments:
 

@@ -24,6 +24,7 @@ newton.geometry
    ImplicitBvhData
    ImplicitBvhMesh
    ImplicitBvhMeshData
+   MaterialPairProperties
    NarrowPhase
    ParticleSurface
    PenetrationFreeConfig

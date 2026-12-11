@@ -5,18 +5,19 @@
 
 Shows how to programmatically create a variety of
 collision shapes using the newton.ModelBuilder() API.
-Supports XPBD (default), VBD, PhoenX, and Kamino SCC solvers.
+Supports XPBD, VBD, PhoenX (default), Kamino SCC, and Style3D solvers.
 
 Success criteria:
 - Seven shapes appear: ellipsoid, cylinder, sphere, capsule, box, bunny, and cone.
 - The shapes fall onto the ground and settle without explosive motion or persistent visible jitter.
 
 Runs:
+- `python -m newton.examples basic_shapes`
 - `python -m newton.examples basic_shapes --solver xpbd`
 - `python -m newton.examples basic_shapes --solver vbd`
 - `python -m newton.examples basic_shapes --solver phoenx`
-- `python -m newton.examples basic_shapes`
 - `python -m newton.examples basic_shapes --solver kamino`
+- `python -m newton.examples basic_shapes --solver style3d`
 """
 
 import numpy as np
@@ -26,6 +27,14 @@ from pxr import Usd
 import newton
 import newton.examples
 import newton.usd
+
+SUBSTEPS = {
+    "vbd": 5,
+    "xpbd": 5,
+    "kamino": 6,
+    "phoenx": 2,  # Even outer steps preserve the graph-captured state swaps.
+    "style3d": 2,
+}
 
 
 class Example:
@@ -37,28 +46,8 @@ class Example:
         self.fps = 100
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-
-        # Per-solver substepping. PhoenX handles substeps internally
-        # (one kernel launch per outer step, vs. one per inner step for
-        # XPBD/VBD), so we want as few outer steps as possible to keep
-        # graph-capture overhead and ``model.collide()`` work down. The
-        # outer loop swaps ``state_0`` and ``state_1`` after each
-        # ``solver.step``; CUDA graph capture bakes those references in,
-        # so the outer count must be EVEN -- otherwise the captured
-        # graph reads from the same stale slot every replay and the
-        # simulation freezes after one frame. We use the smallest even
-        # count: 2 outer steps per frame for PhoenX, plus
-        # ``substeps=5`` internally for ~10 effective substeps per
-        # frame (parity with the XPBD branch's 10x outer loop).
-        if self.solver_type == "phoenx":
-            self.sim_substeps = 2
-            self.sim_dt = self.frame_dt / self.sim_substeps
-        elif self.solver_type == "kamino":
-            self.sim_substeps = 6
-            self.sim_dt = self.frame_dt / self.sim_substeps
-        else:
-            self.sim_substeps = 10
-            self.sim_dt = self.frame_dt / self.sim_substeps
+        self.sim_substeps = SUBSTEPS[self.solver_type]
+        self.sim_dt = self.frame_dt / self.sim_substeps
 
         builder = newton.ModelBuilder()
         if self.solver_type == "kamino":
@@ -66,7 +55,7 @@ class Example:
 
         builder.default_shape_cfg.mu = 1.0  # Friction coefficient
 
-        if self.solver_type == "vbd":
+        if self.solver_type in ("vbd", "style3d"):
             builder.default_shape_cfg.ke = 1.0e8
             builder.default_shape_cfg.kd = 5.0e5
         elif self.solver_type == "phoenx":
@@ -192,6 +181,10 @@ class Example:
             )
             solver_config.scc.max_alternating_iterations = 2
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=5)
 
@@ -307,11 +300,14 @@ class Example:
     def test_final(self):
         self.sphere_pos[2] = 0.5
         sphere_q = wp.transform(self.sphere_pos, wp.quat_identity())
+        # Contact leaves the sphere's orientation free, and Style3D's
+        # fixed-iteration linear solve lets GPU roundoff rotate it slightly.
+        sphere_atol = 1e-3 if self.solver_type == "style3d" else 2e-4
         newton.examples.test_body_state(
             self.model,
             self.state_0,
             "sphere at rest pose",
-            lambda q, qd: newton.math.vec_allclose(q, sphere_q, atol=2e-4),
+            lambda q, qd: newton.math.vec_allclose(q, sphere_q, atol=sphere_atol),
             [0],
         )
         # Ellipsoid with a=b=0.5, c=0.25 is stable (flat disk), rests at z=0.25
@@ -395,8 +391,8 @@ if __name__ == "__main__":
         "--solver",
         type=str,
         default="phoenx",
-        choices=["vbd", "xpbd", "phoenx", "kamino"],
-        help="Solver type: xpbd, vbd, phoenx (default), or kamino",
+        choices=list(SUBSTEPS),
+        help="Solver type: vbd, xpbd, phoenx (default), kamino, or style3d",
     )
 
     viewer, args = newton.examples.init(parser)

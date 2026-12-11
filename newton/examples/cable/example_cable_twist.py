@@ -257,7 +257,7 @@ class Example:
 
     def create_collision_pipeline(self):
         """Create the collision pipeline used by this scene."""
-        return newton.CollisionPipeline(self.model)
+        return newton.CollisionPipeline(self.model, include_static_kinematic_pairs=False)
 
     def update_solver_contact_history(self, refresh_contacts):
         """Tell VBD whether contacts were refreshed this substep."""
