@@ -68,6 +68,9 @@ Projects opt in by adding the topic; inclusion does not imply endorsement or sup
 
 ## Examples
 
+For examples that use the OptiX viewer, install the `optix` extra alongside
+`examples` with `uv sync --python 3.12 --extra examples --extra optix`.
+
 Before running the examples below, install Newton with the examples extra:
 
 ```bash

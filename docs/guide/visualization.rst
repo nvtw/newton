@@ -28,6 +28,10 @@ current viewer session, or a persistent artifact:
       - Interactive development and live debugging
       - Docked inspection workspace; opt-in frame history; frame capture
       - pyglet, imgui_bundle
+    * - :class:`~newton.viewer.ViewerOptix`
+      - Interactive path tracing on NVIDIA RTX GPUs
+      - DLSS Ray Reconstruction, frame extraction, and MP4 recording
+      - Warp OptiX (``uv sync --extra optix``)
     * - :class:`~newton.viewer.ViewerRTX`
       - Path-traced visualization on NVIDIA GPUs
       - Real-time display; frame capture
@@ -551,6 +555,7 @@ Editing, history, and rebuilding
   relevant component setters again. Rebinding clears scene-owned selection,
   caches, and history while keeping display preferences. Runtime inspector
   edits are in-memory only and are not written back to USD.
+
 OptiX Viewer
 ~~~~~~~~~~~~
 
@@ -563,7 +568,7 @@ and :meth:`~newton.viewer.ViewerOptix.get_frame`. Plane geometry uses a light ne
 gray by default. Pass ``ground_color=`` to change it, or ``exposure=``, ``contrast=``,
 and ``saturation=`` to adjust tone mapping without remapping authored material inputs.
 The rendering panel provides procedural-sky time-of-day and intensity controls, plus a
-``Grayscale Sky`` checkbox that removes sky chroma while retaining the brightest RGB
+``Grayscale Sky`` slider that removes sky chroma while retaining the brightest RGB
 component. These controls are also available through ``time_of_day=``,
 ``sky_intensity=``, and ``grayscale_sky=``. Automatically
 colored shapes use a saturated rainbow palette without pink. Pass
@@ -574,38 +579,40 @@ primitive materials use a moderately rough dielectric with a subtle clearcoat; t
 it with ``default_roughness=``, ``default_ior=``, ``default_specular=``,
 ``default_clearcoat=``, and ``default_clearcoat_roughness=``.
 
-Examples that enable simulation/render overlap can use ``ViewerOptix`` without
-additional changes. The common PhoenX ported-example base enables it by default:
-body and particle positions are double-buffered on a nonblocking simulation stream,
-then OptiX path tracing and DLSS continue on the render stream while the next physics
-step runs. Enabling debug contact arrows intentionally synchronizes the deferred step
-because contact buffers remain owned by the solver.
+Examples can opt into simulation/render overlap with ``overlap_simulation_render = True``
+and a ``prepare_render_state()`` method that snapshots render data in a separate buffer.
+The viewer renders that snapshot while the next physics step runs on a nonblocking
+CUDA stream. Example code is responsible for snapshotting any data it logs, such as
+body transforms or debug contacts, and ordering reuse after the renderer finishes.
+The shared PhoenX example base enables overlap by default and double-buffers
+body and particle positions. Its contact debug view waits for the simulation
+step when reading the solver-owned contact buffers.
 
-The viewer uses the ``otk-pyoptix`` backend and its ``warp_optix`` Python addon.
-Install both into Newton's environment:
+Install Newton's ``optix`` extra to use the packaged Warp OptiX renderer. Include
+the ``examples`` extra to run examples and enable the Newton GUI:
 
 .. code-block:: bash
 
-    git clone https://github.com/nvtw/otk-pyoptix.git
-    uv pip install ./otk-pyoptix
-    uv pip install './otk-pyoptix/warp_optix[pathtracing,ui]'
+    uv sync --python 3.12 --extra examples --extra optix
 
-The native build downloads the supported OptiX and DLSS SDK components automatically
-and bundles the DLSS runtime. This adapter uses the original ``PathTracingViewerBackend``
-API; the successor ``warp-optix`` 0.3 package has a different API.
-A CUDA-capable NVIDIA RTX GPU and compatible display driver are required. When DLSS Ray
-Reconstruction is unavailable, the viewer continues at full render resolution without it.
+The extra supports Python 3.12 on Linux x86-64 and ARM64 and Windows x86-64.
+A CUDA-capable NVIDIA RTX GPU and compatible driver are required. DLSS Ray
+Reconstruction uses the driver runtime on supported systems with an NVIDIA R620
+or newer driver. When DLSS is unavailable, the viewer uses automatic denoising
+at full render resolution. The rendering panel displays the active denoiser.
 
 Run any compatible example by selecting the ``optix`` viewer:
 
 .. code-block:: bash
 
-    uv run -m newton.examples basic_shapes --viewer optix
+    uv run --extra examples --extra optix -m newton.examples basic_shapes --viewer optix
 
 Press **R** to start an MP4 recording, or **Shift+R** to include the current
 viewer FPS in the upper-left corner. Press **T** to save the recording in
 ``~/Videos/NewtonRecordings/``. The label shows the measured render rate
-during capture. Videos play back at 60 frames per second in simulation time.
+during capture. The recorder targets 60 video frames per simulated second and
+drops frames when the encoder falls behind.
+Recording uses FFmpeg on PATH or the optional ``imageio-ffmpeg`` package.
 
 Or construct it directly:
 
@@ -626,7 +633,7 @@ Or construct it directly:
     viewer.close()
 
 .. note::
-    The OptiX backend currently ignores textures passed directly to ``log_mesh()``,
+    The OptiX backend uses a single scene layer. It currently ignores textures passed directly to ``log_mesh()``,
     debug points, image windows, and transform gizmos. Examples relying on those
     features still run, but those elements are not rendered.
 

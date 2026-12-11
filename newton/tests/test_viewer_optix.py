@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import inspect
+import threading
 import unittest
+import weakref
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,6 +18,7 @@ import newton
 import newton.examples
 from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
+from newton._src.viewer.viewer_optix import _load_cuda_stream_driver
 from newton.viewer import ViewerBase, ViewerGL, ViewerOptix
 
 try:
@@ -36,7 +41,6 @@ class _FakeOptixApi:
         self.width = width
         self.height = height
         self.scene = _FakeScene()
-        self.dlss_enabled = True
         self.viewer = type("FakePathTracer", (), {"tonemapped_output": None})()
         self.temporal_reset_count = 0
         self.tonemap_exposure = 1.0
@@ -155,23 +159,6 @@ class TestViewerOptix(unittest.TestCase):
         batch.model_shapes = [1]
         self.assertTrue(ViewerOptix._has_authored_mesh_material(model, batch))
 
-    def test_opaque_instance_and_capsule_batches(self):
-        """Accept opacity arrays passed by the common Newton shape logger."""
-        viewer = ViewerOptix.__new__(ViewerOptix)
-        viewer._optix_ground_meshes = set()
-        viewer._optix_default_material_meshes = set()
-        xforms = wp.array([wp.transform_identity()], dtype=wp.transform, device="cpu")
-        opacities = wp.ones(1, dtype=wp.float32, device="cpu")
-        for method in (viewer.log_instances, viewer.log_capsules):
-            with self.subTest(method=method.__name__):
-                with mock.patch(
-                    "newton._src.viewer.viewer_optix._PathTracingViewerBackend.log_instances", autospec=True
-                ) as log_instances:
-                    method("shape", "mesh", xforms, None, None, None, opacities=opacities)
-                    log_instances.assert_called_once_with(
-                        viewer, "shape", "mesh", xforms, None, None, None, hidden=False
-                    )
-
     @unittest.skipIf(warp_optix is None or not wp.is_cuda_available(), "Requires warp-optix and CUDA")
     def test_packed_model_updates_preserve_live_state(self):
         """Batch different meshes while retaining world offsets and live colors."""
@@ -179,25 +166,35 @@ class TestViewerOptix(unittest.TestCase):
         for i in range(3):
             body = world.add_body(xform=wp.transform(wp.vec3(float(i), 0.0, 1.0), wp.quat_identity()))
             world.add_shape_box(body, hx=0.1 + 0.01 * i, hy=0.1, hz=0.1)
+        world.add_shape_capsule(body, radius=0.05, half_height=0.1)
         builder = newton.ModelBuilder()
         builder.replicate(world, 2)
         builder.add_ground_plane()
         model = builder.finalize(device="cuda:0")
         viewer = ViewerOptix(
-            width=64, height=48, device="cuda:0", headless=True, enable_imgui=False, enable_dlss_rr=False
+            width=64,
+            height=48,
+            device="cuda:0",
+            headless=True,
+            num_frames=9,
+            enable_imgui=False,
+            enable_dlss_rr=False,
         )
         try:
-            self.assertFalse(viewer._api.dlss_enabled)
+            self.assertEqual(viewer.active_denoiser, "none")
             viewer.dlss_quality = "quality"
             self.assertEqual(viewer.dlss_quality, "quality")
-            self.assertEqual(viewer._api.dlss_quality, "quality")
+            self.assertEqual(viewer._api.dlss_quality, "max_quality")
             viewer.dlss_quality = "native"
             self.assertEqual(viewer.dlss_quality, "native")
-            self.assertEqual(viewer._api.dlss_quality, "native")
+            self.assertEqual(viewer._api.dlss_quality, "dlaa")
             viewer.dlss_quality = "performance"
             self.assertEqual(viewer.dlss_quality, "performance")
-            self.assertEqual(viewer._api.dlss_quality, "performance")
+            self.assertEqual(viewer._api.dlss_quality, "max_perf")
             viewer.set_model(model)
+            with self.assertRaisesRegex(NotImplementedError, "single scene layer"):
+                viewer.activate("second")
+            self.assertIs(viewer.model, model)
             viewer.set_world_offsets((4.0, 0.0, 0.0))
             state = model.state()
             for _ in range(4):
@@ -242,7 +239,20 @@ class TestViewerOptix(unittest.TestCase):
                 viewer.log_state(state)
                 viewer.end_frame()
                 self.assertTrue(all(b.hidden != visible for b in viewer._batches.values()))
-            frame = viewer.get_frame().numpy()
+            for visible_worlds, total in (([1], 5), (None, 9)):
+                viewer.set_visible_worlds(visible_worlds, reflow=False)
+                viewer.begin_frame(0.0)
+                viewer.log_state(state)
+                viewer.end_frame()
+                self.assertEqual(sum(b.active_count for b in viewer._batches.values()), total)
+            self.assertFalse(viewer.is_running())
+            output = wp.empty((48, 64, 3), dtype=wp.uint8, device=viewer.device)
+            self.assertIs(viewer.get_frame(output=output), output)
+            with self.assertRaisesRegex(NotImplementedError, "does not include the UI"):
+                viewer.get_frame(render_ui=True)
+            frame = output.numpy()
+            expected_frame = viewer._api.get_frame_uint8()[::-1, :, :3]
+            np.testing.assert_allclose(frame, expected_frame, atol=1)
             self.assertEqual(frame.shape, (48, 64, 3))
             self.assertGreater(int(np.ptp(frame)), 0)
         finally:
@@ -292,79 +302,6 @@ class TestViewerOptix(unittest.TestCase):
             viewer.log_state(state)
             log_lines.assert_called_with("picking_line", None, None, None)
 
-    def test_simulation_render_overlap_capability(self):
-        """Advertise overlap only when CUDA nonblocking streams are available."""
-        viewer = ViewerOptix.__new__(ViewerOptix)
-        for supported in (False, True):
-            with mock.patch.object(ViewerOptix, "_supports_cuda_simulation_render_overlap", return_value=supported):
-                self.assertEqual(viewer.supports_simulation_render_overlap, supported)
-
-    def test_cuda_shape_updates_replay_as_one_graph(self):
-        """Capture stable per-batch updates once and replay one graph launch."""
-        viewer = ViewerOptix.__new__(ViewerOptix)
-        viewer.device = SimpleNamespace(is_cuda=True)
-        viewer._scene_dirty = False
-        viewer._transforms_dirty = False
-        viewer.model_changed = False
-        viewer._shape_instances = {}
-        viewer._shape_update_graphs = {}
-        viewer._shape_update_graph_signature = None
-        state = SimpleNamespace(body_q=SimpleNamespace(ptr=17))
-        graph = object()
-        capture = SimpleNamespace(graph=graph)
-
-        with (
-            mock.patch.object(viewer, "_shape_update_signature", return_value=("stable",)),
-            mock.patch.object(ViewerBase, "_log_shapes", autospec=True) as log_shapes,
-            mock.patch.object(wp, "ScopedCapture", return_value=nullcontext(capture)),
-            mock.patch.object(wp, "capture_launch") as launch,
-        ):
-            viewer._log_shapes_graphed(state)
-            viewer._log_shapes_graphed(state)
-            viewer._log_shapes_graphed(state)
-
-        self.assertEqual(log_shapes.call_count, 2)
-        log_shapes.assert_called_with(viewer, state)
-        launch.assert_called_once_with(graph)
-        self.assertTrue(viewer._transforms_dirty)
-
-    def test_cuda_shape_update_visibility_transition_is_not_captured(self):
-        """Delay graph capture until renderer buffers stabilize after visibility changes."""
-        viewer = ViewerOptix.__new__(ViewerOptix)
-        viewer.device = SimpleNamespace(is_cuda=True)
-        viewer._scene_dirty = False
-        viewer._transforms_dirty = False
-        viewer.model_changed = False
-        viewer._rendering_paused = False
-        viewer._shape_instances = {}
-        viewer._shape_update_graphs = {17: object()}
-        viewer._shape_update_graph_signature = (False, True)
-        state = SimpleNamespace(body_q=SimpleNamespace(ptr=17))
-        signatures = iter(((True, False), (True, False)))
-        capture = SimpleNamespace(graph=object())
-
-        with (
-            mock.patch.object(viewer, "_shape_update_signature", side_effect=signatures),
-            mock.patch.object(ViewerBase, "_log_shapes", autospec=True) as log_shapes,
-            mock.patch.object(wp, "ScopedCapture", return_value=nullcontext(capture)) as scoped_capture,
-        ):
-            viewer._log_shapes_graphed(state)
-            self.assertEqual(viewer._shape_update_graphs, {})
-            scoped_capture.assert_not_called()
-            viewer._log_shapes_graphed(state)
-
-        self.assertEqual(log_shapes.call_count, 2)
-        scoped_capture.assert_called_once_with()
-        self.assertIs(viewer._shape_update_graphs[17], capture.graph)
-        viewer._recorder = LiveMp4Recorder()
-        with mock.patch("newton._src.viewer.viewer_optix._PathTracingViewerBackend.end_frame"):
-            viewer.end_frame()
-            self.assertIs(viewer._shape_update_graphs[17], capture.graph)
-            viewer._scene_dirty = True
-            viewer.end_frame()
-        self.assertEqual(viewer._shape_update_graphs, {})
-        self.assertIsNone(viewer._shape_update_graph_signature)
-
     def test_snapshot_wait_does_not_drain_physics(self):
         """Rendering waits for the snapshot, while the next step remains asynchronous."""
         calls = []
@@ -380,7 +317,7 @@ class TestViewerOptix(unittest.TestCase):
             mock.patch.object(wp, "ScopedStream", side_effect=lambda *args, **kwargs: nullcontext()),
             mock.patch.object(wp, "wait_stream", side_effect=calls.append),
         ):
-            ViewerBase.launch_simulation_step(
+            ViewerOptix.launch_simulation_step(
                 viewer,
                 lambda: calls.append("step"),
                 prepare_render_state=lambda: calls.append("snapshot"),
@@ -388,29 +325,114 @@ class TestViewerOptix(unittest.TestCase):
         self.assertEqual(calls, ["snapshot", simulation_stream, "step"])
         self.assertTrue(viewer._deferred_simulation_in_flight)
 
+    @unittest.skipIf(warp_optix is None or not wp.is_cuda_available(), "Requires warp-optix and CUDA")
     def test_simulation_stream_uses_highest_available_priority(self):
-        """Favor physics with a nonblocking stream using the device's range."""
-        try:
-            from cuda.bindings import runtime  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("CUDA runtime bindings are unavailable")
+        """Verify snapshot ordering and the installed driver's nonblocking stream flags."""
+        viewer = ViewerOptix(width=64, height=48, device="cuda:0", headless=True, enable_dlss_rr=False)
+        self.addCleanup(viewer.close)
+        self.assertTrue(viewer.supports_simulation_render_overlap)
+        values = wp.full(1, 3, dtype=wp.int32, device=viewer.device)
+        snapshot = wp.zeros_like(values)
+        viewer.launch_simulation_step(lambda: values.fill_(7), prepare_render_state=lambda: wp.copy(snapshot, values))
+        np.testing.assert_array_equal(snapshot.numpy(), [3])
+        viewer.synchronize_simulation_step()
+        np.testing.assert_array_equal(values.numpy(), [7])
+
+        driver = _load_cuda_stream_driver()
+        pointer = ctypes.c_void_p(viewer._deferred_simulation_stream.cuda_stream)
+        flags = ctypes.c_uint()
+        priority = ctypes.c_int()
+        highest = ctypes.c_int()
+        with wp.ScopedDevice(viewer.device):
+            self.assertEqual(driver.cuStreamGetFlags(pointer, ctypes.byref(flags)), 0)
+            self.assertEqual(driver.cuStreamGetPriority(pointer, ctypes.byref(priority)), 0)
+            self.assertEqual(driver.cuCtxGetStreamPriorityRange(None, ctypes.byref(highest)), 0)
+        self.assertEqual(flags.value, 1)
+        self.assertEqual(priority.value, highest.value)
+
+    def test_failed_simulation_callback_keeps_stream_in_flight(self):
+        """A callback that raises can leave queued GPU work for the next synchronization."""
         viewer = SimpleNamespace(
             supports_simulation_render_overlap=True,
             _deferred_simulation_in_flight=False,
-            _deferred_simulation_stream=None,
+            _deferred_simulation_stream=object(),
             device=object(),
         )
         with (
-            mock.patch.object(runtime, "cudaDeviceGetStreamPriorityRange", return_value=(0, 0, -5)),
-            mock.patch.object(runtime, "cudaStreamCreateWithPriority", return_value=(0, 1234)) as create,
-            mock.patch.object(runtime, "cudaStreamCreateWithFlags", return_value=(0, 1234)),
-            mock.patch.object(wp, "Stream", return_value=object()),
             mock.patch.object(wp, "get_stream", return_value=object()),
-            mock.patch.object(wp, "ScopedStream", side_effect=lambda *args, **kwargs: nullcontext()),
+            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
             mock.patch.object(wp, "wait_stream"),
+            self.assertRaisesRegex(RuntimeError, "failed step"),
         ):
-            ViewerBase.launch_simulation_step(viewer, lambda: None, prepare_render_state=lambda: None)
-        create.assert_called_once_with(runtime.cudaStreamNonBlocking, -5)
+            ViewerOptix.launch_simulation_step(viewer, mock.Mock(side_effect=RuntimeError("failed step")))
+        self.assertTrue(viewer._deferred_simulation_in_flight)
+
+    def test_recording_drops_frames_without_waiting_on_render_thread(self):
+        """The capture path only queues GPU work, even when the writer has not consumed a slot."""
+        recorder = LiveMp4Recorder()
+        recorder._proc = object()
+        recorder._shape = (32, 32)
+        recorder._copy_stream = mock.Mock()
+        recorder._slots = [
+            SimpleNamespace(gpu=object(), host=object(), packed=object(), copied=object()) for _ in range(2)
+        ]
+        for slot in recorder._slots:
+            recorder._free.put(slot)
+        ldr = SimpleNamespace(shape=recorder._shape)
+        stream = mock.Mock()
+        with (
+            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
+            mock.patch.object(wp, "launch"),
+            mock.patch.object(wp, "copy"),
+            mock.patch.object(wp, "synchronize_event") as wait,
+        ):
+            recorder.capture(ldr, stream, 0.0)
+            recorder.capture(ldr, stream, 1.0 / 60.0)
+            recorder.capture(ldr, stream, 2.0 / 60.0)
+        wait.assert_not_called()
+        for slot in recorder._slots:
+            self.assertIs(recorder._ready.get_nowait(), slot)
+        self.assertEqual(recorder.dropped, 1)
+
+    def test_stop_drains_recording_slots_before_releasing_buffers(self):
+        """Closing drains pending copies on the encoder thread before freeing frame buffers."""
+        recorder = LiveMp4Recorder()
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        recorder._proc = process
+        recorder._output_path = Path("recording.mp4")
+        device = np.zeros((2, 2, 3), dtype=np.uint8)
+        host = np.ones((2, 2, 3), dtype=np.uint8)
+        device_ref, host_ref = weakref.ref(device), weakref.ref(host)
+        event = object()
+        recorder._slots = [
+            SimpleNamespace(
+                gpu=device, host=SimpleNamespace(numpy=mock.Mock(return_value=host)), copied=event, repeats=1
+            )
+        ]
+        del device, host
+        recorder._ready.put(recorder._slots[0])
+        calls = []
+
+        def wait_for_copy(copy_event):
+            calls.append(("copy", copy_event, threading.get_ident(), device_ref() is not None, host_ref() is not None))
+
+        process.stdin.write.side_effect = lambda frame: calls.append(("write", frame.tobytes()))
+        process.stdin.close.side_effect = lambda: calls.append(("close",))
+        recorder._writer = threading.Thread(
+            target=recorder._writer_loop,
+            args=(process, recorder._ready, recorder._free, None),
+            daemon=True,
+        )
+        with mock.patch.object(wp, "synchronize_event", side_effect=wait_for_copy):
+            recorder._writer.start()
+            worker_id = recorder._writer.ident
+            self.assertEqual(recorder.stop(), Path("recording.mp4"))
+        self.assertNotEqual(worker_id, threading.get_ident())
+        self.assertEqual(calls, [("copy", event, worker_id, True, True), ("write", bytes([1]) * 12), ("close",)])
+        self.assertFalse(recorder.is_recording)
+        self.assertEqual(recorder._slots, [])
 
     def test_public_viewer_and_example_option(self):
         """Expose ViewerOptix through the public API and example parser."""
@@ -493,6 +515,10 @@ class TestViewerOptix(unittest.TestCase):
 
             np.testing.assert_allclose(viewer._camera_position, (1.2, 0.75, 0.4))
             np.testing.assert_allclose(np.asarray(viewer.camera.pos), (1.2, 0.75, 0.4))
+            self.assertAlmostEqual(viewer._camera_pitch, -12.0)
+            self.assertAlmostEqual(viewer._camera_yaw, -180.0)
+            viewer.set_camera(wp.vec3(2.0, 1.0, 0.5))
+            np.testing.assert_allclose(viewer._camera_position, (2.0, 1.0, 0.5))
             self.assertAlmostEqual(viewer._camera_pitch, -12.0)
             self.assertAlmostEqual(viewer._camera_yaw, -180.0)
         finally:
@@ -605,6 +631,7 @@ class TestViewerOptix(unittest.TestCase):
                 viewer.grayscale_sky = 1.1
             viewer.close()
 
+    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
     def test_headlight_and_bounce_options(self):
         """Keep the requested bounces and validate the opt-in camera headlight."""
         api = _FakeOptixApi()
@@ -705,6 +732,7 @@ class TestViewerOptix(unittest.TestCase):
                 viewer.end_frame()
                 log_shapes.assert_not_called()
                 api.render_frame.assert_not_called()
+                self.assertEqual(viewer.frame_index, 1)
 
                 viewer.set_rendering_paused(False)
                 viewer.begin_frame(0.0)

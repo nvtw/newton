@@ -1139,6 +1139,7 @@ def init(parser=None):
         )
     elif args.viewer == "optix":
         viewer = newton.viewer.ViewerOptix(
+            device=args.device,
             headless=args.headless,
             paused=args.paused,
             num_frames=args.num_frames if args.headless else None,
