@@ -72,7 +72,12 @@ from .collision_core import (
     get_triangle_shape_from_mesh,
 )
 from .collision_primitive import collide_sphere_sphere
-from .contact_data import ContactData, compute_contact_approach_speed, contact_passes_speculative_gap_check
+from .contact_data import (
+    CONTACT_SORT_SUB_KEY_BITS,
+    ContactData,
+    compute_contact_approach_speed,
+    contact_passes_speculative_gap_check,
+)
 from .contact_reduction import (
     MAX_CONTACTS_PER_PAIR,
     NUM_NORMAL_BINS,
@@ -374,10 +379,9 @@ def make_contact_key(shape_a: int, shape_b: int, bin_id: int) -> wp.uint64:
 #     │  score (64-F-I)   │ fingerprint (F) │ contact_id(I)│
 #     └───────────────────┴─────────────────┴──────────────┘
 #
-# ``F`` is :data:`FINGERPRINT_BITS` (21). ``I`` is the reducer's
-# ``contact_id_bits``: :data:`CONTACT_ID_BITS` (22, about 4.19M contacts) or
-# the bit length of a larger buffer, which then quantizes the score more
-# coarsely instead of truncating the fingerprint.
+# The compact layout uses a 21-bit fingerprint and a 22-bit contact ID.
+# Larger buffers widen the ID and keep the full contact sort sub-key as the
+# fingerprint, taking the additional bits from the score.
 #
 # The score is ``float_flip(score)`` (an order-preserving uint32, see
 # http://stereopsis.com/radix.html) shifted right to fit; 21 score bits keep
@@ -385,16 +389,15 @@ def make_contact_key(shape_a: int, shape_b: int, bin_id: int) -> wp.uint64:
 #
 # The fingerprint is a stable geometric identifier (edge index | mode bits,
 # triangle index, ...), see :func:`~newton._src.geometry.contact_data.make_contact_sort_key`.
-# The contact_id field only decides when score and fingerprint are both equal,
-# which requires two geometrically identical contacts.
+# The contact_id field decides when both the score and the kept fingerprint
+# bits are equal.
 FINGERPRINT_BITS = 21
 # Minimum contact_id width; larger buffers widen it (see :func:`contact_id_bits_for_capacity`).
 CONTACT_ID_BITS = 22
-# Buffers larger than this would quantize the score below 16 bits.
-MAX_CONTACT_ID_BITS = 64 - FINGERPRINT_BITS - 16
-# Score bits at the minimum contact_id width (kept for precision tests).
+# Keep at least 14 bits for the score (13 for prioritized spatial slots).
+MAX_CONTACT_ID_BITS = 64 - CONTACT_SORT_SUB_KEY_BITS - 14
+# Right shift applied to the score at the minimum contact ID width.
 SCORE_SHIFT = 32 - (64 - FINGERPRINT_BITS - CONTACT_ID_BITS)
-FINGERPRINT_MASK = wp.constant(wp.uint64((1 << FINGERPRINT_BITS) - 1))
 
 
 def contact_id_bits_for_capacity(capacity: int) -> int:
@@ -415,13 +418,17 @@ def contact_id_bits_for_capacity(capacity: int) -> int:
 
 
 @wp.func
-def _pack_value(
-    score_bits: wp.uint64, score_shift: int, fingerprint: int, contact_id: wp.uint64, id_bits: int
-) -> wp.uint64:
+def _pack_value(score: float, fingerprint: int, contact_id: int, id_bits: int, priority_bits: int) -> wp.uint64:
+    fingerprint_bits = wp.where(
+        id_bits > wp.static(CONTACT_ID_BITS), wp.static(CONTACT_SORT_SUB_KEY_BITS), wp.static(FINGERPRINT_BITS)
+    )
+    score_shift = id_bits + fingerprint_bits
+    score_bits = wp.uint64(float_flip(score) >> wp.uint32(score_shift + priority_bits - 32))
+    fingerprint_mask = (wp.uint64(1) << wp.uint64(fingerprint_bits)) - wp.uint64(1)
     return (
         (score_bits << wp.uint64(score_shift))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << wp.uint64(id_bits))
-        | contact_id
+        | ((wp.uint64(fingerprint) & fingerprint_mask) << wp.uint64(id_bits))
+        | wp.uint64(contact_id)
     )
 
 
@@ -435,9 +442,7 @@ def make_contact_value(score: float, fingerprint: int, contact_id: int, id_bits:
         contact_id: Index into the contact buffer (from ``atomic_add``), or zero for a provisional claim.
         id_bits: Width of the contact_id field (``GlobalContactReducerData.contact_id_bits``).
     """
-    score_shift = wp.static(FINGERPRINT_BITS) + id_bits
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(score_shift - 32))
-    return _pack_value(score_bits, score_shift, fingerprint, wp.uint64(contact_id), id_bits)
+    return _pack_value(score, fingerprint, contact_id, id_bits, 0)
 
 
 @wp.func
@@ -466,9 +471,7 @@ def make_spatial_contact_value(
     priority = wp.uint64(0)
     if is_inner:
         priority = wp.uint64(1) << wp.uint64(63)
-    score_shift = wp.static(FINGERPRINT_BITS) + id_bits
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(score_shift - 31))
-    return priority | _pack_value(score_bits, score_shift, fingerprint, wp.uint64(contact_id), id_bits)
+    return priority | _pack_value(score, fingerprint, contact_id, id_bits, 1)
 
 
 @wp.func

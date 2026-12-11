@@ -2698,12 +2698,11 @@ Soft (particle-shape) contacts are not sorted, so their order can still vary. Om
 
     pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-This enables two mechanisms:
+Contact reduction and ordering use two mechanisms:
 
 1. **Fingerprint tiebreaking** — each contact carries a geometry-derived
    fingerprint (triangle/edge index) that is used as a deterministic tiebreaker
-   in the ``atomic_max`` contact reduction, so the reduction winner is
-   independent of thread scheduling.
+   in the ``atomic_max`` contact reduction in every mode.
 2. **Radix sort** — after the narrow phase, all contact arrays are reordered by
    a 64-bit key encoding ``(shape_a, shape_b, sub_key)`` via a radix sort +
    gather pass.
@@ -2711,6 +2710,25 @@ This enables two mechanisms:
 The overhead is small: fingerprint storage per contact, modified packing in
 the reduction, and one radix sort + gather pass per frame.  The sort is
 fully CUDA-graph-capturable.
+
+The reduction packs a 21-bit score, a 21-bit fingerprint, and a 22-bit contact
+buffer index into one 64-bit value. A buffer above 4,194,303 contacts widens
+the index by one bit per doubling and keeps the full 23-bit fingerprint.
+The relative quantization step for depth and voxel scores grows from about
+``2**-12`` with 22-bit indices to ``2**-8`` with 24-bit indices. Prioritized
+spatial scores reserve one more bit for inner/outer priority. Automatic
+buffer sizing with deterministic ordering or contact matching can reach
+16,777,215 contacts. Explicit sizing supports up to ``2**27 - 1``.
+
+Contact paths build fingerprints of up to 23 bits, the width of the sort
+sub-key below. A mesh triangle contact from the convex contact generators
+stores ``((tri_idx << 1) | 1) << 3`` plus a contact index of up to 3 bits, so
+its fingerprint is unique for meshes of up to 524,288 triangles. The compact
+21-bit fingerprint is unique for up to 131,072 triangles.
+Within these limits the contacts are repeatable from run to run. Beyond them,
+two contacts can share a fingerprint. If they also quantize to the same score,
+the buffer index picks the reduction winner, and if they share a shape pair and
+sub-key, the sort keeps them in buffer order. Both can vary between runs.
 
 The key keeps bit 63 clear, so the two shape indices and the sub-key share 63
 bits.  Models with only primitive and convex shapes use a 3-bit sub-key, which

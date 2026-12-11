@@ -3142,6 +3142,10 @@ class TestTrianglePairCapacityEstimator(unittest.TestCase):
         self.assertEqual(CollisionPipeline(model).narrow_phase.max_triangle_pairs, _TRIANGLE_PAIRS_MIN_CAPACITY)
         id_bits = CONTACT_ID_BITS
         with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_PER_MESH_PAIR", 1 << id_bits):
+            with mock.patch("newton._src.sim.collide._MAX_AUTO_DETERMINISTIC_CONTACTS", (1 << 20) - 1):
+                with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
+                    deterministic = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+            self.assertEqual(deterministic.narrow_phase.max_triangle_pairs, (1 << 20) - 1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", newton.NewtonWarning)
                 pipeline = CollisionPipeline(model)
