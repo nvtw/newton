@@ -151,6 +151,31 @@ class TestPenetrationFreeContract(unittest.TestCase):
         self.assertEqual(int(data.constraint_count.numpy()[0]), 0)
         self.assertEqual(data.status_messages(), [])
 
+    def test_pair_slightly_beyond_tolerance_stays_certified(self):
+        # A pair that rests exactly at its limit can round a hair past the tolerance at the
+        # next detection. Releasing it would leave it unbounded; it must stay constrained
+        # without room, as the placement of limits treats the same excess.
+        tolerance = 2.0e-3
+        for overlap, certified in (
+            (tolerance * (1.0 + 1.0e-5), True),
+            (tolerance * 1.4, True),
+            (tolerance * 1.8, False),
+        ):
+            with self.subTest(overlap=overlap):
+                builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+                for x in (0.0, 0.2 - overlap):
+                    body = builder.add_body(xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+                    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+                model = builder.finalize(device="cpu")
+                pipeline = newton.CollisionPipeline(
+                    model, broad_phase="nxn", penetration_free=PenetrationFreeConfig(tolerance=tolerance)
+                )
+                contacts = pipeline.contacts()
+                pipeline.collide(model.state(), contacts, dt=_DT)
+                data = contacts._penetration_free
+                self.assertEqual(int(data.recovery_count.numpy()[0]), 0 if certified else 1)
+                self.assertEqual(int(data.constraint_count.numpy()[0]) > 0, certified)
+
     def test_overflowing_work_lists_stop_counting(self):
         # Dense meshes can push billions of overflowing triangle work items in one
         # detection. The lists must stop counting once full: an int32 counter that

@@ -1050,10 +1050,13 @@ def _process_feature_pair(a: _Feature, b: _Feature, tolerance: float, out: Const
     if gap > a.budget + b.budget:
         return  # The motion budgets alone keep this pair apart.
     available = gap + tolerance
-    if available < 0.0:
-        # Released to the force contacts until a later detection certifies it again.
+    if available < -RELEASE_OVERLAP * tolerance:
+        # Released to the force contacts until a later detection certifies it again. A pair a little
+        # beyond the tolerance, such as one that rests exactly at its limit and rounds past it, stays
+        # certified without room, the same slack that re-placing the limits grants.
         wp.atomic_add(out.recovery_count, 0, 1)
         return
+    available = wp.max(available, 0.0)
     w_a = float(0.5)
     if a.budget + b.budget > 0.0:
         w_a = a.budget / (a.budget + b.budget)

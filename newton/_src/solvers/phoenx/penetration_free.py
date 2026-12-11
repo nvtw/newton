@@ -120,7 +120,17 @@ def _limited_body(bodies: BodyContainer, slot: int) -> bool:
 
 
 @wp.func
-def _limiter_row(constraints: Constraints, bodies: BodyContainer, c: int, side: int, k: int, dt: float, reserve: float):
+def _limiter_row(
+    constraints: Constraints,
+    bodies: BodyContainer,
+    c: int,
+    side: int,
+    k: int,
+    dt: float,
+    reserve: float,
+    velocity: wp.vec3,
+    w: wp.vec3,
+):
     """Return ``(real, pseudo, n, rn)`` normal impulses for one support point of one pair side.
 
     Support point ``k = 0`` is extremal at the current orientation and ``k = 1``
@@ -131,7 +141,6 @@ def _limiter_row(constraints: Constraints, bodies: BodyContainer, c: int, side: 
     """
     slot = constraints.body[c][side] + 1
     q = bodies.orientation[slot]
-    w = bodies.angular_velocity[slot]
     n = side_normal(constraints, c, side)
     q_support = q
     if k == 1:
@@ -149,7 +158,7 @@ def _limiter_row(constraints: Constraints, bodies: BodyContainer, c: int, side: 
     real = float(0.0)
     pseudo = float(0.0)
     if mass > 0.0:
-        u = wp.dot(n, bodies.velocity[slot]) + wp.dot(rn, w)
+        u = wp.dot(n, velocity) + wp.dot(rn, w)
         real = wp.max(u - wp.max(room, 0.0) / dt, 0.0) / mass
         if room < 0.0:
             pseudo = wp.max(wp.min(u - real * mass, 0.0) - room / dt, 0.0) / mass
@@ -157,9 +166,19 @@ def _limiter_row(constraints: Constraints, bodies: BodyContainer, c: int, side: 
 
 
 @wp.func
-def _limiter_key(constraints: Constraints, bodies: BodyContainer, c: int, side: int, k: int, dt: float, reserve: float):
+def _limiter_key(
+    constraints: Constraints,
+    bodies: BodyContainer,
+    c: int,
+    side: int,
+    k: int,
+    dt: float,
+    reserve: float,
+    velocity: wp.vec3,
+    w: wp.vec3,
+):
     """Return a per-body unique key ordering rows by the velocity correction they need, or 0 if none."""
-    real, pseudo, _n, _rn, mass = _limiter_row(constraints, bodies, c, side, k, dt, reserve)
+    real, pseudo, _n, _rn, mass = _limiter_row(constraints, bodies, c, side, k, dt, reserve, velocity, w)
     correction = (real + pseudo) * mass
     if correction <= 0.0:
         return wp.uint64(0)
@@ -196,6 +215,10 @@ def _fill_body_rows_kernel(
         rows[row_start[slot] + wp.atomic_add(cursor, slot, 1)] = c * 2 + side
 
 
+LIMITER_LANES = 32
+"""Threads that share one body's rows in :func:`_limit_bodies_kernel`: one warp."""
+
+
 @wp.kernel(enable_backward=False)
 def _limit_bodies_kernel(
     constraints: Constraints,
@@ -216,44 +239,62 @@ def _limit_bodies_kernel(
     """Limit each body's velocity against its own rows, applying the most needed correction per pass.
 
     A row depends only on its body's velocity, so the passes run in sequence
-    inside the thread instead of across launches. The launch also resets the
-    motion fractions that the commit of this substep lowers, which saves
-    separate reset launches.
+    inside the block instead of across launches. One warp serves each body:
+    its lanes evaluate the rows in parallel and agree on the most needed
+    correction through a reduction, then every lane applies it to its own copy
+    of the velocity, which keeps the copies identical without a broadcast. The
+    launch also resets the motion fractions that the commit of this substep
+    lowers, which saves separate reset launches.
     """
-    slot = wp.tid()
-    fraction[slot] = 1.0
-    group_alpha[slot] = 1.0
-    group_velocity[slot] = 1.0
-    group_budget[slot] = 1.0
+    slot, lane = wp.tid()
+    if lane == 0:
+        fraction[slot] = 1.0
+        group_alpha[slot] = 1.0
+        group_velocity[slot] = 1.0
+        group_budget[slot] = 1.0
+    # Every lane of a block takes these branches together, so the reductions below are uniform.
     if slot == 0 or not _limited_body(bodies, slot):
         return
     first = row_start[slot]
-    last = row_start[slot + 1]
-    if first == last:
+    count = 2 * (row_start[slot + 1] - first)
+    if count == 0:
         return
     inv_inertia = mat33_from_sym6(bodies.inverse_inertia_world[slot])
     inv_mass = bodies.inverse_mass[slot]
+    velocity = bodies.velocity[slot]
+    angular_velocity = bodies.angular_velocity[slot]
+    pseudo_velocity = wp.vec3(0.0)
+    pseudo_angular = wp.vec3(0.0)
     for _ in range(iterations):
         best = wp.uint64(0)
-        for entry in range(first, last):
-            row = rows[entry]
-            for k in range(2):
-                key = _limiter_key(constraints, bodies, row // 2, row % 2, k, dt, reserve)
-                if key > best:
-                    best = key
+        for entry in range(lane, count, LIMITER_LANES):
+            row = rows[first + entry // 2]
+            key = _limiter_key(
+                constraints, bodies, row // 2, row % 2, entry % 2, dt, reserve, velocity, angular_velocity
+            )
+            if key > best:
+                best = key
+        best = wp.tile_reduce(wp.max, wp.tile(best))[0]
         if best == wp.uint64(0):
             break
         best_row = int(best & wp.uint64(0xFFFFFFFF))
         c = best_row // 4
         side = (best_row // 2) % 2
         k = best_row % 2
-        real, pseudo, n, rn, _mass = _limiter_row(constraints, bodies, c, side, k, dt, reserve)
+        real, pseudo, n, rn, _mass = _limiter_row(
+            constraints, bodies, c, side, k, dt, reserve, velocity, angular_velocity
+        )
         dpv = -inv_mass * pseudo * n
         dpw = -pseudo * (inv_inertia * rn)
-        bodies.velocity[slot] = bodies.velocity[slot] - inv_mass * real * n + dpv
-        bodies.angular_velocity[slot] = bodies.angular_velocity[slot] - real * (inv_inertia * rn) + dpw
-        pseudo_v[slot] = pseudo_v[slot] + dpv
-        pseudo_w[slot] = pseudo_w[slot] + dpw
+        velocity = velocity - inv_mass * real * n + dpv
+        angular_velocity = angular_velocity - real * (inv_inertia * rn) + dpw
+        pseudo_velocity = pseudo_velocity + dpv
+        pseudo_angular = pseudo_angular + dpw
+    if lane == 0:
+        bodies.velocity[slot] = velocity
+        bodies.angular_velocity[slot] = angular_velocity
+        pseudo_v[slot] = pseudo_v[slot] + pseudo_velocity
+        pseudo_w[slot] = pseudo_w[slot] + pseudo_angular
 
 
 @wp.func
@@ -579,9 +620,10 @@ class PhoenXPenetrationFree:
         if project is not None:
             stages = max(LIMITER_ITERATIONS // LIMITER_PROJECT_EVERY, 1)
         for stage in range(stages):
-            wp.launch(
+            wp.launch_tiled(
                 _limit_bodies_kernel,
-                dim=self.num_bodies,
+                dim=[self.num_bodies],
+                block_dim=LIMITER_LANES,
                 inputs=[
                     data.constraints,
                     bodies,
