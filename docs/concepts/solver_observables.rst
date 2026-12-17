@@ -97,8 +97,8 @@ Standard observables
      - Contact spatial forces in the row layout of the step's contacts
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverVBD`,
-       :class:`~newton.solvers.SolverKamino`, :class:`~newton.solvers.SolverSteel`, and
-       :class:`~newton.solvers.SolverPhoenX`
+       :class:`~newton.solvers.SolverKamino`, :class:`~newton.solvers.SolverSteel`,
+       :class:`~newton.solvers.SolverPhoenX`, and :class:`~newton.solvers.SolverStyle3D`
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
@@ -302,9 +302,9 @@ describe the contact storage layouts:
 * ``CONTACT``: the packed sum of both capacities, used by ``contact_f``. The soft
   segment begins at ``rigid_contact_max``, not at the live rigid contact count.
 
-Capacity determines allocation; live counts determine which slots can be read.
-Packed storage does not guarantee that a solver produces forces for both
-segments: only :ref:`SolverVBD <vbd_contact_forces>` writes the soft segment.
+Capacity determines allocation, and live counts determine which slots can be read.
+Only :ref:`SolverVBD <vbd_contact_forces>` and :ref:`SolverStyle3D <style3d-contact-forces>`
+can report forces in the soft segment of ``contact_f``.
 :class:`~newton.sensors.SensorContact` consumes only rigid-rigid forces, using
 ``rigid_contact_count`` and rigid shape endpoints.
 
@@ -355,11 +355,11 @@ consumer needs to transform the contact points back to world coordinates.
 VBD contact forces
 ^^^^^^^^^^^^^^^^^^
 
-Unlike the other solvers, :class:`~newton.solvers.SolverVBD` also fills the soft segment of
-``contact_f`` with contacts between particles and rigid shapes. It exports one wrench per contact
-record it solves -- body-body
-contacts, and rigid-soft particle, edge, and face records against rigid shapes -- through
-:attr:`~newton.solvers.SolverBase.Observables.contact_f`:
+Like :ref:`SolverStyle3D <style3d-contact-forces>`, :class:`~newton.solvers.SolverVBD`
+reports particle-shape contacts in the soft segment of ``contact_f``. VBD also
+reports contacts between rigid shapes and soft edges or faces in this segment.
+For each body-body or rigid-soft contact record it solves, VBD writes one wrench
+to :attr:`~newton.solvers.SolverBase.Observables.contact_f`.
 
 1. Create the :class:`~newton.CollisionPipeline` and its contacts, then request
    ``SolverBase.ObservableKind.CONTACT_F`` with ``solver.observables(contacts=contacts, kinds=...)``. This allocates the entire
@@ -475,6 +475,23 @@ it. All three come from MuJoCo's last force evaluation of the step: the start of
 the step, or the last stage with RK4. The solver writes observables only during :meth:`~newton.solvers.SolverBase.step`
 and :meth:`~newton.solvers.SolverMuJoCo.reset` leaves them unchanged, so zero
 them for reset worlds if a consumer reads them before the next step.
+
+MuJoCo Warp also exports ``QACC_SMOOTH``, MuJoCo's pre-constraint joint
+acceleration ``qacc_smooth`` [m/s² or rad/s²]: the acceleration from all
+forces except constraints such as contacts, joint limits, and equalities. It is
+expressed as the time derivative of :attr:`~newton.State.joint_qd` and
+evaluated at the input state of the step. For hinge and slide DOFs this is
+MuJoCo's value in Newton DOF order. DOFs of loop joints, which have no MuJoCo
+DOF, and of kinematic bodies, whose motion the user prescribes, report zero.
+Free and ball joints follow Newton's velocity convention rather than MuJoCo's:
+the linear acceleration is that of the child's center of mass, and angular
+accelerations are expressed in the joint's parent frame.
+
+``QACC_SMOOTH`` is supported only when the solver is constructed with
+``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
+``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
+zeroes it for sleeping trees, so it is not supported with RK4 or
+``enable_sleeping=True`` either.
 
 The constants are strings, so literal names work too:
 
@@ -760,9 +777,7 @@ forces are not frame-averaged forces; averaging or integration requires sampling
 the relevant substeps. Contact rows may change between collision updates.
 
 Selection controls observable writes and optional diagnostic work, not calculations
-needed by the dynamics or other requested fields. MuJoCo currently keeps its post-constraint RNE
-stage enabled after its first request, so omitting those observables does not
-necessarily avoid that internal computation on subsequent steps.
+needed by the dynamics or other requested fields.
 
 Adding solver observables
 -------------------------

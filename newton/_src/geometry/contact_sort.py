@@ -745,8 +745,14 @@ class ContactSorter:
 
         def gather(dim: int) -> None:
             if not source_is_buffer:
-                wp.launch(_backup_full_kernel, dim=dim, inputs=[data, contact_count], device=device)
-            wp.launch(_gather_full_kernel, dim=dim, inputs=[data, self._sort_indices, contact_count], device=device)
+                wp.launch(_backup_full_kernel, dim=dim, inputs=[data, contact_count], device=device, record_tape=False)
+            wp.launch(
+                _gather_full_kernel,
+                dim=dim,
+                inputs=[data, self._sort_indices, contact_count],
+                device=device,
+                record_tape=False,
+            )
 
         if self._launch_over_active(n, self._sort_indices.device):
             dispatch_active_prefix(contact_count, n, self._prefix_flags, gather)
@@ -780,6 +786,7 @@ class ContactSorter:
             inputs=[*shape_inputs, contact_count, self._sort_indices, bits],
             outputs=[self._pair_keys],
             device=device,
+            record_tape=False,
         )
         wp.utils.radix_sort_pairs(self._pair_keys, self._sort_indices, n, end_bit=2 * bits + 1)
 

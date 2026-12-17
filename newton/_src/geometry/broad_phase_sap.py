@@ -513,6 +513,47 @@ def _sap_select_sweep_kernel(
         sweep_mode[0] = wp.int32(1)
 
 
+@wp.func
+def _accept_sap_pair(
+    pair: wp.vec2i,
+    shape_bounding_box_lower: wp.array[wp.vec3],
+    shape_bounding_box_upper: wp.array[wp.vec3],
+    shape_gap: wp.array[float],
+    shape_displacement: wp.array[wp.vec3],
+    filter_pairs: Any,
+    num_filter_pairs: int,
+    shape_body: wp.array[int],
+    body_flags: wp.array[int],
+    include_static_kinematic_pairs: bool,
+) -> bool:
+    """Apply body, exclusion and swept bounds checks after world and group filtering."""
+    shape1 = pair[0]
+    shape2 = pair[1]
+    if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
+        return False
+    if is_shape_pair_immovable_filtered(shape1, shape2, shape_body, body_flags, include_static_kinematic_pairs):
+        return False
+    if num_filter_pairs > wp.int32(0) and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
+        return False
+
+    gap1 = wp.float32(0.0)
+    gap2 = wp.float32(0.0)
+    if shape_gap.shape[0] > 0:
+        gap1 = shape_gap[shape1]
+        gap2 = shape_gap[shape2]
+    if not check_aabb_overlap_moving(
+        shape1,
+        shape2,
+        shape_bounding_box_lower,
+        shape_bounding_box_upper,
+        gap1,
+        gap2,
+        shape_displacement,
+    ):
+        return False
+    return True
+
+
 def _make_sap_accept_pair_func(filter_func: Any):
     @wp.func
     def accept_pair(
@@ -548,26 +589,17 @@ def _make_sap_accept_pair_func(filter_func: Any):
             return False
 
         pair = wp.vec2i(shape1, shape2)
-        if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
-            return False
-        if is_shape_pair_immovable_filtered(shape1, shape2, shape_body, body_flags, include_static_kinematic_pairs):
-            return False
-        if num_filter_pairs > wp.int32(0) and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
-            return False
-
-        gap1 = wp.float32(0.0)
-        gap2 = wp.float32(0.0)
-        if shape_gap.shape[0] > 0:
-            gap1 = shape_gap[shape1]
-            gap2 = shape_gap[shape2]
-        if not check_aabb_overlap_moving(
-            shape1,
-            shape2,
+        if not _accept_sap_pair(
+            pair,
             shape_bounding_box_lower,
             shape_bounding_box_upper,
-            gap1,
-            gap2,
+            shape_gap,
             shape_displacement,
+            filter_pairs,
+            num_filter_pairs,
+            shape_body,
+            body_flags,
+            include_static_kinematic_pairs,
         ):
             return False
         return filter_func(pair, filter_data) != wp.int32(0)

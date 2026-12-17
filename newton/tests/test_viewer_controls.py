@@ -127,7 +127,7 @@ class TestViewerUI(unittest.TestCase):
             joint = builder.add_joint_rod(-1, body) if i == 3 else builder.add_joint_revolute(-1, body)
             if i < 2:
                 builder.add_articulation([joint])
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         for name, frequency, width in (
             ("joint_q", Frequency.JOINT_COORD, 1),
             ("joint_qd", Frequency.JOINT_DOF, 1),
@@ -574,7 +574,10 @@ class TestViewerUI(unittest.TestCase):
             [
                 newton.TendonGuide(body=body0, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR),
                 newton.TendonGuide(
-                    body=body1, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR, rest_length=0.5
+                    body=body1,
+                    offset=wp.vec3(0.0, 0.0, 0.1),
+                    guide_type=newton.TendonGuideType.ANCHOR,
+                    material_length=0.5,
                 ),
             ],
         )
@@ -1669,7 +1672,7 @@ class TestViewerShapeProperties(unittest.TestCase):
             read.assert_not_called()
             self.assertTrue(tree.has_children(("shape", 0)))
             self.assertEqual(tree.resources.shape_sdf(1), 259)
-            self.assertEqual(read.call_count, 2)  # Bounded mesh-pointer and SDF-index pages.
+            self.assertEqual(read.call_count, 2)  # One page of geometry source IDs and one page of SDF indices.
             self.assertEqual(
                 set(tree.children[("shape", 0)]),
                 {("shape_bvh", 0), ("shape_sdf", 0), ("mesh_sdf", 0), ("shape_texture", 0)},
@@ -3075,7 +3078,10 @@ class TestViewerProperties(unittest.TestCase):
             [
                 newton.TendonGuide(body=b0, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR),
                 newton.TendonGuide(
-                    body=b1, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR, rest_length=0.5
+                    body=b1,
+                    offset=wp.vec3(0.0, 0.0, 0.1),
+                    guide_type=newton.TendonGuideType.ANCHOR,
+                    material_length=0.5,
                 ),
             ],
             label="cable_tendon",

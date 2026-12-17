@@ -45,7 +45,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###
@@ -1070,18 +1072,18 @@ def compute_joint_pose_and_relative_motion(
 
 
 @wp.func
-def rod_joint_relative_twist(
+def com_relative_twist(
     T_B_j: wp.transformf,
     T_F_j: wp.transformf,
     u_B_j: wp.spatial_vectorf,
     u_F_j: wp.spatial_vectorf,
     q_Bj: wp.quatf,
 ) -> wp.spatial_vectorf:
-    """Return the joint velocity of a rod joint in Newton's convention.
+    """Return the joint velocity of a free or rod joint in Newton's convention.
 
     The linear part is the velocity of the Follower center of mass relative to the Base body at that
     point, and the angular part is the relative angular velocity, both in the joint frame on the Base
-    body, as :func:`newton.eval_ik` defines for ``JointType.ROD``.
+    body, as :func:`newton.eval_ik` defines for ``JointType.FREE`` and ``JointType.ROD``.
 
     Args:
         T_B_j: The absolute center-of-mass pose of the Base body, in world coordinates.
@@ -1448,7 +1450,14 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
     and optionally the joint dynamics intermediates based on the current control inputs.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _compute_joints_data(
         # Inputs:
         model_time_dt: wp.array[wp.float32],
@@ -1538,8 +1547,8 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         p_j, j_r_j, j_q_j, j_u_j = compute_joint_pose_and_relative_motion(
             T_B_j, T_F_j, u_B_j, u_F_j, B_r_Bj, F_r_Fj, X_Bj, X_Fj
         )
-        if dof_type == JointDoFType.ROD:
-            j_u_j = rod_joint_relative_twist(T_B_j, T_F_j, u_B_j, u_F_j, wp.transform_get_rotation(p_j))
+        if dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
+            j_u_j = com_relative_twist(T_B_j, T_F_j, u_B_j, u_F_j, wp.transform_get_rotation(p_j))
 
         # Store the absolute pose of the joint frame in world coordinates
         data_joint_p_j[jid] = p_j

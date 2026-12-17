@@ -688,7 +688,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         # Copied fixed roots should avoid existing planes but still collide with their own explicitly unfiltered plane.
         source = ModelBuilder()
         root = source.add_link()
-        source.add_joint_fixed(-1, root)
+        source.add_articulation([source.add_joint_fixed(-1, root)])
         source.add_shape_sphere(root, radius=0.1)
         source.add_ground_plane()
         source.shape_collision_filter_pairs.clear()  # Keep this copy's own root and plane colliding.
@@ -731,7 +731,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         source.end_world()
         source.begin_world()
         root = source.add_link()
-        source.add_joint_revolute(-1, root, collision_filter_parent=True)
+        source.add_articulation([source.add_joint_revolute(-1, root, collision_filter_parent=True)])
         source.add_shape_sphere(root, radius=0.1)
         source.add_shape_sphere(root, radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_filter_parent=False))
         source.end_world()
@@ -1584,7 +1584,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
 
 
 @wp.kernel
-def count_mesh_aabb_hits_kernel(mesh_ids: wp.array[wp.uint64], hits: wp.array[wp.int32]):
+def count_mesh_aabb_hits_kernel(mesh_ids: wp.array[wp.handle], hits: wp.array[wp.int32]):
     query = wp.mesh_query_aabb(mesh_ids[0], wp.vec3(-2.0, -2.0, -2.0), wp.vec3(2.0, 2.0, 2.0))
     face = wp.int32(0)
     while wp.mesh_query_aabb_next(query, face):
@@ -1770,8 +1770,9 @@ class TestModelBuilderReplicateLabelPrefixes(unittest.TestCase):
                     dtype=wp.int32,
                     frequency=Model.AttributeFrequency.SHAPE,
                     namespace="mujoco",
+                    references="shape",
                     default=-1,
-                    values={s0: 7, 1: -1},
+                    values={s0: s0, 1: -1},
                 )
             )
             src.add_custom_values(

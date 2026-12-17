@@ -36,7 +36,9 @@ __all__ = ["IntegratorEuler"]
 ###
 
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###
@@ -72,7 +74,8 @@ def euler_semi_implicit_with_logmap(
         )
 
         # Apply damping to angular velocity
-        omega_i_n *= 1.0 - alpha * dt
+        # Clamped at zero so that `alpha * dt > 1` stops the spin instead of reversing and amplifying it
+        omega_i_n *= wp.max(1.0 - alpha * dt, 0.0)
 
     # Integrate the body pose using the updated twist
     p_i_n = compute_body_pose_update_with_logmap(
