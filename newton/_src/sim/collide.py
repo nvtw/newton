@@ -2979,6 +2979,11 @@ class CollisionPipeline:
                 if dynamic_rows is not None:
                     route_mask = route_mask | dynamic_rows
                 # Shapes that can reach the narrow phase decide which stages it builds.
+                # Model capacity tables cannot index caller-managed virtual shapes.
+                # Keep the full list for broad-phase launches and route each real endpoint below.
+                model_pairs = explicit_pairs_host
+                if model_pairs is not None and self.extra_shape_count:
+                    model_pairs = model_pairs[np.all((model_pairs >= 0) & (model_pairs < shape_count_routed), axis=1)]
                 # NXN/SAP pair only shapes that collide with shapes. The explicit list is
                 # authoritative: every listed shape reaches the narrow phase, including
                 # one with shape collision disabled, and an unlisted shape never does.
@@ -3117,8 +3122,8 @@ class CollisionPipeline:
                     # eligible probe. Dense meshes cannot use recovery storage.
                     textured_mesh = capacity(recovery_shape_mask)
                     recovery_probe = capacity(recovery_probe_mask)
-                    if explicit_pairs_host is not None:
-                        a, b = explicit_pairs_host.T
+                    if model_pairs is not None:
+                        a, b = model_pairs.T
                         self._mesh_recovery_pair_max = int(
                             np.count_nonzero(
                                 textured_mesh[a] & textured_mesh[b] & (recovery_probe[a] | recovery_probe[b])
@@ -3136,8 +3141,8 @@ class CollisionPipeline:
                         max_mesh_mesh_pairs = 0
                         max_mesh_plane_pairs = 0
                     else:
-                        shape_a = explicit_pairs_host[:, 0]
-                        shape_b = explicit_pairs_host[:, 1]
+                        shape_a = model_pairs[:, 0]
+                        shape_b = model_pairs[:, 1]
                         box_mask = route_mask & (shape_types == int(GeoType.BOX))
                         if variant_options is not None:
                             box_mask &= ~variant_options.row_mask
@@ -3192,15 +3197,12 @@ class CollisionPipeline:
                         route_rows & (route_types == int(GeoType.CONVEX_MESH)) & ~np.isin(sources, small_sources)
                     )
                     warp_shared_pairs = bool(np.any(large_hulls))
-                    if warp_shared_pairs and explicit_pairs_host is not None:
+                    if warp_shared_pairs and model_pairs is not None:
                         # Split refinement can use a box proxy for a plane. The unsplit
                         # warp kernel only accepts non-plane pairs.
                         hull_capacity = capacity(large_hulls)
                         non_plane_capacity = capacity(route_rows & (route_types != int(GeoType.PLANE)))
-                        valid_pairs = np.all(
-                            (explicit_pairs_host >= 0) & (explicit_pairs_host < shape_count_routed), axis=1
-                        )
-                        a, b = explicit_pairs_host[valid_pairs].T
+                        a, b = model_pairs.T
                         warp_shared_non_plane_pairs = bool(
                             np.any(
                                 (hull_capacity[a] & non_plane_capacity[b]) | (non_plane_capacity[a] & hull_capacity[b])
@@ -3216,7 +3218,7 @@ class CollisionPipeline:
                     # NXN/SAP count from shape masks without materializing the model's lazy pair array.
                     triangle_pair_estimate = _estimate_triangle_pair_details(
                         model,
-                        explicit_pairs_host,
+                        model_pairs,
                         route_mask,
                         mesh_capacity | heightfield_capacity,
                         planar_sdf_capacity,
