@@ -20,6 +20,8 @@ newton.geometry
    DeformableVisuals
    HydroelasticSDF
    MaterialPairProperties
+   MeshSkeleton
+   MeshSkinning
    NarrowPhase
    ParticleSurface
    TriMeshCollisionInfo
@@ -43,9 +45,12 @@ newton.geometry
    collide_sphere_cylinder
    collide_sphere_sphere
    compute_inertia_shape
+   compute_mesh_skeleton
+   compute_mesh_skinning_weights
    compute_offset_mesh
    create_empty_sdf_data
    extract_particle_surface
+   fit_skeleton_template
    sdf_box
    sdf_capsule
    sdf_cone

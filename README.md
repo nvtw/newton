@@ -213,7 +213,11 @@ python -m newton.examples --describe robot_omniwheel
         <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_basic_multi_solver_overlay.jpg" alt="Multi-Solver Overlay">
       </a>
     </td>
-    <td width="33%"></td>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/basic/example_basic_mesh_skinning.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_basic_mesh_skinning.jpg" alt="Mesh Skinning">
+      </a>
+    </td>
   </tr>
   <tr>
     <td align="center" width="33%">
@@ -222,7 +226,9 @@ python -m newton.examples --describe robot_omniwheel
     <td align="center" width="33%">
       <code>python -m newton.examples basic_multi_solver_overlay</code>
     </td>
-    <td width="33%"></td>
+    <td align="center" width="33%">
+      <code>python -m newton.examples basic_mesh_skinning</code>
+    </td>
   </tr>
   <tr>
     <td colspan="3"><h3>Robot Examples</h3></td>

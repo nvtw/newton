@@ -23,6 +23,9 @@ from ._src.geometry.deformable_visual import DeformableVisualMesh, DeformableVis
 from ._src.geometry.inertia import compute_inertia_shape, transform_inertia
 from ._src.geometry.kernels import sdf_box, sdf_capsule, sdf_cone, sdf_cylinder, sdf_mesh, sdf_plane, sdf_sphere
 from ._src.geometry.materials import MaterialPairProperties
+from ._src.geometry.mesh_rig_template import fit_skeleton_template
+from ._src.geometry.mesh_rigging import MeshSkeleton, compute_mesh_skeleton, compute_mesh_skinning_weights
+from ._src.geometry.mesh_skinning import MeshSkinning
 from ._src.geometry.narrow_phase import NarrowPhase
 from ._src.geometry.particle_surface import ParticleSurface, extract_particle_surface
 from ._src.geometry.sdf_hydroelastic import HydroelasticSDF
@@ -36,6 +39,8 @@ __all__ = [
     "DeformableVisuals",
     "HydroelasticSDF",
     "MaterialPairProperties",
+    "MeshSkeleton",
+    "MeshSkinning",
     "NarrowPhase",
     "ParticleSurface",
     "TriMeshCollisionInfo",
@@ -52,9 +57,12 @@ __all__ = [
     "collide_sphere_cylinder",
     "collide_sphere_sphere",
     "compute_inertia_shape",
+    "compute_mesh_skeleton",
+    "compute_mesh_skinning_weights",
     "compute_offset_mesh",
     "create_empty_sdf_data",
     "extract_particle_surface",
+    "fit_skeleton_template",
     "sdf_box",
     "sdf_capsule",
     "sdf_cone",

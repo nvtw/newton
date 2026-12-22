@@ -658,6 +658,12 @@ add_basic_example_test(
     name="basic.example_basic_viewer", devices=test_devices, use_viewer=True, test_options={"requires": ("pxr.Usd",)}
 )
 
+add_basic_example_test(
+    name="basic.example_basic_mesh_skinning",
+    devices=cuda_test_devices,
+    test_options={"num-frames": 120},
+)
+
 add_example_batch(
     TestBasicExamples,
     name="basic.example_basic_joints",
