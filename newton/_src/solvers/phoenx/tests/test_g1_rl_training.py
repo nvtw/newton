@@ -3408,9 +3408,11 @@ class TestG1PhoenXRL(unittest.TestCase):
         obs = wp.array(obs_np, dtype=wp.float32, device=device)
         grad_out = wp.array(grad_out_np, dtype=wp.float32, device=device)
 
+        input_grad = wp.empty_like(obs)
         with wp.ScopedCapture(device=device) as capture:
             out = net.forward_manual(obs)
             net.backward_manual(grad_out)
+            net.backward_manual(grad_out, input_grad=input_grad, compute_param_grads=False)
         wp.capture_launch(capture.graph)
 
         hidden_pre = obs_np @ w0_np + b0_np
@@ -3418,6 +3420,7 @@ class TestG1PhoenXRL(unittest.TestCase):
         expected_out = hidden @ w1_np + b1_np
         grad_hidden = grad_out_np @ w1_np.T
         grad_hidden_pre = grad_hidden * np.where(hidden > 0.0, 1.0, hidden + 1.0).astype(np.float32)
+        np.testing.assert_allclose(input_grad.numpy(), grad_hidden_pre @ w0_np.T, rtol=1.0e-6, atol=1.0e-6)
         expected_w0_grad = obs_np.T @ grad_hidden_pre
         expected_b0_grad = grad_hidden_pre.sum(axis=0)
         expected_w1_grad = hidden.T @ grad_out_np

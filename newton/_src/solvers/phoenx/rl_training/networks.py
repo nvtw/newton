@@ -391,8 +391,9 @@ class WarpMLP:
         output_grad: wp.array2d[wp.float32],
         *,
         input_grad: wp.array2d[wp.float32] | None = None,
+        compute_param_grads: bool = True,
     ) -> None:
-        """Backpropagate into parameter gradients and optionally the network input."""
+        """Backpropagate into parameters and/or inputs. Disable parameter gradients for frozen networks."""
 
         if self._manual_input is None or not self._manual_outputs:
             raise RuntimeError("forward_manual() must be called before backward_manual()")
@@ -420,7 +421,18 @@ class WarpMLP:
             )
             x = self._manual_input if layer == 0 else self._manual_outputs[layer - 1]
             # Tiled kernels take row views so rounded-up batch tiles read zeros, not stale reserved rows.
-            if self.device.is_cuda:
+            if not compute_param_grads:
+                # Input VJPs still need the cast normally fused into weight backpropagation.
+                if self.device.is_cuda and self.manual_weight_grad_dtype == "bfloat16":
+                    grad_pre_bf16 = self._manual_bf16_pre_grads[layer]
+                    wp.launch(
+                        cast_2d_float_to_bfloat16_kernel,
+                        dim=(rows, width),
+                        inputs=[grad_pre],
+                        outputs=[grad_pre_bf16],
+                        device=self.device,
+                    )
+            elif self.device.is_cuda:
                 if self.manual_weight_grad_dtype == "bfloat16":
                     x_bf16 = self._manual_bf16_inputs[layer]
                     grad_pre_bf16 = self._manual_bf16_pre_grads[layer]

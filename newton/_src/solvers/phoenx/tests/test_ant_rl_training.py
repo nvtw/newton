@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 import warp as wp
 
+import newton
 import newton.rl as rl
 from newton._src.solvers.phoenx.rl_training.ant import _make_parser, _make_trainer
 from newton._src.solvers.phoenx.tests._test_helpers import require_cuda_graph_capture
@@ -98,6 +99,80 @@ class TestAntPhoenXRL(unittest.TestCase):
         env.observe()
         self.assertTrue(np.isfinite(env.obs.numpy()).all())
         np.testing.assert_array_equal(env.dones.numpy(), np.zeros(2, dtype=np.float32))
+
+    def test_implicit_ant_action_gradient(self) -> None:
+        # One nominal world and central differences for every torque, both airborne
+        # and at the default height where two feet touch the ground.
+        device = require_cuda_graph_capture()
+        env = rl.EnvAntPhoenX(
+            rl.ConfigEnvAntPhoenX(world_count=34, sim_substeps=2, joint_mode="reduced"), device=device
+        )
+        trainer = rl.TrainerNablaPO(env, config=rl.ConfigNablaPO(horizon=1, steps=2, implicit_ant=True))
+        self.assertIsNone(trainer.model)
+        q = env.state_0.joint_q.numpy().reshape(34, 15)
+        q[:17, 1] = 0.9
+        env.state_0.joint_q.assign(q.ravel())
+        newton.eval_fk(env.model, env.state_0.joint_q, env.state_0.joint_qd, env.state_0)
+        wp.copy(trainer.obs[:34], env.observe())
+        eps = 1.0e-3
+        offsets = np.eye(8, dtype=np.float32) * eps
+        actions = np.vstack([np.zeros((1, 8), dtype=np.float32), offsets, -offsets])
+        trainer.actions.assign(np.tile(actions, (2, 1)))
+        seed = np.zeros((34, 35), dtype=np.float32)
+        seed[:, -1] = 1.0
+        trainer.model_seed.assign(seed)
+        _, rewards, dones = env.step(trainer.actions, recorder=trainer.adjoint)
+        trainer.adjoint.backward(
+            0, trainer.obs, trainer.actions, rewards, dones, trainer.model_seed, trainer.scale, trainer.model_grad
+        )
+        values = rewards.numpy().reshape(2, 17)
+        fd = (values[:, 1:9] - values[:, 9:]) / (2.0 * eps)
+        gradients = trainer.model_grad.numpy()[::17, 34:]
+        np.testing.assert_allclose(gradients[0], fd[0], atol=5.0e-4)
+        # The frozen-contact surrogate should closely track the descent/ascent direction.
+        self.assertGreater(float(gradients[1] @ fd[1] / np.linalg.norm(gradients[1]) / np.linalg.norm(fd[1])), 0.97)
+        self.assertLess(float(np.linalg.norm(gradients[1] - fd[1])), 0.25 * float(np.linalg.norm(fd[1])))
+
+        graph = trainer.capture()
+        for _ in range(2):
+            wp.capture_launch(graph)
+        self.assertEqual(trainer.batches[trainer.actor][0].step_count, 6)
+        delta = trainer.targets.numpy() - trainer.actions.numpy()
+        self.assertAlmostEqual(float(np.sqrt(np.mean(delta**2))), trainer.config.delta, places=5)
+
+    def test_nablapo_graph_replay(self) -> None:
+        device = require_cuda_graph_capture()
+        env = rl.EnvAntPhoenX(
+            rl.ConfigEnvAntPhoenX(world_count=32, sim_substeps=2, joint_mode="reduced", max_episode_steps=2),
+            device=device,
+        )
+        config = rl.ConfigNablaPO(horizon=2, steps=2, hidden=32)
+        trainer = rl.TrainerNablaPO(env, config=config)
+        self.assertIsNone(trainer.adjoint)
+        graph = trainer.capture()
+        for iteration in (2, 3):
+            before = [net.weights[-1].numpy().copy() for net in trainer.batches]
+            previous_obs = env.obs.numpy().copy()
+            wp.capture_launch(graph)
+            np.testing.assert_allclose(trainer.obs.numpy()[:32], previous_obs)
+            self.assertFalse(np.array_equal(previous_obs, env.obs.numpy()))
+            self.assertEqual(int(trainer.seed.numpy()[0]), config.seed + iteration * 4)
+            for net, weights in zip(trainer.batches, before, strict=True):
+                self.assertEqual(trainer.batches[net][0].step_count, iteration * config.steps)
+                self.assertFalse(np.array_equal(weights, net.weights[-1].numpy()))
+            # The last step resets each world. Neither value nor state gradients cross it.
+            np.testing.assert_array_equal(trainer.dones.numpy()[32:], 1.0)
+            np.testing.assert_allclose(trainer.value_targets.numpy()[32:, 0], trainer.rewards.numpy()[32:])
+            delta = trainer.targets.numpy() - trainer.actions.numpy()
+            self.assertAlmostEqual(float(np.sqrt(np.mean(delta**2))), config.delta, places=5)
+
+        # Include dead rows and one large outlier when computing the live median.
+        grad = np.zeros(trainer.grad.shape, dtype=np.float32)
+        grad[:5, 0] = [1, 2, 3, 4, 1.0e8]
+        trainer.grad.assign(grad)
+        trainer._clip(trainer.grad, 0, trainer.grad)
+        grad[4, 0] = 3 * config.clip
+        np.testing.assert_allclose(trainer.grad.numpy(), grad, atol=1.0e-6)
 
     def test_ant_step_is_cuda_graph_capturable(self) -> None:
         device = require_cuda_graph_capture("PhoenX Ant RL tests")

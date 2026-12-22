@@ -61,6 +61,7 @@ from .g1 import (
 from .go2 import ConfigEnvGo2PhoenX, EnvGo2PhoenX
 from .h1 import ACTION_DIM_H1, OBS_DIM_H1, ConfigEnvH1PhoenX, EnvH1PhoenX
 from .humanoid import ACTION_DIM_HUMANOID, OBS_DIM_HUMANOID, ConfigEnvHumanoidPhoenX, EnvHumanoidPhoenX
+from .nablapo import ConfigNablaPO, TrainerNablaPO
 from .networks import GaussianActor, PufferMinGRUNet, WarpMLP
 from .optim import Adam, Muon
 from .pbt import (
@@ -154,6 +155,7 @@ __all__ = [
     "ConfigEvaluateG1TargetPPO",
     "ConfigFlashSAC",
     "ConfigFlashSACLRAutotune",
+    "ConfigNablaPO",
     "ConfigPBT",
     "ConfigPPO",
     "ConfigSAC",
@@ -199,6 +201,7 @@ __all__ = [
     "StatsTrainAnymalPPO",
     "StatsTrainG1PPO",
     "TrainerFlashSAC",
+    "TrainerNablaPO",
     "TrainerPPO",
     "TrainerSAC",
     "WarpMLP",

@@ -24,7 +24,7 @@ import warp as wp
 import newton
 import newton.examples
 
-from .env import collect_ppo_rollout, collect_ppo_rollout_seed_counter, make_seed_counter
+from .env import advance_seed_counter, collect_ppo_rollout, collect_ppo_rollout_seed_counter, make_seed_counter
 from .flash_sac import ConfigFlashSAC
 from .ppo import BufferRollout, ConfigPPO, TrainerPPO, load_ppo_checkpoint
 
@@ -401,7 +401,7 @@ def ant_reset_done_worlds_kernel(
     default_joint_qd: wp.array[wp.float32],
     coord_stride: wp.int32,
     dof_stride: wp.int32,
-    reset_seed: wp.int32,
+    reset_seed: wp.array[wp.int32],
     joint_noise: wp.float32,
     velocity_noise: wp.float32,
     joint_q: wp.array[wp.float32],
@@ -418,14 +418,14 @@ def ant_reset_done_worlds_kernel(
         idx = world * coord_stride + col
         value = default_joint_q[idx]
         if col >= wp.int32(7) and col < wp.int32(15):
-            rng = wp.rand_init(reset_seed, world * wp.int32(97) + col)
+            rng = wp.rand_init(reset_seed[0], world * wp.int32(97) + col)
             value = value + wp.randf(rng, -joint_noise, joint_noise)
         joint_q[idx] = value
     if col < dof_stride:
         idx = world * dof_stride + col
         value = default_joint_qd[idx]
         if col >= wp.int32(6):
-            rng = wp.rand_init(reset_seed + wp.int32(13), world * wp.int32(101) + col)
+            rng = wp.rand_init(reset_seed[0] + wp.int32(13), world * wp.int32(101) + col)
             value = value + wp.randf(rng, -velocity_noise, velocity_noise)
         joint_qd[idx] = value
     if col < ACTION_DIM_ANT:
@@ -559,7 +559,7 @@ class EnvAntPhoenX:
         self.step_successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_forward_velocities = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.previous_root_x = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
-        self._reset_seed = 0
+        self._reset_seed = make_seed_counter(0, device=self.device)
         self.sim_time = 0.0
         self.reset()
 
@@ -699,7 +699,7 @@ class EnvAntPhoenX:
 
     def reset_done(self) -> None:
         max_cols = max(self.coord_stride, self.dof_stride, self.action_dim)
-        self._reset_seed = (self._reset_seed + 1_000_003) & 0x7FFFFFFF
+        advance_seed_counter(self._reset_seed, 1_000_003)
         wp.launch(
             ant_reset_done_worlds_kernel,
             dim=(self.world_count, max_cols),
@@ -709,7 +709,7 @@ class EnvAntPhoenX:
                 self.model.joint_qd,
                 self.coord_stride,
                 self.dof_stride,
-                int(self._reset_seed),
+                self._reset_seed,
                 float(self.config.joint_noise),
                 float(self.config.velocity_noise),
             ],
@@ -725,7 +725,9 @@ class EnvAntPhoenX:
         )
         newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
 
-    def step(self, actions: wp.array2d[wp.float32]) -> tuple[wp.array, wp.array, wp.array]:
+    def step(
+        self, actions: wp.array2d[wp.float32], *, recorder=None, window_step: int = 0
+    ) -> tuple[wp.array, wp.array, wp.array]:
         max_cols = max(self.dof_stride, self.action_dim)
         wp.launch(
             ant_apply_actions_kernel,
@@ -740,6 +742,8 @@ class EnvAntPhoenX:
         for substep in range(substeps):
             self.state_0.clear_forces()
             self.collision_pipeline.collide(self.state_0, self.contacts)
+            if recorder is not None:
+                recorder.record(window_step, substep)
             self.solver.step(
                 self.state_0,
                 self.state_1,
@@ -751,6 +755,8 @@ class EnvAntPhoenX:
             )
             self.state_0, self.state_1 = self.state_1, self.state_0
 
+        if recorder is not None:
+            recorder.record(window_step, substeps)
         wp.launch(
             ant_increment_episode_steps_kernel, dim=self.world_count, outputs=[self.episode_steps], device=self.device
         )
