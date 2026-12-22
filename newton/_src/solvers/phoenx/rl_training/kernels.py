@@ -1913,6 +1913,7 @@ def sac_distributional_projection_device_alpha_kernel(
     logits1: wp.array2d[wp.float32],
     logits2: wp.array2d[wp.float32],
     next_log_probs: wp.array[wp.float32],
+    discounts: wp.array[wp.float32],
     gamma: wp.float32,
     alpha: wp.array[wp.float32],
     num_atoms: wp.int32,
@@ -1934,12 +1935,13 @@ def sac_distributional_projection_device_alpha_kernel(
         normalizer2 += wp.exp(logits2[row, atom] - max_logit2)
 
     delta = (v_max - v_min) / wp.float32(num_atoms - wp.int32(1))
+    discount = discounts[row] if discounts.shape[0] > 0 else gamma
     bootstrap = wp.float32(1.0) - dones[row]
     projected1 = wp.float32(0.0)
     projected2 = wp.float32(0.0)
     for source_atom in range(num_atoms):
         support = v_min + wp.float32(source_atom) * delta
-        target_value = rewards[row] + gamma * bootstrap * (support - alpha[0] * next_log_probs[row])
+        target_value = rewards[row] + discount * bootstrap * (support - alpha[0] * next_log_probs[row])
         target_value = wp.min(wp.max(target_value, v_min), v_max)
         position = (target_value - v_min) / delta
         lower = wp.int32(wp.floor(position))
@@ -1965,6 +1967,7 @@ def sac_distributional_min_projection_device_alpha_kernel(
     logits1: wp.array2d[wp.float32],
     logits2: wp.array2d[wp.float32],
     next_log_probs: wp.array[wp.float32],
+    discounts: wp.array[wp.float32],
     gamma: wp.float32,
     alpha: wp.array[wp.float32],
     num_atoms: wp.int32,
@@ -1994,11 +1997,12 @@ def sac_distributional_min_projection_device_alpha_kernel(
         q2 += probability2 * support
     use_first = q1 / normalizer1 <= q2 / normalizer2
 
+    discount = discounts[row] if discounts.shape[0] > 0 else gamma
     bootstrap = wp.float32(1.0) - dones[row]
     projected = wp.float32(0.0)
     for source_atom in range(num_atoms):
         support = v_min + wp.float32(source_atom) * delta
-        target_value = rewards[row] + gamma * bootstrap * (support - alpha[0] * next_log_probs[row])
+        target_value = rewards[row] + discount * bootstrap * (support - alpha[0] * next_log_probs[row])
         target_value = wp.min(wp.max(target_value, v_min), v_max)
         position = (target_value - v_min) / delta
         lower = wp.int32(wp.floor(position))
@@ -2205,16 +2209,18 @@ def sac_q_target_device_alpha_kernel(
     q1: wp.array2d[wp.float32],
     q2: wp.array2d[wp.float32],
     next_log_probs: wp.array[wp.float32],
+    discounts: wp.array[wp.float32],
     gamma: wp.float32,
     alpha: wp.array[wp.float32],
     average_critics: wp.bool,
     targets: wp.array[wp.float32],
 ):
     i = wp.tid()
+    discount = discounts[i] if discounts.shape[0] > 0 else gamma
     q = wp.min(q1[i, 0], q2[i, 0])
     if average_critics:
         q = wp.float32(0.5) * (q1[i, 0] + q2[i, 0])
-    targets[i] = rewards[i] + gamma * (wp.float32(1.0) - dones[i]) * (q - alpha[0] * next_log_probs[i])
+    targets[i] = rewards[i] + discount * (wp.float32(1.0) - dones[i]) * (q - alpha[0] * next_log_probs[i])
 
 
 @wp.kernel
@@ -2367,6 +2373,7 @@ def replay_sample_kernel(
     rewards_src: wp.array[wp.float32],
     dones_src: wp.array[wp.float32],
     next_obs_src: wp.array2d[wp.float32],
+    discounts_src: wp.array[wp.float32],
     size: wp.int32,
     seed: wp.int32,
     obs_dim: wp.int32,
@@ -2376,6 +2383,7 @@ def replay_sample_kernel(
     rewards_out: wp.array[wp.float32],
     dones_out: wp.array[wp.float32],
     next_obs_out: wp.array2d[wp.float32],
+    discounts: wp.array[wp.float32],
 ):
     row, col = wp.tid()
     rng = wp.rand_init(seed, row)
@@ -2390,6 +2398,8 @@ def replay_sample_kernel(
     if col == 0:
         rewards_out[row] = rewards_src[src]
         dones_out[row] = dones_src[src]
+        if discounts.shape[0] > 0:
+            discounts[row] = discounts_src[src]
 
 
 @wp.kernel
@@ -3314,6 +3324,7 @@ def flash_sac_graph_n_step_store_kernel(
     replay_rewards: wp.array[wp.float32],
     replay_dones: wp.array[wp.float32],
     replay_next_obs: wp.array2d[wp.float32],
+    discounts: wp.array[wp.float32],
 ):
     world, column = wp.tid()
     cursor = pending_cursor[0]
@@ -3329,20 +3340,18 @@ def flash_sac_graph_n_step_store_kernel(
 
     if pending_count[0] + 1 < n_step:
         return
-    oldest = wp.int32(0)
-    if pending_count[0] >= n_step - 1:
-        oldest = (cursor + 1) % n_step
+    oldest = (cursor + 1) % n_step
     destination = (replay_position[0] + world) % capacity
     if column < obs_dim:
         replay_obs[destination, column] = pending_obs[oldest, world, column]
-        final_slot = oldest
-        active = wp.float32(1.0)
-        for step in range(n_step):
+        # Only column zero writes this step's flags. Other columns need
+        # flags from earlier slots only, so no cross-thread read is needed.
+        final_slot = cursor
+        for step in range(n_step - 1):
             slot = (oldest + step) % n_step
-            if active > wp.float32(0.0):
+            if pending_terminateds[slot, world] > 0.5 or pending_truncateds[slot, world] > 0.5:
                 final_slot = slot
-                done = wp.min(pending_terminateds[slot, world] + pending_truncateds[slot, world], wp.float32(1.0))
-                active = active * (wp.float32(1.0) - done)
+                break
         replay_next_obs[destination, column] = pending_next_obs[final_slot, world, column]
     if column < action_dim:
         replay_actions[destination, column] = pending_actions[oldest, world, column]
@@ -3350,17 +3359,17 @@ def flash_sac_graph_n_step_store_kernel(
         aggregate_reward = wp.float32(0.0)
         discount = wp.float32(1.0)
         aggregate_terminated = wp.float32(0.0)
-        active = wp.float32(1.0)
         for step in range(n_step):
             slot = (oldest + step) % n_step
-            if active > wp.float32(0.0):
-                aggregate_reward = aggregate_reward + discount * pending_rewards[slot, world]
-                aggregate_terminated = pending_terminateds[slot, world]
-                done = wp.min(pending_terminateds[slot, world] + pending_truncateds[slot, world], wp.float32(1.0))
-                active = active * (wp.float32(1.0) - done)
-                discount = discount * gamma
+            aggregate_reward += discount * pending_rewards[slot, world]
+            discount *= gamma
+            aggregate_terminated = pending_terminateds[slot, world]
+            if aggregate_terminated > 0.5 or pending_truncateds[slot, world] > 0.5:
+                break
         replay_rewards[destination] = aggregate_reward
         replay_dones[destination] = aggregate_terminated
+        if discounts.shape[0] > 0:
+            discounts[destination] = discount
 
 
 @wp.kernel
@@ -3388,6 +3397,7 @@ def flash_sac_graph_replay_sample_kernel(
     replay_rewards: wp.array[wp.float32],
     replay_dones: wp.array[wp.float32],
     replay_next_obs: wp.array2d[wp.float32],
+    replay_discounts: wp.array[wp.float32],
     replay_size: wp.array[wp.int32],
     seed_counter: wp.array[wp.int32],
     seed_offset: wp.int32,
@@ -3398,6 +3408,7 @@ def flash_sac_graph_replay_sample_kernel(
     rewards: wp.array[wp.float32],
     dones: wp.array[wp.float32],
     next_obs: wp.array2d[wp.float32],
+    discounts: wp.array[wp.float32],
 ):
     row, column = wp.tid()
     seed = wp.int32((wp.int64(seed_counter[0]) + wp.int64(seed_offset)) % wp.int64(2147483647))
@@ -3412,30 +3423,8 @@ def flash_sac_graph_replay_sample_kernel(
     if column == 0:
         rewards[row] = replay_rewards[source]
         dones[row] = replay_dones[source]
-
-
-@wp.kernel
-def flash_sac_n_step_accumulate_kernel(
-    rewards: wp.array[wp.float32],
-    terminateds: wp.array[wp.float32],
-    truncateds: wp.array[wp.float32],
-    next_obs: wp.array2d[wp.float32],
-    gamma: wp.float32,
-    obs_dim: wp.int32,
-    aggregate_rewards: wp.array[wp.float32],
-    aggregate_terminateds: wp.array[wp.float32],
-    aggregate_truncateds: wp.array[wp.float32],
-    aggregate_next_obs: wp.array2d[wp.float32],
-):
-    row, column = wp.tid()
-    done = wp.min(terminateds[row] + truncateds[row], wp.float32(1.0))
-    if column == 0:
-        aggregate_rewards[row] = rewards[row] + gamma * aggregate_rewards[row] * (wp.float32(1.0) - done)
-        if done > wp.float32(0.0):
-            aggregate_terminateds[row] = terminateds[row]
-            aggregate_truncateds[row] = truncateds[row]
-    if column < obs_dim and done > wp.float32(0.0):
-        aggregate_next_obs[row, column] = next_obs[row, column]
+        if discounts.shape[0] > 0:
+            discounts[row] = replay_discounts[source]
 
 
 @wp.kernel
@@ -3449,8 +3438,9 @@ def flash_sac_return_stats_kernel(
 ):
     i = wp.tid()
     done = wp.min(terminateds[i] + truncateds[i], wp.float32(1.0))
-    value = gamma * (wp.float32(1.0) - done) * returns[i] + rewards[i]
-    returns[i] = value
+    # Include the last reward in the statistics before clearing episode history.
+    value = gamma * returns[i] + rewards[i]
+    returns[i] = wp.float32(0.0) if done > 0.5 else value
     wp.atomic_add(metrics, 0, value)
     wp.atomic_add(metrics, 1, value * value)
     wp.atomic_max(metrics, 2, wp.abs(value))

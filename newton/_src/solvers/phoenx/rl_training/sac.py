@@ -135,6 +135,7 @@ class BatchSAC:
         rewards: Reward batch.
         dones: Terminal flags where ``1`` means terminal.
         next_obs: Next-observation batch.
+        discounts: Optional per-row discount before terminal masking. Defaults to the configured n-step discount.
     """
 
     obs: wp.array
@@ -142,6 +143,7 @@ class BatchSAC:
     rewards: wp.array
     dones: wp.array
     next_obs: wp.array
+    discounts: wp.array | None = None
 
     @property
     def batch_size(self) -> int:
@@ -185,6 +187,7 @@ class BufferReplaySAC:
         self.rewards = wp.zeros(self.capacity, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.capacity, dtype=wp.float32, device=self.device)
         self.next_obs = wp.zeros((self.capacity, self.obs_dim), dtype=wp.float32, device=self.device)
+        self.discounts = None
         self.size = 0
         self.position = 0
 
@@ -198,16 +201,24 @@ class BufferReplaySAC:
     ) -> None:
         """Append a batch of transitions, overwriting old rows if needed."""
 
-        row_count = int(rewards.shape[0])
-        if row_count <= 0:
-            return
-        if row_count > self.capacity:
-            raise ValueError("Cannot add more transitions than replay capacity in one call")
-        if int(obs.shape[1]) != self.obs_dim or int(next_obs.shape[1]) != self.obs_dim:
-            raise ValueError("Observation dimensions do not match replay buffer")
-        if int(actions.shape[1]) != self.action_dim:
-            raise ValueError("Action dimensions do not match replay buffer")
+        self._validate_batch(obs, actions, rewards, dones, next_obs)
+        self._store_batch(obs, actions, rewards, dones, next_obs)
 
+    def _validate_batch(self, obs, actions, rewards, dones, next_obs) -> None:
+        rows = int(rewards.shape[0])
+        if rows > self.capacity:
+            raise ValueError("Cannot add more transitions than replay capacity in one call")
+        if obs.shape != (rows, self.obs_dim) or next_obs.shape != obs.shape:
+            raise ValueError("Observation dimensions do not match replay buffer")
+        if actions.shape != (rows, self.action_dim):
+            raise ValueError("Action dimensions do not match replay buffer")
+        if rewards.shape != (rows,) or dones.shape != rewards.shape:
+            raise ValueError("Replay rewards and flags must have one entry per world")
+
+    def _store_batch(self, obs, actions, rewards, dones, next_obs) -> None:
+        row_count = int(rewards.shape[0])
+        if row_count == 0:
+            return
         max_cols = max(self.obs_dim, self.action_dim, 1)
         wp.launch(
             replay_store_kernel,
@@ -245,6 +256,7 @@ class BufferReplaySAC:
         dones = wp.empty(n, dtype=wp.float32, device=self.device)
         next_obs = wp.empty((n, self.obs_dim), dtype=wp.float32, device=self.device)
         max_cols = max(self.obs_dim, self.action_dim, 1)
+        discounts = wp.empty_like(rewards) if self.discounts is not None else None
         wp.launch(
             replay_sample_kernel,
             dim=(n, max_cols),
@@ -254,15 +266,16 @@ class BufferReplaySAC:
                 self.rewards,
                 self.dones,
                 self.next_obs,
+                self.discounts,
                 self.size,
                 int(seed),
                 self.obs_dim,
                 self.action_dim,
             ],
-            outputs=[obs, actions, rewards, dones, next_obs],
+            outputs=[obs, actions, rewards, dones, next_obs, discounts],
             device=self.device,
         )
-        return BatchSAC(obs=obs, actions=actions, rewards=rewards, dones=dones, next_obs=next_obs)
+        return BatchSAC(obs=obs, actions=actions, rewards=rewards, dones=dones, next_obs=next_obs, discounts=discounts)
 
 
 class TrainerSAC:
@@ -522,6 +535,7 @@ class TrainerSAC:
             actions=batch.actions,
             rewards=batch.rewards,
             dones=batch.dones,
+            discounts=batch.discounts,
             next_obs=self._normalize_observations(batch.next_obs),
         )
 
@@ -706,6 +720,7 @@ class TrainerSAC:
                     target_q1,
                     target_q2,
                     next_log_probs,
+                    batch.discounts,
                     self.config.gamma**self.config.n_step,
                     self._alpha,
                     atoms,
@@ -762,6 +777,7 @@ class TrainerSAC:
                     target_q1,
                     target_q2,
                     next_log_probs,
+                    batch.discounts,
                     self.config.gamma**self.config.n_step,
                     self._alpha,
                     self.config.average_critics,

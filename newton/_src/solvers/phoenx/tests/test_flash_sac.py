@@ -67,6 +67,7 @@ from newton._src.solvers.phoenx.rl_training.kernels import (
     sac_distributional_critic_loss_backward_kernel,
     sac_distributional_critic_loss_backward_tile_kernel,
     sac_distributional_min_projection_device_alpha_kernel,
+    sac_q_target_device_alpha_kernel,
 )
 from newton._src.solvers.phoenx.rl_training.networks import WarpMLP
 from newton._src.solvers.phoenx.rl_training.optim import Adam, AdamPopulation, AMPStatePopulation
@@ -2318,6 +2319,9 @@ class TestTrainerFlashSAC(unittest.TestCase):
                 wp.zeros((1, 3), dtype=wp.float32, device=device),
             )
 
+        self.assertEqual(replay.size, 0)
+        self.assertEqual(replay.reward_normalizer.running_count.numpy()[0], 0)
+
     def test_flash_sac_runtime_has_no_torch_imports(self) -> None:
         """Keep the pure-Warp FlashSAC runtime free of PyTorch imports."""
 
@@ -2361,6 +2365,7 @@ class TestTrainerFlashSAC(unittest.TestCase):
                 logits1,
                 logits2,
                 wp.zeros(1, dtype=wp.float32, device=device),
+                None,
                 1.0,
                 wp.zeros(1, dtype=wp.float32, device=device),
                 3,
@@ -2372,6 +2377,149 @@ class TestTrainerFlashSAC(unittest.TestCase):
         )
         np.testing.assert_allclose(targets1.numpy(), targets2.numpy(), rtol=0.0, atol=0.0)
         self.assertEqual(int(np.argmax(targets1.numpy()[0])), 0)
+
+    def test_mixed_replay_window(self):
+        """Continue a multi-step window across eager and graph insertions."""
+        device = require_cuda_graph_capture()
+        replay = BufferReplayFlashSAC(
+            minimum_size=0,
+            capacity=8,
+            obs_dim=71,
+            action_dim=1,
+            n_step=3,
+            gamma=0.5,
+            normalize_rewards=False,
+            device=device,
+        )
+        obs = wp.zeros((2, 71), device=device)
+        action = wp.zeros((2, 1), device=device)
+        rewards = wp.ones(2, device=device)
+        terminal = wp.zeros(2, device=device)
+        timeout = wp.zeros_like(terminal)
+        replay.add_batch(obs, action, rewards, terminal, obs)
+        with wp.ScopedCapture(device=device) as capture:
+            replay.add_batch_graph(obs, action, rewards, terminal, obs, truncateds=timeout)
+        obs.fill_(2.0)
+        timeout.assign(np.array([1, 0], dtype=np.float32))
+        wp.capture_launch(capture.graph)
+        replay.advance_graph_host_state()
+        obs.fill_(3.0)
+        replay.add_batch(obs, action, rewards, terminal, obs)
+        self.assertEqual(replay.size, 2)
+        np.testing.assert_array_equal(replay.rewards.numpy()[:2], [1.5, 1.75])
+        np.testing.assert_array_equal(replay.discounts.numpy()[:2], [0.25, 0.125])
+        np.testing.assert_array_equal(replay.next_obs.numpy()[0], 2.0)
+        np.testing.assert_array_equal(replay.next_obs.numpy()[1], 3.0)
+
+    def test_replay_across_training_calls(self):
+        """Stop pending returns at explicit resets and continue them otherwise."""
+        device = require_cuda_graph_capture()
+        obs = wp.zeros((2, 3), device=device)
+        env = _G1SmokeEnv(obs, wp.ones_like(obs))
+        env.step_truncateds.zero_()
+        for reset in (True, False):
+            trainer = TrainerFlashSAC(
+                obs_dim=3,
+                action_dim=env.action_dim,
+                hidden_layers=(4,),
+                device=device,
+                config=ConfigFlashSAC(
+                    buffer_max_length=16,
+                    buffer_min_length=8,
+                    sample_batch_size=2,
+                    n_step=2,
+                    gamma=0.5,
+                    normalize_rewards=True,
+                ),
+            )
+            for value in (2.0, 6.0):
+                env._rewards.fill_(value)
+                public_rl.train_flash_sac(env, trainer, interaction_steps=1, updates_per_step=0, reset_at_start=reset)
+            replay = trainer.replay_buffer
+            np.testing.assert_array_equal(replay.rewards.numpy()[:2], 2.0 if reset else 5.0)
+            np.testing.assert_array_equal(replay.discounts.numpy()[:2], 0.5 if reset else 0.25)
+            np.testing.assert_array_equal(replay.reward_normalizer.returns.numpy(), 6.0 if reset else 7.0)
+
+    def test_empty_replay_warmup(self):
+        """Wait for a complete replay row even when the warmup threshold is zero."""
+        device = require_cuda_graph_capture()
+        replay = BufferReplayFlashSAC(minimum_size=0, capacity=4, obs_dim=1, action_dim=1, n_step=2, device=device)
+        self.assertFalse(replay.can_sample())
+        obs = wp.ones((1, 1), device=device)
+        for ready in (False, True):
+            replay.add_batch(obs, obs, wp.ones(1, device=device), wp.zeros(1, device=device), obs)
+            self.assertEqual(replay.can_sample(), ready)
+
+    def test_episode_return_normalization(self):
+        """Include the final reward in its episode and start the next return from zero."""
+        device = require_cuda_graph_capture()
+        norm = RewardNormalizerFlashSAC(gamma=0.5, device=device)
+        norm.reserve(3)
+        rewards = wp.zeros(3, device=device)
+        done = wp.zeros_like(rewards)
+        timeout = wp.zeros_like(rewards)
+        with wp.ScopedCapture(device=device) as capture:
+            norm.update(rewards, done, timeout)
+        for step in range(3):
+            rewards.fill_(float(step + 1))
+            done.assign(np.array([step == 1, 0, 0], dtype=np.float32))
+            timeout.assign(np.array([0, step == 1, 0], dtype=np.float32))
+            wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(norm.returns.numpy(), [3, 3, 4.25])
+        np.testing.assert_allclose(norm.running_mean.numpy(), np.mean([1] * 3 + [2.5] * 3 + [3, 3, 4.25]), atol=1e-6)
+
+    def test_truncated_bootstrap_discount(self):
+        """Use the actual transition count at timeouts across replay and persistence."""
+        device = require_cuda_graph_capture()
+        replay = BufferReplayFlashSAC(
+            minimum_size=0,
+            capacity=8,
+            obs_dim=1,
+            action_dim=1,
+            batch_size=128,
+            n_step=3,
+            gamma=0.5,
+            normalize_rewards=False,
+            device=device,
+        )
+        obs = wp.array(np.arange(4, dtype=np.float32).reshape(-1, 1), device=device)
+        for t in range(3):
+            replay.add_batch(
+                obs,
+                obs,
+                wp.ones(4, device=device),
+                wp.array(np.array([0, 0, 0, t == 1], dtype=np.float32), device=device),
+                obs,
+                truncateds=wp.array(np.array([t == 0, t == 1, 0, 0], dtype=np.float32), device=device),
+            )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = f"{tmpdir}/replay.npz"
+            replay.save(path)
+            restored = BufferReplayFlashSAC.load(path, device=device)
+        for source in (replay, restored):
+            batch = source.sample(seed=15)
+            rows = batch.obs.numpy()[:, 0].astype(int)
+            self.assertEqual(len(np.unique(rows)), 4)
+            targets = wp.empty_like(batch.rewards)
+            q = wp.full((batch.batch_size, 1), 8.0, device=device)
+            wp.launch(
+                sac_q_target_device_alpha_kernel,
+                dim=batch.batch_size,
+                inputs=[
+                    batch.rewards,
+                    batch.dones,
+                    q,
+                    q,
+                    wp.zeros_like(batch.rewards),
+                    batch.discounts,
+                    source.gamma**source.n_step,
+                    wp.zeros(1, device=device),
+                    False,
+                ],
+                outputs=[targets],
+                device=device,
+            )
+            np.testing.assert_array_equal(targets.numpy(), np.array([5, 3.5, 2.75, 1.5])[rows])
 
     def test_n_step_replay_stops_at_truncation(self) -> None:
         """Accumulate n-step rewards while preserving truncation bootstrap semantics."""
@@ -2735,6 +2883,7 @@ class TestTrainerFlashSAC(unittest.TestCase):
         self.assertEqual((restored.size, restored.position), (captured.size, captured.position))
         self.assertEqual(restored._graph_pending_count_host, captured._graph_pending_count_host)
         for expected, actual in (
+            (captured.discounts, restored.discounts),
             (captured._graph_pending_obs, restored._graph_pending_obs),
             (captured._graph_pending_actions, restored._graph_pending_actions),
             (captured._graph_pending_rewards, restored._graph_pending_rewards),
@@ -2752,8 +2901,22 @@ class TestTrainerFlashSAC(unittest.TestCase):
         wp.capture_launch(sample_capture.graph)
         eager_batch = eager.sample(seed=17)
         for graph_array, eager_array in zip(
-            (graph_batch.obs, graph_batch.actions, graph_batch.rewards, graph_batch.dones, graph_batch.next_obs),
-            (eager_batch.obs, eager_batch.actions, eager_batch.rewards, eager_batch.dones, eager_batch.next_obs),
+            (
+                graph_batch.obs,
+                graph_batch.actions,
+                graph_batch.rewards,
+                graph_batch.dones,
+                graph_batch.next_obs,
+                graph_batch.discounts,
+            ),
+            (
+                eager_batch.obs,
+                eager_batch.actions,
+                eager_batch.rewards,
+                eager_batch.dones,
+                eager_batch.next_obs,
+                eager_batch.discounts,
+            ),
             strict=True,
         ):
             np.testing.assert_array_equal(graph_array.numpy(), eager_array.numpy())
@@ -2792,7 +2955,7 @@ class TestTrainerFlashSAC(unittest.TestCase):
         replay = trainer.replay_buffer
         self.assertEqual(replay.n_step, 3)
         self.assertEqual(replay.size, 2)
-        self.assertEqual(len(replay._n_step_transitions), 0)
+        self.assertEqual(replay._graph_world_count, env.world_count)
         self.assertEqual(replay._graph_pending_count_host, 3)
         np.testing.assert_allclose(replay.rewards.numpy()[:2], [-0.2, 0.3], rtol=0.0, atol=1.0e-6)
         np.testing.assert_array_equal(replay.dones.numpy()[:2], [0.0, 0.0])

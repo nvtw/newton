@@ -331,6 +331,7 @@ def _population_distributional_projection_kernel(
     target_logits: wp.array3d[wp.float32],
     next_log_probs: wp.array2d[wp.float32],
     alpha: wp.array2d[wp.float32],
+    discounts: wp.array[wp.float32],
     gamma: wp.float32,
     batch_size: wp.int32,
     num_atoms: wp.int32,
@@ -364,9 +365,10 @@ def _population_distributional_projection_kernel(
     use_first = q1 / normalizer1 <= q2 / normalizer2
     projected1 = wp.float32(0.0)
     projected2 = wp.float32(0.0)
+    discount = discounts[row] if discounts.shape[0] > 0 else gamma
     for source_atom in range(num_atoms):
         support = v_min + wp.float32(source_atom) * delta
-        target_value = rewards[row] + gamma * (wp.float32(1.0) - dones[row]) * (
+        target_value = rewards[row] + discount * (wp.float32(1.0) - dones[row]) * (
             support - alpha[member, 0] * next_log_probs[member, row]
         )
         target_value = wp.min(wp.max(target_value, v_min), v_max)
@@ -1018,6 +1020,7 @@ class StateFlashSACPopulation:
                 target_logits,
                 self._next_log_probs,
                 self.scalar_state["_alpha"],
+                batch.discounts,
                 float(config.gamma**config.n_step),
                 batch_size,
                 atoms,
@@ -1158,6 +1161,7 @@ class StateFlashSACPopulation:
                 target_logits,
                 self._next_log_probs,
                 self.scalar_state["_alpha"],
+                batch.discounts,
                 float(config.gamma**config.n_step),
                 batch_size,
                 atoms,

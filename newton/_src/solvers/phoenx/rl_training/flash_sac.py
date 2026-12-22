@@ -6,7 +6,6 @@ from __future__ import annotations
 import copy
 import json
 import math
-from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -24,7 +23,6 @@ from .kernels import (
     flash_sac_graph_n_step_finalize_kernel,
     flash_sac_graph_n_step_store_kernel,
     flash_sac_graph_replay_sample_kernel,
-    flash_sac_n_step_accumulate_kernel,
     flash_sac_normalize_rewards_kernel,
     flash_sac_return_stats_kernel,
     flash_sac_update_return_normalizer_kernel,
@@ -65,6 +63,9 @@ def _allocate_flash_sac_batch(trainer: TrainerFlashSAC) -> BatchSAC:
         rewards=wp.empty(rows, dtype=wp.float32, device=trainer.device),
         dones=wp.empty(rows, dtype=wp.float32, device=trainer.device),
         next_obs=wp.empty((rows, trainer.obs_dim), dtype=wp.float32, device=trainer.device),
+        discounts=wp.full(rows, trainer.config.gamma**trainer.config.n_step, dtype=wp.float32, device=trainer.device)
+        if trainer.config.n_step > 1
+        else None,
     )
 
 
@@ -74,6 +75,8 @@ def _copy_flash_sac_batch(destination: BatchSAC, source: BatchSAC) -> None:
     wp.copy(destination.rewards, source.rewards)
     wp.copy(destination.dones, source.dones)
     wp.copy(destination.next_obs, source.next_obs)
+    if source.discounts is not None:
+        wp.copy(destination.discounts, source.discounts)
 
 
 @wp.kernel
@@ -326,6 +329,14 @@ class RewardNormalizerFlashSAC:
         return normalized
 
 
+@wp.kernel(enable_backward=False)
+def _truncate_pending_window(cursor: wp.array[int], count: wp.array[int], truncateds: wp.array2d[float]):
+    world = wp.tid()
+    if count[0] > 0:
+        slot = (cursor[0] + truncateds.shape[0] - 1) % truncateds.shape[0]
+        truncateds[slot, world] = 1.0
+
+
 class BufferReplayFlashSAC(BufferReplaySAC):
     """Uniform Warp replay with n-step returns and reward normalization.
 
@@ -374,16 +385,8 @@ class BufferReplayFlashSAC(BufferReplaySAC):
         self.reward_normalizer = RewardNormalizerFlashSAC(
             gamma=self.gamma, normalized_return_max=normalized_return_max, device=self.device
         )
-        self._n_step_transitions: deque[
-            tuple[
-                wp.array2d[wp.float32],
-                wp.array2d[wp.float32],
-                wp.array[wp.float32],
-                wp.array[wp.float32],
-                wp.array[wp.float32],
-                wp.array2d[wp.float32],
-            ]
-        ] = deque(maxlen=self.n_step)
+        if self.n_step > 1:
+            self.discounts = wp.full(self.capacity, self.gamma**self.n_step, dtype=wp.float32, device=self.device)
         self._graph_world_count = 0
         self._graph_pending_obs: wp.array3d[wp.float32] | None = None
         self._graph_pending_actions: wp.array3d[wp.float32] | None = None
@@ -409,22 +412,21 @@ class BufferReplayFlashSAC(BufferReplaySAC):
             raise ValueError("graph replay world_count cannot change after reservation")
         if self._graph_world_count == worlds and self._graph_batch is not None:
             return self._graph_batch
-        if self._n_step_transitions:
-            raise RuntimeError("reserve graph buffers before adding eager n-step transitions")
+        self.reward_normalizer.reserve(worlds)
         self._graph_world_count = worlds
-        self._graph_pending_obs = wp.empty((self.n_step, worlds, self.obs_dim), dtype=wp.float32, device=self.device)
-        self._graph_pending_actions = wp.empty(
+        # Save includes the full ring, including unused slots during warmup.
+        self._graph_pending_obs = wp.zeros((self.n_step, worlds, self.obs_dim), dtype=wp.float32, device=self.device)
+        self._graph_pending_actions = wp.zeros(
             (self.n_step, worlds, self.action_dim), dtype=wp.float32, device=self.device
         )
-        self._graph_pending_rewards = wp.empty((self.n_step, worlds), dtype=wp.float32, device=self.device)
-        self._graph_pending_terminateds = wp.empty_like(self._graph_pending_rewards)
-        self._graph_pending_truncateds = wp.empty_like(self._graph_pending_rewards)
-        self._graph_pending_next_obs = wp.empty_like(self._graph_pending_obs)
+        self._graph_pending_rewards = wp.zeros((self.n_step, worlds), dtype=wp.float32, device=self.device)
+        self._graph_pending_terminateds = wp.zeros_like(self._graph_pending_rewards)
+        self._graph_pending_truncateds = wp.zeros_like(self._graph_pending_rewards)
+        self._graph_pending_next_obs = wp.zeros_like(self._graph_pending_obs)
         self._graph_pending_cursor = wp.zeros(1, dtype=wp.int32, device=self.device)
         self._graph_pending_count = wp.zeros(1, dtype=wp.int32, device=self.device)
         self._graph_position = wp.array([self.position], dtype=wp.int32, device=self.device)
         self._graph_size = wp.array([self.size], dtype=wp.int32, device=self.device)
-        self.reward_normalizer.reserve(worlds)
         sample_obs = wp.empty((self.batch_size, self.obs_dim), dtype=wp.float32, device=self.device)
         sample_actions = wp.empty((self.batch_size, self.action_dim), dtype=wp.float32, device=self.device)
         sample_rewards = wp.empty(self.batch_size, dtype=wp.float32, device=self.device)
@@ -437,8 +439,21 @@ class BufferReplayFlashSAC(BufferReplaySAC):
             rewards=sample_rewards,
             dones=sample_dones,
             next_obs=sample_next_obs,
+            discounts=wp.empty_like(sample_rewards) if self.discounts is not None else None,
         )
         return self._graph_batch
+
+    def _end_episodes(self) -> None:
+        """Keep pending transitions but stop their returns at an explicit environment reset."""
+        if self.reward_normalizer.returns is not None:
+            self.reward_normalizer.returns.zero_()
+        if self.n_step > 1 and self._graph_world_count:
+            wp.launch(
+                _truncate_pending_window,
+                dim=self._graph_world_count,
+                inputs=[self._graph_pending_cursor, self._graph_pending_count, self._graph_pending_truncateds],
+                device=self.device,
+            )
 
     def advance_graph_host_state(self, step_count: int = 1) -> None:
         """Advance replay host mirrors after known graph launches without a readback."""
@@ -471,6 +486,9 @@ class BufferReplayFlashSAC(BufferReplaySAC):
         """Insert one vectorized transition step without allocation or host state."""
 
         worlds = int(rewards.shape[0])
+        self._validate_batch(obs, actions, rewards, terminateds, next_obs)
+        if truncateds.shape != rewards.shape:
+            raise ValueError("Replay truncation flags must have one entry per world")
         self.reserve_graph_buffers(worlds)
         if self.normalize_rewards:
             self.reward_normalizer.update(rewards, terminateds, truncateds)
@@ -500,7 +518,7 @@ class BufferReplayFlashSAC(BufferReplaySAC):
                 self.obs_dim,
                 self.action_dim,
             ],
-            outputs=[self.obs, self.actions, self.rewards, self.dones, self.next_obs],
+            outputs=[self.obs, self.actions, self.rewards, self.dones, self.next_obs, self.discounts],
             device=self.device,
         )
         wp.launch(
@@ -541,13 +559,14 @@ class BufferReplayFlashSAC(BufferReplaySAC):
                 self.rewards,
                 self.dones,
                 self.next_obs,
+                self.discounts,
                 self._graph_size,
                 seed_counter,
                 int(seed_offset),
                 self.obs_dim,
                 self.action_dim,
             ],
-            outputs=[batch.obs, batch.actions, reward_output, batch.dones, batch.next_obs],
+            outputs=[batch.obs, batch.actions, reward_output, batch.dones, batch.next_obs, batch.discounts],
             device=self.device,
         )
         if self.normalize_rewards:
@@ -567,38 +586,17 @@ class BufferReplayFlashSAC(BufferReplaySAC):
 
         if truncateds is None:
             truncateds = wp.zeros_like(dones)
+        # Keep the same pending window and write cursor across eager and
+        # captured collection. Single-step eager replay needs no ring.
+        if self.n_step > 1 or self._graph_world_count:
+            self.add_batch_graph(obs, actions, rewards, dones, next_obs, truncateds=truncateds)
+            return
+        self._validate_batch(obs, actions, rewards, dones, next_obs)
+        if truncateds.shape != rewards.shape:
+            raise ValueError("Replay truncation flags must have one entry per world")
         if self.normalize_rewards:
             self.reward_normalizer.update(rewards, dones, truncateds)
-        transition = tuple(wp.clone(value) for value in (obs, actions, rewards, dones, truncateds, next_obs))
-        self._n_step_transitions.append(transition)
-        if len(self._n_step_transitions) < self.n_step:
-            return
-
-        first_obs, first_actions, _rewards, _dones, _truncateds, _next_obs = self._n_step_transitions[0]
-        latest = self._n_step_transitions[-1]
-        aggregate_rewards = wp.clone(latest[2])
-        aggregate_dones = wp.clone(latest[3])
-        aggregate_truncateds = wp.clone(latest[4])
-        aggregate_next_obs = wp.clone(latest[5])
-        for transition_row in reversed(tuple(self._n_step_transitions)[:-1]):
-            wp.launch(
-                flash_sac_n_step_accumulate_kernel,
-                dim=(rewards.shape[0], max(self.obs_dim, 1)),
-                inputs=[
-                    transition_row[2],
-                    transition_row[3],
-                    transition_row[4],
-                    transition_row[5],
-                    self.gamma,
-                    self.obs_dim,
-                    aggregate_rewards,
-                    aggregate_dones,
-                    aggregate_truncateds,
-                    aggregate_next_obs,
-                ],
-                device=self.device,
-            )
-        super().add_batch(first_obs, first_actions, aggregate_rewards, aggregate_dones, aggregate_next_obs)
+        self._store_batch(obs, actions, rewards, dones, next_obs)
 
     def sample(self, *, seed: int, batch_size: int | None = None) -> BatchSAC:
         """Sample replay rows and normalize their rewards at current scale."""
@@ -611,13 +609,14 @@ class BufferReplayFlashSAC(BufferReplaySAC):
             actions=batch.actions,
             rewards=self.reward_normalizer.normalize(batch.rewards),
             dones=batch.dones,
+            discounts=batch.discounts,
             next_obs=batch.next_obs,
         )
 
     def can_sample(self) -> bool:
         """Return whether the upstream-style replay warmup is complete."""
 
-        return self.size >= self.minimum_size
+        return self.size >= max(1, self.minimum_size)
 
     def save(self, path: str | Path) -> None:
         """Save replay storage, normalization state, and pending n-step rows."""
@@ -645,15 +644,13 @@ class BufferReplayFlashSAC(BufferReplaySAC):
             "return_running_count": self.reward_normalizer.running_count.numpy(),
             "return_max_abs": self.reward_normalizer.max_abs_return.numpy(),
             "return_values_present": np.asarray(self.reward_normalizer.returns is not None, dtype=np.bool_),
-            "pending_count": np.asarray(len(self._n_step_transitions), dtype=np.int64),
+            "pending_count": np.asarray(0, dtype=np.int64),
             "graph_world_count": np.asarray(self._graph_world_count, dtype=np.int64),
         }
         if self.reward_normalizer.returns is not None:
             data["return_values"] = self.reward_normalizer.returns.numpy()
-        names = ("obs", "actions", "rewards", "dones", "truncateds", "next_obs")
-        for index, transition in enumerate(self._n_step_transitions):
-            for name, value in zip(names, transition, strict=True):
-                data[f"pending_{index}_{name}"] = value.numpy()
+        if self.discounts is not None:
+            data["discounts"] = self.discounts.numpy()
         if self._graph_world_count:
             graph_arrays = {
                 "pending_obs": self._graph_pending_obs,
@@ -680,7 +677,11 @@ class BufferReplayFlashSAC(BufferReplaySAC):
         *,
         device: wp.context.Devicelike = None,
     ) -> BufferReplayFlashSAC:
-        """Restore replay storage, normalization state, and pending n-step rows."""
+        """Restore replay storage, normalization state, and pending n-step rows.
+
+        Completed rows from older checkpoints retain the full n-step discount.
+        Those checkpoints did not record where a timeout shortened a return.
+        """
 
         with np.load(Path(path), allow_pickle=False) as data:
             replay = cls(
@@ -710,12 +711,26 @@ class BufferReplayFlashSAC(BufferReplaySAC):
                 replay.reward_normalizer.returns = wp.array(
                     data["return_values"], dtype=wp.float32, device=replay.device
                 )
-            names = ("obs", "actions", "rewards", "dones", "truncateds", "next_obs")
-            for index in range(int(data["pending_count"])):
-                transition = tuple(
-                    wp.array(data[f"pending_{index}_{name}"], dtype=wp.float32, device=replay.device) for name in names
-                )
-                replay._n_step_transitions.append(transition)
+            if replay.discounts is not None and "discounts" in data:
+                replay.discounts.assign(data["discounts"])
+            # Older eager checkpoints saved a chronological deque. The
+            # next insertion overwrites the oldest slot of a full deque.
+            pending = int(data["pending_count"])
+            if pending and replay.n_step > 1:
+                replay.reserve_graph_buffers(data["pending_0_rewards"].shape[0])
+                for name, target in (
+                    ("obs", replay._graph_pending_obs),
+                    ("actions", replay._graph_pending_actions),
+                    ("rewards", replay._graph_pending_rewards),
+                    ("dones", replay._graph_pending_terminateds),
+                    ("truncateds", replay._graph_pending_truncateds),
+                    ("next_obs", replay._graph_pending_next_obs),
+                ):
+                    for index in range(pending):
+                        target[index].assign(data[f"pending_{index}_{name}"])
+                replay._graph_pending_count.fill_(pending)
+                replay._graph_pending_count_host = pending
+                replay._graph_pending_cursor.fill_(pending % replay.n_step)
             graph_world_count = int(data["graph_world_count"]) if "graph_world_count" in data else 0
             if graph_world_count:
                 replay.reserve_graph_buffers(graph_world_count)
@@ -1119,10 +1134,11 @@ class TrainerFlashSAC(TrainerSAC):
         if self.obs_dim != env.obs_dim or self.action_dim != policy_action_dim:
             raise ValueError("FlashSAC trainer dimensions do not match environment policy interface")
         replay = self.initialize_replay_buffer()
-        if replay._n_step_transitions:
-            raise RuntimeError("prepare_training_graph requires fresh or graph-native replay state")
         replay.reserve_graph_buffers(env.world_count)
-        if replay.size <= 0 or not replay.can_sample():
+        if reset_at_start:
+            replay._end_episodes()
+            obs = env.reset()
+        if not replay.can_sample():
             pending = replay._graph_pending_count_host
             rows_needed = max(replay.minimum_size, 1) - replay.size
             row_steps = (rows_needed + env.world_count - 1) // env.world_count
@@ -1130,7 +1146,8 @@ class TrainerFlashSAC(TrainerSAC):
             steps = minimum_steps if warmup_interaction_steps is None else int(warmup_interaction_steps)
             if steps < 0:
                 raise ValueError("warmup_interaction_steps must be non-negative")
-            obs = env.reset() if reset_at_start else env.observe()
+            if not reset_at_start:
+                obs = env.observe()
             pre_step_obs = wp.empty_like(obs)
             zero_truncateds = wp.zeros(env.world_count, dtype=wp.float32, device=self.device)
             seed_base = self.seed if seed is None else int(seed)
@@ -2258,6 +2275,8 @@ def train_flash_sac(
     if trainer.obs_dim != env.obs_dim or trainer.action_dim != policy_action_dim:
         raise ValueError("FlashSAC trainer dimensions do not match environment policy interface")
 
+    if reset_at_start and trainer.replay_buffer is not None:
+        trainer.replay_buffer._end_episodes()
     obs = env.reset() if reset_at_start else env.observe()
     pre_step_obs = wp.empty_like(obs)
     stats: list[StatsSACUpdate] = []

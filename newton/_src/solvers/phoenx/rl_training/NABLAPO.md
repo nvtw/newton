@@ -453,6 +453,14 @@ lateral drift. This short test found no NablaPO speedup on ANYmal.
 The task, evaluation metric and training budget differ from the
 paper's 16-task comparison.
 
+The Flash SAC row predates the episode-boundary fixes to reward
+normalization. We repeated only Flash SAC under the same protocol
+after those fixes. Seed 107 reached a return of 49.01 and 0.096 m/s
+after 12.003 seconds. Seed 291 reached 45.12 and 0.008 m/s after
+12.036 seconds. Both runs had 100% survival and missed the walking
+target. These runs used single-step replay, so they do not measure
+the change to multi-step timeout discounts.
+
 ### Numerical checks
 
 We compared one-step reward gradients against central differences
