@@ -197,3 +197,126 @@ against the same step with the two Python recorder checks removed. Across
 14 alternating pairs of 240 replays on 1,024 worlds, median times were
 553.3 and 553.6 microseconds respectively. This measures the recorder's
 overhead on graph replay only.
+
+## Compare G1 and ANYmal locomotion
+
+Run these commands from the repository root. The first screens horizons
+on seed 42. The second repeats the selected horizon with fresh seeds.
+The third checks action gradients separately from timed training.
+
+```bash
+uv run -m newton._src.solvers.phoenx.benchmarks.bench_legged_nablapo
+uv run -m newton._src.solvers.phoenx.benchmarks.bench_legged_nablapo --horizons 16 --seeds 45 46 47 --updates 256 --interval 32
+uv run -m newton._src.solvers.phoenx.benchmarks.bench_legged_nablapo --horizons 16 --seeds 45 46 47 --methods learned implicit --probe
+```
+
+The tasks use reduced joints, 12 policy actions, a fixed 0.8 m/s forward
+command, a 250-step episode limit and each robot's native substeps.
+G1 uses `nanog1_dense` and ANYmal uses `dense_command`. All methods use
+two 128-unit ELU hidden layers, the same observation scales per robot,
+an actor learning rate of 0.0003 and initial exploration standard
+deviation of 0.2. PPO can learn its exploration scale. PPO uses a
+16-step rollout and a replay ratio of four. Each NablaPO window takes
+four optimizer steps, so shorter horizons increase updates per sample.
+This comparison measures the combined effect of the horizon and update
+schedule.
+
+The benchmark uses 1,024 worlds. It excludes compilation, 16,384 warmup
+transitions and evaluation from the training clock. G1 horizon one captures
+two consecutive updates to restore the simulation buffer order. Every
+evaluation starts from 32 fixed joint perturbations. The deterministic
+policy (moving average for NablaPO) runs for up to 128 steps. The walking
+target requires at least 80% survival, mean forward speed of at least
+0.4 m/s and mean absolute lateral drift of at most 0.3 m/s. Speed and drift
+use net displacement through the last step before termination divided by
+the full 2.56 seconds. A fall can produce positive displacement.
+
+### Horizon screen
+
+Mean return over four evaluations spaced 262,144 samples apart.
+Higher is better within each task. These are local measurements on
+an RTX PRO 6000 Blackwell with Warp 1.20.0.
+
+| Robot and gradient model | 1 | 2 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| G1 learned | 1.74 | 3.87 | 2.41 | 3.74 | 4.98 |
+| G1 implicit | 1.98 | 3.01 | 3.37 | 4.51 | 8.71 |
+| ANYmal learned | -7.14 | 11.32 | -33.23 | -15.88 | 24.81 |
+| ANYmal implicit | -23.32 | -59.90 | -4.39 | 21.61 | 29.20 |
+
+No configuration passed the walking target during the screen. The
+16-step horizon had the highest mean return in all four rows. PPO's
+16-step means were 10.73 on G1 and 44.03 on ANYmal.
+
+### Fresh seeds
+
+The table gives medians across seeds 45, 46 and 47 after 4,194,304
+timed transitions. Pass counts include any of eight evaluations spaced
+524,288 samples apart. Median speed covers all starts, including falls.
+
+| Robot | Method | Seconds | Return | Survival | Forward m/s | Seeds passing |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| G1 | PPO | 4.81 | 15.73 | 100% | −0.002 | 0/3 |
+| G1 | Learned | 4.31 | 0.28 | 0% | 0.121 | 0/3 |
+| G1 | Implicit | 13.23 | 2.36 | 0% | 0.151 | 0/3 |
+| ANYmal | PPO | 11.49 | 113.77 | 100% | 0.581 | 2/3 |
+| ANYmal | Learned | 11.01 | 24.26 | 100% | 0.029 | 0/3 |
+| ANYmal | Implicit | 16.08 | 24.05 | 97% | 0.066 | 0/3 |
+
+ANYmal PPO first passed at 3,670,016 samples (10.66 s) on seed 46
+and 4,194,304 (11.49 s) on seed 47. Seed 45 never passed. G1 PPO
+learned to stand still. The measured runs provide no evidence for a
+NablaPO time-to-walk speedup. This small-budget command-tracking
+experiment does not reproduce the published motion-tracking task or
+the longer PhoenX G1 training recipe.
+
+Training sampled the raw action derivative at the start of the latest
+window at each evaluation. Across post-warmup checks the largest
+absolute component for learned versus implicit NablaPO reached 404.5
+versus 0.55 on G1 and 45.7 versus 8.62 on ANYmal. These are pre-clipping
+samples from different policies, not estimates of gradient accuracy.
+
+### Gradient checks
+
+For each seed and robot, the probe trains a fresh policy for 1,048,576
+timed transitions, then collects a noisy 40-step rollout. Each frame has
+a nominal world and 24 replicas perturbed along the 12 action axes by
+±0.002. The probe measures the derivative of summed rewards, holding
+later actions fixed. It skips windows with termination or mismatched
+initial observations. This checks the open-loop derivative before
+clipping, independently of the critic and policy feedback. Central
+differences only run in this diagnostic.
+
+Median cosine similarity to central differences across overlapping
+windows from the three seeds. Each pair of rows with a learned policy
+uses identical trajectories. A value of one means the gradient
+directions agree. The 16-step column is a local sensitivity check.
+Contact switches can make the numerical reference unstable.
+
+| Task | Policy | Derivative | 1 step | 4 steps | 16 steps |
+| --- | --- | --- | ---: | ---: | ---: |
+| G1 | learned | learned | 0.27 | 0.08 | -0.02 |
+| G1 | learned | implicit | 0.98 | 0.92 | 0.86 |
+| G1 | implicit | implicit | 0.98 | 0.93 | 0.87 |
+| ANYmal | learned | learned | 0.32 | 0.12 | -0.08 |
+| ANYmal | learned | implicit | 0.96 | 0.81 | 0.21 |
+| ANYmal | implicit | implicit | 0.98 | 0.88 | 0.30 |
+
+The next table pools the one-step implicit estimates across both policy
+types. Parentheses show frame counts. Touchdown and liftoff indicate
+changes in the set of links carrying positive normal impulse. Slip means
+a loaded contact has tangential speed above 0.1 m/s. Labels may overlap.
+
+| Robot | Touchdown | Liftoff | Slip |
+| --- | ---: | ---: | ---: |
+| G1 | 0.99 (7) | 0.99 (8) | 0.98 (38) |
+| ANYmal | 0.95 (47) | 0.97 (29) | 0.95 (143) |
+
+The analytical model gives useful short-window directions. On G1 the
+16-step open-loop check also looks promising, yet training failed. The
+next G1 experiment should isolate policy feedback and the critic's
+terminal value contribution, both absent from these checks. On ANYmal,
+compare four-step analytical gradients with 16-step gradients at the
+same number of optimizer updates per sample. This would separate
+long-window gradient error from the more frequent updates in the
+screen. Neither result establishes a need for full solver differentiation.
