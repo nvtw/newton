@@ -970,6 +970,36 @@ class TestG1PhoenXRL(unittest.TestCase):
         expected[:, : env.policy_action_dim] = np.clip(raw_actions, -1.0, 1.0)
         np.testing.assert_allclose(env.current_actions.numpy(), expected, rtol=0.0, atol=0.0)
 
+    def test_g1_compact_policy_training(self) -> None:
+        """Rollout writers and actors must agree on the controlled width."""
+        device = require_cuda_graph_capture()
+        env = rl.EnvG1PhoenX(rl.ConfigEnvG1PhoenX(world_count=4, joint_mode="reduced"), device=device)
+        width = env.policy_action_dim
+        with self.subTest(method="learned"):
+            trainer = rl.TrainerNablaPO(env, config=rl.ConfigNablaPO(horizon=2, steps=1, hidden=32))
+            self.assertEqual(trainer.actions.shape, (8, width))
+        launch = wp.launch
+
+        def check_width(kernel, *args, **kwargs):
+            if kernel.key in ("rollout_store_pre_step_kernel", "rollout_store_puffer_step_kernel"):
+                self.assertEqual(kwargs["inputs"][3], width)
+            return launch(kernel, *args, **kwargs)
+
+        for puffer in (False, True):
+            with self.subTest(puffer=puffer):
+                ppo = rl.TrainerPPO(
+                    obs_dim=env.obs_dim,
+                    action_dim=width,
+                    device=device,
+                    config=rl.ConfigPPO(puffer_vtrace_advantage=puffer),
+                )
+                buffer = rl.BufferRollout(num_steps=2, num_envs=4, obs_dim=env.obs_dim, action_dim=width, device=device)
+                ppo.reserve_buffers(buffer.num_samples)
+                with mock.patch.object(wp, "launch", check_width):
+                    rl.collect_ppo_rollout_seed_counter(
+                        env, ppo, buffer, seed_counter=rl.make_seed_counter(42, device=device)
+                    )
+
     def test_ppo_reuse_buffers_return_active_batch_views_inside_graph(self) -> None:
         device = require_cuda_graph_capture("PhoenX PPO reuse buffer shape tests")
         trainer = rl.TrainerPPO(

@@ -235,7 +235,7 @@ def _collect_ppo_rollout_impl(
         trainer.reset_rollout_state()
     trainer.snapshot_rollout_state(buffer, use_state=not reset_state_at_start)
     obs = env.observe()
-    max_cols = max(env.obs_dim, env.action_dim, 1)
+    max_cols = max(env.obs_dim, policy_action_dim, 1)
     value_col = trainer.value_column
     puffer_layout = bool(getattr(trainer.config, "puffer_vtrace_advantage", False))
     if puffer_layout and (not hasattr(env, "step_rewards") or not hasattr(env, "step_dones")):
@@ -258,7 +258,7 @@ def _collect_ppo_rollout_impl(
                     step,
                     env.world_count,
                     env.obs_dim,
-                    env.action_dim,
+                    policy_action_dim,
                     policy_obs,
                     actions,
                     log_probs,
@@ -287,7 +287,7 @@ def _collect_ppo_rollout_impl(
                     step,
                     env.world_count,
                     env.obs_dim,
-                    env.action_dim,
+                    policy_action_dim,
                     policy_obs,
                     actions,
                     log_probs,

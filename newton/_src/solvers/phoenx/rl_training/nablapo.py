@@ -213,9 +213,8 @@ class TrainerNablaPO:
 
     def __init__(self, env: EnvRL, *, config: ConfigNablaPO | None = None):
         c = config if config is not None else ConfigNablaPO()
-        b, d, a = env.world_count, env.obs_dim, env.action_dim
-        if c.implicit:
-            a = getattr(env, "policy_action_dim", a)
+        b, d = env.world_count, env.obs_dim
+        a = getattr(env, "policy_action_dim", env.action_dim)
         n = c.horizon * b
         if min(b, d, a, c.steps, c.horizon, c.hidden) < 1 or c.steps > n:
             raise ValueError("Positive dimensions and 1 <= steps <= horizon * world_count required")
