@@ -25,8 +25,8 @@ from .optim import Adam
 class ConfigNablaPO:
     """Training settings. Delta and exploration noise use environment action units.
 
-    Set ``implicit_ant=True`` to replace model fitting with a frozen-contact
-    analytical approximation for the reduced legacy Ant task.
+    Set ``implicit=True`` for frozen-contact gradients on reduced Ant,
+    ANYmal or G1. The older ``implicit_ant`` switch accepts only legacy Ant.
     """
 
     horizon: int = 16
@@ -43,6 +43,7 @@ class ConfigNablaPO:
     seed: int = 42
     implicit_ant: bool = False
     observation_scale: tuple[float, ...] = ()
+    implicit: bool = False
 
 
 @wp.kernel(enable_backward=False)
@@ -213,6 +214,8 @@ class TrainerNablaPO:
     def __init__(self, env: EnvRL, *, config: ConfigNablaPO | None = None):
         c = config if config is not None else ConfigNablaPO()
         b, d, a = env.world_count, env.obs_dim, env.action_dim
+        if c.implicit:
+            a = getattr(env, "policy_action_dim", a)
         n = c.horizon * b
         if min(b, d, a, c.steps, c.horizon, c.hidden) < 1 or c.steps > n:
             raise ValueError("Positive dimensions and 1 <= steps <= horizon * world_count required")
@@ -250,12 +253,18 @@ class TrainerNablaPO:
         self.critic = network(d, 1, c.seed + 1)
         self.adjoint = None
         self.model = None
-        if c.implicit_ant:
-            from .ant_adjoint import AntAdjoint  # noqa: PLC0415 - load Warp kernels only on opt-in
+        if c.implicit_ant or c.implicit:
+            from .ant import EnvAntPhoenX  # noqa: PLC0415
+            from .ant_adjoint import AntAdjoint  # noqa: PLC0415
 
             if any(v == 0 for v in c.observation_scale):
-                raise ValueError("Implicit Ant requires nonzero observation scales")
-            self.adjoint = AntAdjoint(env, c.horizon)
+                raise ValueError("Implicit gradients require nonzero observation scales")
+            if c.implicit_ant or isinstance(env, EnvAntPhoenX):
+                self.adjoint = AntAdjoint(env, c.horizon)
+            else:
+                from .legged_adjoint import LeggedAdjoint  # noqa: PLC0415
+
+                self.adjoint = LeggedAdjoint(env, c.horizon)
         else:
             self.model = network(d + a, d + 1, c.seed + 2)
         self.ema_actor = network(d, a, c.seed, policy=True)

@@ -1,1 +1,1 @@
-Added a CUDA graph compatible Warp NablaPO trainer with learned gradients and an opt-in approximate analytical backward pass for reduced PhoenX Ant.
+Added CUDA graph compatible Warp NablaPO training with learned gradients and opt-in approximate analytical gradients for reduced PhoenX Ant, G1 and ANYmal.

@@ -879,7 +879,7 @@ class EnvAnymalPhoenX:
         )
         newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
 
-    def step(self, actions: wp.array) -> tuple[wp.array, wp.array, wp.array]:
+    def step(self, actions: wp.array, *, recorder=None, window_step: int = 0) -> tuple[wp.array, wp.array, wp.array]:
         """Apply actions, advance PhoenX, and return ``(obs, rewards, dones)``."""
 
         wp.copy(self.current_actions, actions)
@@ -951,8 +951,12 @@ class EnvAnymalPhoenX:
                 state_is_continuation=sub > 0,
                 state_kinematics_valid=True,
             )
+            if recorder is not None:
+                recorder.record(window_step, sub)
             self.state_0, self.state_1 = self.state_1, self.state_0
 
+        if recorder is not None:
+            recorder.record(window_step, self.config.sim_substeps)
         wp.launch(
             anymal_increment_episode_steps_kernel,
             dim=self.world_count,

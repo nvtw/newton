@@ -69,6 +69,69 @@ and about 17% at the 0.7 m starting pose with ground contact (cosine 0.996).
 At 0.45 m with deep penetration the relative error rose to about 70%.
 These checks cover selected poses and do not establish long-window accuracy.
 
+## Opt in to analytical G1 and ANYmal gradients
+
+Use `implicit=True` with `joint_mode="reduced"`. This also works for
+legacy Ant. The default environment joint mode for G1 and ANYmal is
+`maximal_direct`, which has no analytical backward pass here.
+
+```python
+import warp as wp
+
+import newton.rl as rl
+
+env = rl.EnvG1PhoenX(
+    rl.ConfigEnvG1PhoenX(world_count=256, joint_mode="reduced"),
+    device="cuda:0",
+)
+trainer = rl.TrainerNablaPO(env, config=rl.ConfigNablaPO(implicit=True, horizon=4, steps=4))
+graph = trainer.capture()
+for _ in range(100):
+    wp.capture_launch(graph)
+wp.synchronize_device(env.device)
+```
+
+For ANYmal, replace the environment construction with
+
+```python
+env = rl.EnvAnymalPhoenX(
+    rl.ConfigEnvAnymalPhoenX(world_count=256, joint_mode="reduced", reward_mode="dense_command"),
+    device="cuda:0",
+)
+```
+
+G1 uses `explicit_torque` and `nanog1_dense`. Both `nanog1` and
+`isaaclab_flat` observations work. The actor outputs only the configured
+controlled joints (12 by default). The 35-DOF solve includes all 29 joints.
+ANYmal supports `dense_command` and `sparse_target` with an 18-DOF solve.
+For sparse targets the gradient comes from smooth shaping terms such as
+target progress. Discrete success and termination have zero derivative.
+
+Each substep records the mass matrix and two tangent matrices. For 256
+worlds and four policy steps at three substeps, those buffers take about
+43 MiB on G1. Ordinary stepping skips the recorder. All backward storage
+and kernels are opt-in. The backward pass holds contact geometry and the
+set of positive normal impulses fixed. It uses a 32 kg normal penalty and
+slip-dependent tangential stiffness. It freezes orientation at the input
+observation, passes projected gravity through as an identity, and drops
+state components absent from the observation between policy steps.
+It omits changes in bias forces, joint friction, observation clipping and
+optional G1 foot timing, sliding and joint regularization terms. The
+swing-foot height derivative uses the last substep's Jacobian.
+
+Finite differences are used only in tests. For example, with a 0.01
+action and a 0.002 central difference step, G1's one-step reward gradient
+had about 2% relative error in flight and 9% at the nominal starting pose.
+A weighted sum of observed leg velocities at that pose had about 50%
+gradient error (cosine 0.89). With ANYmal lowered 10 cm into contact,
+reward gradient error was about 11% for dense command tracking and
+12% for sparse target tracking. Use these as local approximations, especially
+near changes in contact. Run the checks with
+
+```bash
+uv run -m pytest newton/_src/solvers/phoenx/tests/test_legged_adjoint.py
+```
+
 ## Adapting to another task
 
 The environment must support graph capture, have stable device buffers,

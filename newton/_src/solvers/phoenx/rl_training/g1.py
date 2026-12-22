@@ -3236,7 +3236,7 @@ class EnvG1PhoenX:
             device=self.device,
         )
 
-    def step(self, actions: wp.array) -> tuple[wp.array, wp.array, wp.array]:
+    def step(self, actions: wp.array, *, recorder=None, window_step: int = 0) -> tuple[wp.array, wp.array, wp.array]:
         """Apply actions, advance PhoenX, and return ``(obs, rewards, dones)``."""
 
         wp.launch(
@@ -3273,6 +3273,8 @@ class EnvG1PhoenX:
                 state_is_continuation=substep > 0,
                 state_kinematics_valid=True,
             )
+            if recorder is not None:
+                recorder.record(window_step, substep)
             self.state_0, self.state_1 = self.state_1, self.state_0
 
         wp.launch(
@@ -3282,6 +3284,8 @@ class EnvG1PhoenX:
             device=self.device,
         )
         self.observe()
+        if recorder is not None:
+            recorder.record(window_step, self.config.sim_substeps)
         wp.copy(self.step_next_obs, self.obs)
         wp.copy(self.step_rewards, self.rewards)
         wp.copy(self.step_dones, self.dones)
