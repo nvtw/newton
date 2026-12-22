@@ -106,6 +106,26 @@ class _G1SmokeEnv:
 
 
 class TestTrainerFlashSAC(unittest.TestCase):
+    def test_eager_replay_snapshot(self):
+        """Store pre-action observations even when step overwrites the environment buffer."""
+        device = require_cuda_graph_capture()
+        env = public_rl.EnvAntPhoenX(public_rl.ConfigEnvAntPhoenX(world_count=4), device=device)
+        trainer = TrainerFlashSAC(
+            obs_dim=env.obs_dim,
+            action_dim=env.action_dim,
+            hidden_layers=(32, 32),
+            device=device,
+            config=ConfigFlashSAC(
+                buffer_max_length=64, buffer_min_length=8, sample_batch_size=8, normalize_rewards=False
+            ),
+        )
+        initial = env.reset().numpy().copy()
+        public_rl.train_flash_sac(env, trainer, interaction_steps=2, updates_per_step=0, reset_at_start=False)
+        replay = trainer.replay_buffer
+        np.testing.assert_array_equal(replay.obs.numpy()[:4], initial)
+        np.testing.assert_array_equal(replay.obs.numpy()[4:8], replay.next_obs.numpy()[:4])
+        np.testing.assert_array_equal(replay.next_obs.numpy()[4:8], env.obs.numpy())
+
     def test_authoritative_pytorch_actor_fixture(self) -> None:
         """Match a fixed actor forward/backward fixture from upstream PyTorch."""
 

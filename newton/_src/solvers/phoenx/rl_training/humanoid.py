@@ -12,6 +12,7 @@ import warp as wp
 import newton
 import newton.examples
 
+from .env import reset_maximal_history
 from .flash_sac import ConfigFlashSAC
 
 ACTION_DIM_HUMANOID = 21
@@ -544,6 +545,7 @@ class EnvHumanoidPhoenX:
         wp.copy(self.state_0.joint_qd, self.model.joint_qd)
         self.control.joint_f.zero_()
         self.current_actions.zero_()
+        reset_maximal_history(self, all_worlds=True)
         self.collision_pipeline.reset_contact_matching()
         self.episode_steps.zero_()
         self.dones.zero_()
@@ -572,6 +574,7 @@ class EnvHumanoidPhoenX:
             ],
             device=self.device,
         )
+        reset_maximal_history(self)
         self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
         newton.eval_fk(
             self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0, mask=self._reset_articulation_mask

@@ -2259,16 +2259,19 @@ def train_flash_sac(
         raise ValueError("FlashSAC trainer dimensions do not match environment policy interface")
 
     obs = env.reset() if reset_at_start else env.observe()
+    pre_step_obs = wp.empty_like(obs)
     stats: list[StatsSACUpdate] = []
     zero_truncateds = wp.zeros(env.world_count, dtype=wp.float32, device=env.device)
     for step in range(int(interaction_steps)):
         actions, _log_probs = trainer.act(obs, seed=int(seed) + step)
+        # PhoenX environments update their observation buffer in place.
+        wp.copy(pre_step_obs, obs)
         next_obs, rewards, dones = env.step(actions)
         replay_next_obs = getattr(env, "step_next_obs", next_obs)
         truncateds = getattr(env, "step_truncateds", zero_truncateds)
         terminateds = getattr(env, "step_terminateds", dones)
         trainer.process_transition(
-            obs,
+            pre_step_obs,
             actions,
             rewards,
             terminateds,

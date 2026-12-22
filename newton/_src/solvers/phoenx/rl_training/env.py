@@ -7,6 +7,11 @@ from typing import Protocol
 
 import warp as wp
 
+from newton._src.sim import JointType
+from newton._src.solvers.phoenx.constraints.constraint_container import constraint_container_clear_reset_worlds
+from newton._src.solvers.phoenx.constraints.constraint_joint import joint_constraint_clear_reset_worlds
+from newton._src.solvers.phoenx.constraints.contact_container import contact_container_clear_reset_worlds
+
 from .kernels import seed_counter_increment_kernel
 from .ppo import BufferRollout, TrainerPPO
 
@@ -50,6 +55,121 @@ def clear_reduced_drive_history(solver, dones=None):
             inputs=[dones, *history],
             device=dones.device,
         )
+
+
+@wp.kernel(enable_backward=False)
+def _reset_direct_rows(
+    done: wp.array[float],
+    joint_world: wp.array[int],
+    joint_type: wp.array[int],
+    joint_dims: wp.array2d[int],
+    q_start: wp.array[int],
+    qd_start: wp.array[int],
+    q: wp.array[float],
+    row_joint: wp.array[int],
+    row_dynamic: wp.array[bool],
+    row_dof: wp.array[int],
+    limit: wp.array[int],
+    saturated: wp.array[bool],
+    impulse: wp.array[float],
+    previous: wp.array[float],
+    revolutions: wp.array[int],
+):
+    row = wp.tid()
+    joint = row_joint[row]
+    world = joint_world[joint]
+    if world < 0 or done[world] <= 0.5:
+        return
+    # The direct solver uses the previous impulse to decide whether an
+    # active limit releases. Reset both before the next factorization.
+    limit[row] = 0
+    saturated[row] = False
+    impulse[row] = 0.0
+    previous[row] = 0.0
+    revolutions[row] = 0
+    if not row_dynamic[row]:
+        return
+    # Seed the angle tracker from the actual reset pose, including noise.
+    offset = row_dof[row] - qd_start[joint]
+    angular = joint_type[joint] == JointType.D6 and joint_dims[joint, 1] == 1 and offset >= joint_dims[joint, 0]
+    if joint_type[joint] == JointType.REVOLUTE or angular:
+        angle = q[q_start[joint] + offset]
+        turns = wp.floor((angle + wp.pi) / (2.0 * wp.pi))
+        previous[row] = angle - turns * (2.0 * wp.pi)
+        revolutions[row] = int(turns)
+
+
+def clear_constraint_history(env) -> None:
+    """Clear joint and contact warm starts for the worlds flagged in env.dones."""
+    world = env.solver.world
+    direct = env.solver._direct_equality_system
+    if direct is not None and direct.enabled:
+        model = env.model
+        wp.launch(
+            _reset_direct_rows,
+            dim=direct.row_joint.size,
+            inputs=[
+                env.dones,
+                model.joint_world,
+                model.joint_type,
+                model.joint_dof_dim,
+                model.joint_q_start,
+                model.joint_qd_start,
+                env.state_0.joint_q,
+                direct.row_joint,
+                direct.row_dynamic,
+                direct.row_dof,
+            ],
+            outputs=[
+                direct.row_limit_state,
+                direct.drive_saturated,
+                direct.accumulated_impulse,
+                direct.previous_coordinate,
+                direct.coordinate_revolutions,
+            ],
+            device=env.device,
+        )
+    joint_constraint_clear_reset_worlds(
+        world.constraints,
+        world.bodies,
+        world.num_joints,
+        env.dones,
+        device=env.device,
+    )
+    constraint_container_clear_reset_worlds(
+        world.constraints,
+        world._contact_offset,
+        world.num_bodies,
+        world.bodies.world_id,
+        getattr(world, "_particle_world_id", None),
+        env.dones,
+        device=env.device,
+    )
+    shape_world = getattr(env.model, "shape_world", None)
+    cid_of_contact_cur = getattr(world, "_cid_of_contact_cur", None)
+    cid_of_contact_prev = getattr(world, "_cid_of_contact_prev", None)
+    if shape_world is None or cid_of_contact_cur is None or cid_of_contact_prev is None:
+        return
+    contact_container_clear_reset_worlds(
+        world._contact_container,
+        cid_of_contact_cur,
+        cid_of_contact_prev,
+        env.contacts,
+        shape_world,
+        env.dones,
+        device=env.device,
+    )
+
+
+def reset_maximal_history(env, *, all_worlds: bool = False) -> None:
+    """Discard maximal solver history before the next episode starts."""
+    if env.solver._reduced_articulation is not None:
+        return
+    if all_worlds:
+        env.dones.fill_(1.0)
+    clear_constraint_history(env)
+    if all_worlds:
+        env.dones.zero_()
 
 
 class EnvRL(Protocol):

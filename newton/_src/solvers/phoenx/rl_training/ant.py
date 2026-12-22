@@ -24,7 +24,13 @@ import warp as wp
 import newton
 import newton.examples
 
-from .env import advance_seed_counter, collect_ppo_rollout, collect_ppo_rollout_seed_counter, make_seed_counter
+from .env import (
+    advance_seed_counter,
+    collect_ppo_rollout,
+    collect_ppo_rollout_seed_counter,
+    make_seed_counter,
+    reset_maximal_history,
+)
 from .flash_sac import ConfigFlashSAC
 from .ppo import BufferRollout, ConfigPPO, TrainerPPO, load_ppo_checkpoint
 
@@ -696,6 +702,7 @@ class EnvAntPhoenX:
         self.current_actions.zero_()
         self.previous_actions.zero_()
         self.previous_root_x.zero_()
+        reset_maximal_history(self, all_worlds=True)
         self.collision_pipeline.reset_contact_matching()
         self.episode_steps.zero_()
         self.dones.zero_()
@@ -731,6 +738,7 @@ class EnvAntPhoenX:
             ],
             device=self.device,
         )
+        reset_maximal_history(self)
         self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
         newton.eval_fk(
             self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0, mask=self._reset_articulation_mask

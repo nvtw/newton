@@ -11,7 +11,7 @@ import warp as wp
 import newton
 import newton.utils
 
-from .env import advance_seed_counter, clear_reduced_drive_history, collect_ppo_rollout
+from .env import advance_seed_counter, clear_reduced_drive_history, collect_ppo_rollout, reset_maximal_history
 from .ppo import BufferRollout, MirrorMapPPO, TrainerPPO
 from .reward_functions import (
     abs_mechanical_power,
@@ -863,6 +863,7 @@ class EnvAnymalPhoenX:
         self.current_actions.zero_()
         self.previous_actions.zero_()
         self.previous_target_distance.zero_()
+        reset_maximal_history(self, all_worlds=True)
         self.collision_pipeline.reset_contact_matching()
         clear_reduced_drive_history(self.solver)
         self.episode_steps.zero_()
@@ -899,6 +900,7 @@ class EnvAnymalPhoenX:
             ],
             device=self.device,
         )
+        reset_maximal_history(self)
         self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
         clear_reduced_drive_history(self.solver, self.dones)
         newton.eval_fk(

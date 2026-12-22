@@ -221,8 +221,12 @@ class TestNablaPO(unittest.TestCase):
             for name in ("obs", "actions", "rewards", "dones", "grad", "targets", "value_targets"):
                 np.testing.assert_allclose(getattr(replay, name).numpy(), getattr(eager, name).numpy(), atol=2e-5)
             for a, b in zip(eager.batches, replay.batches, strict=True):
-                self.assertEqual(replay.batches[b][0].step_count, 2 * iteration)
-                for p, q in zip(a.parameters(), b.parameters(), strict=True):
+                opt_a, opt_b = eager.batches[a][0], replay.batches[b][0]
+                self.assertEqual(opt_a.step_count, 2 * iteration)
+                self.assertEqual(opt_b.step_count, opt_a.step_count)
+                for p, q in zip(
+                    (*a.parameters(), *opt_a.m, *opt_a.v), (*b.parameters(), *opt_b.m, *opt_b.v), strict=True
+                ):
                     np.testing.assert_allclose(p.numpy(), q.numpy(), atol=2e-6)
 
     def test_reduced_reset_replay(self):
@@ -338,6 +342,54 @@ class TestNablaPO(unittest.TestCase):
                         for param in (*net.parameters(), *optimizer.m, *optimizer.v):
                             self.assertTrue(np.isfinite(param.numpy()).all())
                 self.assertFalse(np.array_equal(before, tr.actor.weights[0].numpy()))
+
+    def test_reset_warm_start(self):
+        """Clear maximal constraint multipliers only for reset robots."""
+        device = require_cuda_graph_capture()
+        for name in ("Ant", "Anymal", "Humanoid", "H1", "DrLegs", "G1"):
+            with self.subTest(name=name):
+                kwargs = {} if name == "DrLegs" else {"joint_mode": "maximal_direct"}
+                if name == "Ant":
+                    kwargs.update(joint_noise=0.0, velocity_noise=0.0)
+                if name == "G1":
+                    kwargs.update(reset_noise=0.0)
+                config = getattr(rl, f"ConfigEnv{name}PhoenX")(world_count=2, **kwargs)
+                env = getattr(rl, f"Env{name}PhoenX")(config, device=device)
+                world = env.solver.world
+                count = world.num_joints
+                self.assertGreater(count, 0)
+                env.reset_done()
+                with wp.ScopedCapture(device=device) as capture:
+                    env.reset_done()
+                direct = env.solver._direct_equality_system
+                if direct is not None and direct.enabled:
+                    worlds = env.model.joint_world.numpy()[direct.row_joint.numpy()]
+                    cache = (
+                        direct.row_limit_state,
+                        direct.drive_saturated,
+                        direct.accumulated_impulse,
+                        direct.previous_coordinate,
+                        direct.coordinate_revolutions,
+                    )
+                    initial = [field.numpy().copy() for field in cache]
+                    for field in cache:
+                        field.fill_(1)
+                multipliers = world.constraints.multipliers
+                multipliers.fill_(wp.vec4(0.75))
+                env.dones.assign(np.array([1, 0], dtype=np.float32))
+                wp.capture_launch(capture.graph)
+                values = multipliers.numpy()
+                np.testing.assert_array_equal(values[:, : count // 2], 0.0)
+                np.testing.assert_array_equal(values[:, count // 2 : count], 0.75)
+                if direct is not None and direct.enabled:
+                    for field, expected in zip(cache, initial, strict=True):
+                        np.testing.assert_array_equal(field.numpy()[worlds == 1], 1)
+                        np.testing.assert_allclose(field.numpy()[worlds == 0], expected[worlds == 0], atol=1e-6)
+                env.reset()
+                np.testing.assert_array_equal(multipliers.numpy()[:, :count], 0.0)
+                if direct is not None and direct.enabled:
+                    for field, expected in zip(cache, initial, strict=True):
+                        np.testing.assert_allclose(field.numpy(), expected, atol=1e-6)
 
     def test_live_body_state(self):
         """Preserve live maximal velocities during empty and partial resets."""

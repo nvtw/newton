@@ -12,18 +12,16 @@ import warp as wp
 
 import newton
 import newton.utils
-from newton._src.solvers.phoenx.constraints.constraint_container import constraint_container_clear_reset_worlds
-from newton._src.solvers.phoenx.constraints.constraint_joint import joint_constraint_clear_reset_worlds
 from newton._src.solvers.phoenx.constraints.contact_container import (
     ContactContainer,
     cc_get_normal_lambda,
-    contact_container_clear_reset_worlds,
 )
 from newton._src.solvers.phoenx.solver_config import PHOENX_CONTACT_MATCHING
 
 from . import g1_recipe
 from .env import (
     advance_seed_counter,
+    clear_constraint_history,
     clear_reduced_drive_history,
     collect_ppo_rollout,
     collect_ppo_rollout_seed_counter,
@@ -2920,37 +2918,7 @@ class EnvG1PhoenX:
     def _clear_reset_solver_state(self) -> None:
         if self.config.actuation_model == "constraint_drive":
             clear_reduced_drive_history(self.solver, self.dones)
-        world = self.solver.world
-        joint_constraint_clear_reset_worlds(
-            world.constraints,
-            world.bodies,
-            world.num_joints,
-            self.dones,
-            device=self.device,
-        )
-        constraint_container_clear_reset_worlds(
-            world.constraints,
-            world._contact_offset,
-            world.num_bodies,
-            world.bodies.world_id,
-            getattr(world, "_particle_world_id", None),
-            self.dones,
-            device=self.device,
-        )
-        shape_world = getattr(self.model, "shape_world", None)
-        cid_of_contact_cur = getattr(world, "_cid_of_contact_cur", None)
-        cid_of_contact_prev = getattr(world, "_cid_of_contact_prev", None)
-        if shape_world is None or cid_of_contact_cur is None or cid_of_contact_prev is None:
-            return
-        contact_container_clear_reset_worlds(
-            world._contact_container,
-            cid_of_contact_cur,
-            cid_of_contact_prev,
-            self.contacts,
-            shape_world,
-            self.dones,
-            device=self.device,
-        )
+        clear_constraint_history(self)
 
     def use_command_seed_counter(self, seed_counter: wp.array[wp.int32] | None) -> None:
         """Use a device seed counter for graph-captured command sampling."""

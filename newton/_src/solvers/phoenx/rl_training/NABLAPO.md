@@ -149,6 +149,15 @@ live median before policy feedback and again across the full window, then
 normalizes their pooled RMS. The regression target starts at the sampled
 action. The actor moving average uses a fixed update weight of 0.05.
 
+When comparing against Algorithm 1, account for the task differences.
+PhoenX continues from the last on-policy state between windows. The
+motion-tracking recipe samples start states from an asynchronous replay
+buffer and schedules the actor moving average. PhoenX averages squared
+regression errors over both samples and output coordinates, so the
+actor loss has a factor of `1 / action_dim` relative to the sum over
+coordinates in line 22. These differences matter for reproducing timing
+and learning curves.
+
 ## Compare time to return
 
 ```bash
@@ -414,3 +423,54 @@ pairs timed 15 replays per version. Median microseconds per step,
 including the amortized full reset, changed from 416.7 to 416.9 on
 Ant, 534.5 to 535.1 on G1 and 734.4 to 728.6 on ANYmal. These
 sub-percent differences apply only to this workload.
+
+### Matched training time on ANYmal
+
+A separate local experiment used 512 worlds on an RTX PRO 6000
+Blackwell, with the same fixed command and 32 evaluation poses as
+above. Each run warmed up for 8,192 transitions, then trained for
+12 seconds of synchronized graph launches. We checked elapsed time
+every four launches. Final times ranged from 12.00 to 12.12 seconds,
+excluding setup, warmup and evaluation. We reversed the method order
+on the second seed.
+
+NablaPO used horizon 8 and PPO used horizon 16 with the legged
+benchmark settings. Flash SAC used its own default networks and
+internal normalization on unscaled observations, one update per
+interaction, two interactions per graph, a replay capacity of 524,288,
+a minimum of 8,192 and a batch size of 1,024. Each cell below reports
+the final mean return, survival fraction and forward speed in m/s.
+
+| Method | Seed 107 | Seed 291 |
+| --- | ---: | ---: |
+| PPO | 112.02 / 100% / 0.700 | 67.91 / 100% / 0.161 |
+| Flash SAC | 40.47 / 100% / 0.060 | 47.19 / 100% / 0.005 |
+| NablaPO learned | −54.27 / 0% / −0.002 | 37.36 / 100% / 0.050 |
+| NablaPO implicit | 12.28 / 0% / 0.184 | −7.91 / 100% / 0.027 |
+
+Only PPO on seed 107 passed the walking target, with 0.023 m/s
+lateral drift. This short test found no NablaPO speedup on ANYmal.
+The task, evaluation metric and training budget differ from the
+paper's 16-task comparison.
+
+### Numerical checks
+
+We compared one-step reward gradients against central differences
+at action perturbations of 0.002 and 0.001. Each seed (107 and 291)
+used 48 randomized poses and velocities per robot in each of two
+height settings. Airborne median cosine similarities exceeded 0.999.
+At the lower setting, the median relative errors across the four
+seed and perturbation combinations ranged from 26% to 29% on Ant,
+34% to 37% on G1 and 11% to 12% on ANYmal. These checks exercise
+the frozen-contact approximation, including transitions where the
+contact set can change under a perturbation.
+
+In a separate stability run, each NablaPO variant trained for 2,000
+captured updates after warmup with 128 ANYmal worlds, horizon 4 and
+seed 107. At 100-update intervals we checked observations, actions,
+rewards, gradients, targets, parameters and Adam moments for finite
+values. All sampled checks passed. For the implicit trainer we also
+solved the last recorded substep's tangent system for a random right
+hand side in each world. The maximum relative residual across 2,688
+solves was 0.0000072 or less. This measures the accuracy of the
+linear solve within the approximation.

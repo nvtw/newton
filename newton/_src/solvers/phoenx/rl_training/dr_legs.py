@@ -15,6 +15,7 @@ import newton.utils
 
 from .command_observation import advance_command_seed_kernel, sample_done_velocity_commands_kernel
 from .contact_observation import scan_two_body_contacts_kernel
+from .env import reset_maximal_history
 from .flash_sac import ConfigFlashSAC
 from .reward_functions import gaussian_reward, projected_gravity_flat_penalty, tracking_reward_2d
 
@@ -699,6 +700,7 @@ class EnvDrLegsPhoenX:
         self.previous_actions.zero_()
         self.previous_previous_actions.zero_()
         self.foot_contacts.zero_()
+        reset_maximal_history(self, all_worlds=True)
         self.collision_pipeline.reset_contact_matching()
         self.episode_steps.zero_()
         self.dones.zero_()
@@ -739,6 +741,7 @@ class EnvDrLegsPhoenX:
             ],
             device=self.device,
         )
+        reset_maximal_history(self)
         self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
 
     def step(self, actions: wp.array) -> tuple[wp.array, wp.array, wp.array]:
