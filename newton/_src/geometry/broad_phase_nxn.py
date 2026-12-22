@@ -61,6 +61,7 @@ def create_nxn_broadphase_precomputed_pairs_kernel(filter_func: Any, filter_data
         shape_gap: wp.array[float],
         shape_displacement: wp.array[wp.vec3],
         nxn_shape_pair: wp.array[wp.vec2i],
+        body_active: wp.array[int],
         shape_body: wp.array[int],
         body_flags: wp.array[int],
         include_static_kinematic_pairs: bool,
@@ -74,6 +75,12 @@ def create_nxn_broadphase_precomputed_pairs_kernel(filter_func: Any, filter_data
         pair = nxn_shape_pair[elementid]
         shape1 = pair[0]
         shape2 = pair[1]
+
+        if body_active:
+            a = shape_body[shape1]
+            b = shape_body[shape2]
+            if (a >= 0 and body_active[a] == 0) or (b >= 0 and body_active[b] == 0):
+                return
 
         if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
             return
@@ -586,6 +593,7 @@ class BroadPhaseExplicit:
         filter_data: Any | None = None,
         *,
         shape_body: wp.array[int] | None = None,
+        body_active: wp.array[int] | None = None,
         body_flags: wp.array[int] | None = None,
         include_static_kinematic_pairs: bool = True,
         shape_displacement: wp.array[wp.vec3] | None = None,
@@ -610,6 +618,7 @@ class BroadPhaseExplicit:
                 The caller guarantees ``candidate_pair_count[0] == 0`` on entry (e.g. when
                 the counter was zeroed by a preceding fused kernel).  Defaults to False so
                 the launch remains self-contained.
+            body_active: Optional mask excluding pairs touching inactive bodies.
             shape_body: Optional array mapping each shape to its body index. Negative body indices are static shapes.
                 Omitting this array disables same-body and immovable-pair filtering for expert callers.
             body_flags: Optional body flag array used to identify kinematic bodies. An empty array is valid for
@@ -654,6 +663,7 @@ class BroadPhaseExplicit:
                 shape_gap,
                 shape_displacement,
                 shape_pairs,
+                body_active,
                 shape_body,
                 body_flags,
                 include_static_kinematic_pairs,

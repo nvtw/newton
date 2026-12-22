@@ -180,9 +180,6 @@ class SupportMapDataProvider:
 
     shape_support_data: wp.array[wp.vec4i]
     support_neighbors: wp.array[int]
-    # Lanes of the warp that share each hull scan of a warp-cooperative
-    # support function. Zero or one scans serially.
-    scan_lanes: int
 
 
 @wp.struct
@@ -193,8 +190,27 @@ class AcceleratedSupportMapDataProvider:
     support_lut: wp.array[int]
     support_vertex_offsets: wp.array[int]
     support_neighbors: wp.array[int]
-    # Lanes of the warp that share each hull scan of a warp-cooperative
-    # support function. Zero or one scans serially.
+
+
+# Separate types keep ``scan_lanes`` out of the other kernels: the extra field made their driver JIT 2.5x slower.
+@wp.struct
+class CooperativeSupportMapDataProvider:
+    """:class:`SupportMapDataProvider` for :func:`create_warp_cooperative_support`."""
+
+    shape_support_data: wp.array[wp.vec4i]
+    support_neighbors: wp.array[int]
+    # Lanes of the warp that share each hull scan. Zero or one scans serially.
+    scan_lanes: int
+
+
+@wp.struct
+class CooperativeAcceleratedSupportMapDataProvider:
+    """:class:`AcceleratedSupportMapDataProvider` for :func:`create_warp_cooperative_support`."""
+
+    shape_support_data: wp.array[wp.vec4i]
+    support_lut: wp.array[int]
+    support_vertex_offsets: wp.array[int]
+    support_neighbors: wp.array[int]
     scan_lanes: int
 
 
@@ -393,6 +409,29 @@ def triangle_coplanar_neighbor(
 
 
 @wp.func
+def triangle_barycentric(ab: wp.vec3, ac: wp.vec3, point: wp.vec3) -> tuple[float, float, wp.vec3, float]:
+    """Return the barycentric coordinates of ``point`` along ``ab`` and ``ac``, the unit normal, and twice the area.
+
+    Cross products avoid the cancellation of the Gram determinant, which
+    float32 rounds to zero for slivers that still have a well-defined plane.
+    A collapsed triangle returns zero area.
+
+    Args:
+        ab: Edge from vertex A to B [m].
+        ac: Edge from vertex A to C [m].
+        point: Point relative to vertex A [m], projected along the normal.
+    """
+    normal = wp.cross(ab, ac)
+    area_sq = wp.dot(normal, normal)
+    if area_sq <= 0.0:
+        return 0.0, 0.0, wp.vec3(0.0), 0.0
+    u = wp.dot(wp.cross(point, ac), normal) / area_sq
+    v = wp.dot(wp.cross(ab, point), normal) / area_sq
+    area = wp.sqrt(area_sq)
+    return u, v, normal / area, area
+
+
+@wp.func
 def triangle_witness_tolerance(point: wp.vec3) -> float:
     """Return the world-distance accuracy [m] of a convex-query witness at ``point``."""
     return 1.0e-5 * wp.max(1.0, wp.length(point))
@@ -424,22 +463,17 @@ def triangle_seam_normal(
     if mask == 0:
         return False, normal
     ab, ac = geom.scale, geom.auxiliary
-    aa, bb, cc = wp.dot(ab, ab), wp.dot(ab, ac), wp.dot(ac, ac)
-    denominator = aa * cc - bb * bb
-    if denominator <= 0.0:
+    u, v, face, area = triangle_barycentric(ab, ac, point)
+    if area <= 0.0:
         return False, normal
-    face = wp.normalize(wp.cross(ab, ac))
     if wp.dot(face, interior) < 0.0:
         face = -face
-    u = (cc * wp.dot(point, ab) - bb * wp.dot(point, ac)) / denominator
-    v = (aa * wp.dot(point, ac) - bb * wp.dot(point, ab)) / denominator
     # Match MPR's world-distance witness accuracy, rather than using a
     # dimensionless barycentric tolerance that varies with triangle size.
     tolerance = triangle_witness_tolerance(point)
-    area = wp.sqrt(denominator)
-    edge_ab = wp.abs(v) * area <= tolerance * wp.sqrt(aa)
+    edge_ab = wp.abs(v) * area <= tolerance * wp.length(ab)
     edge_bc = wp.abs(1.0 - u - v) * area <= tolerance * wp.length(ac - ab)
-    edge_ca = wp.abs(u) * area <= tolerance * wp.sqrt(cc)
+    edge_ca = wp.abs(u) * area <= tolerance * wp.length(ac)
     smooth = False
     if edge_ab and edge_ca:
         smooth = (mask & 5) == 5
@@ -488,18 +522,14 @@ def triangle_contains_projection(geom: GenericShapeData, point: wp.vec3, toleran
         tolerance: Distance [m] by which the projection may lie outside the triangle.
     """
     ab, ac = geom.scale, geom.auxiliary
-    aa, bb, cc = wp.dot(ab, ab), wp.dot(ab, ac), wp.dot(ac, ac)
-    denominator = aa * cc - bb * bb
-    if denominator <= 0.0:
+    u, v, _face, area = triangle_barycentric(ab, ac, point)
+    if area <= 0.0:
         return False
-    u = (cc * wp.dot(point, ab) - bb * wp.dot(point, ac)) / denominator
-    v = (aa * wp.dot(point, ac) - bb * wp.dot(point, ab)) / denominator
     # Compare each barycentric coordinate with the distance to its opposite edge.
-    area = wp.sqrt(denominator)
     return (
-        v * area >= -tolerance * wp.sqrt(aa)
+        v * area >= -tolerance * wp.length(ab)
         and (1.0 - u - v) * area >= -tolerance * wp.length(ac - ab)
-        and u * area >= -tolerance * wp.sqrt(cc)
+        and u * area >= -tolerance * wp.length(ac)
     )
 
 
@@ -568,9 +598,7 @@ def convex_support_is_accelerated(geom: GenericShapeData, data_provider: Any) ->
 
 
 @wp.func
-def _support_map_convex_mesh(
-    geom: GenericShapeData, direction: wp.vec3, data_provider: AcceleratedSupportMapDataProvider
-) -> wp.vec3:
+def _support_map_convex_mesh(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
     """Return convex-mesh support, using an edge walk when acceleration data is available."""
     mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
     scaled_dir = wp.cw_mul(direction, geom.scale)
@@ -631,7 +659,8 @@ def _support_map_convex_mesh_exhaustive(geom: GenericShapeData, direction: wp.ve
     return wp.cw_mul(mesh.points[best_idx], geom.scale)
 
 
-@wp.func
+# Out of line: a full hull scan outweighs the call, and warp kernels query support at many sites.
+@wp.func(inline=False)
 def _support_map_convex_mesh_exhaustive_warp(geom: GenericShapeData, direction: wp.vec3) -> wp.vec3:
     """Return :func:`_support_map_convex_mesh_exhaustive`'s vertex, scanned by a whole warp.
 
@@ -655,9 +684,7 @@ def _support_map_convex_mesh_exhaustive_warp(geom: GenericShapeData, direction: 
 
 
 @wp.func
-def _support_map_convex_mesh_warp(
-    geom: GenericShapeData, direction: wp.vec3, data_provider: AcceleratedSupportMapDataProvider
-) -> wp.vec3:
+def _support_map_convex_mesh_warp(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
     """Return :func:`_support_map_convex_mesh`'s vertex, computed by a whole warp.
 
     Every lane of the warp must call this with the same arguments. With
@@ -1064,20 +1091,32 @@ def create_warp_cooperative_support(support_func: Any):
     and for other shapes, it is ``support_func``.
     """
 
+    # Long hull scans run out of line, so each of the many inlined call sites stays small.
+    # Accelerated walks are short, and a call would cost more than the walk.
+    @wp.func(inline=False)
+    def serial_convex_mesh_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
+        return support_func(geom, direction, data_provider)
+
     if support_func in (support_map_accelerated, support_map_lean_accelerated):
+        # The same support for other shapes, without inlining the hull walk they never take.
+        other_support = support_map_lean if support_func is support_map_lean_accelerated else support_map
 
         @wp.func
         def warp_cooperative_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
-            if geom.shape_type == GeoType.CONVEX_MESH and data_provider.scan_lanes > 1:
-                return _support_map_convex_mesh_warp(geom, direction, data_provider)
-            return support_func(geom, direction, data_provider)
+            if geom.shape_type == GeoType.CONVEX_MESH:
+                if data_provider.scan_lanes > 1:
+                    return _support_map_convex_mesh_warp(geom, direction, data_provider)
+                return serial_convex_mesh_support(geom, direction, data_provider)
+            return other_support(geom, direction, data_provider)
 
     else:
 
         @wp.func
         def warp_cooperative_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
-            if geom.shape_type == GeoType.CONVEX_MESH and data_provider.scan_lanes > 1:
-                return _support_map_convex_mesh_exhaustive_warp(geom, direction)
+            if geom.shape_type == GeoType.CONVEX_MESH:
+                if data_provider.scan_lanes > 1:
+                    return _support_map_convex_mesh_exhaustive_warp(geom, direction)
+                return serial_convex_mesh_support(geom, direction, data_provider)
             return support_func(geom, direction, data_provider)
 
     warp_cooperative_support.fuses_builtin_box_support = support_func in _BUILTIN_SUPPORT_FUNCTIONS

@@ -11,7 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.geometry.support_function import _CONVEX_HULL_VALID
+from newton._src.geometry.support_function import _CONVEX_HULL_VALID, GenericShapeData, triangle_seam_normal
 from newton.tests.test_convex_contact_witness import (
     _create_witness_kernel,
     _failed_distance_query,
@@ -333,6 +333,23 @@ def test_refinement_triangle_box_seam(test, device):
             local_box = np.array([wp.transform_point(wp.transform_inverse(pose), wp.vec3(point)) for point in pa])
             np.testing.assert_allclose(np.max(np.abs(local_box) - half, axis=1), 0.0, atol=1.0e-5)
 
+    # A tilt baked into float32 vertices must keep the same internal seams.
+    rotation = wp.quat_rpy(0.0, 0.2, 0.0)
+    grid = [wp.quat_rotate(rotation, wp.vec3(i * 0.1, j * 0.1, 0.0)) for i in range(7) for j in range(7)]
+    faces = [[i, i + 7, i + 8, i, i + 8, i + 1] for i in range(42) if i % 7 < 6]
+    _, _, normals = _contacts(
+        test,
+        device,
+        np.full(3, 0.05),
+        np.asarray(grid),
+        faces,
+        wp.transform_identity(),
+        np.ones(3),
+        triangle=True,
+        ground=wp.transform(wp.quat_rotate(rotation, wp.vec3(0.5, 0.25, 0.049)), rotation),
+    )
+    np.testing.assert_allclose(normals @ np.asarray(wp.quat_rotate(rotation, wp.vec3(0.0, 0.0, -1.0))), 1.0, atol=1e-5)
+
     # A single triangle's diagonal is a real boundary, not an internal seam.
     # A nearby box at the plane's height must still see its lateral normal.
     for indices in ([0, 1, 2], [0, 1, 2, 0, 2, 3]):
@@ -374,6 +391,54 @@ def test_refinement_triangle_box_seam(test, device):
     test.assertGreater(float(np.max(np.linalg.norm(normals[:, :2], axis=1))), 0.1)
 
 
+def test_refinement_sphere_on_scaled_mesh_crease(test, device):
+    """Keep sphere contacts on creases amplified by nonuniform mesh scale."""
+    mesh = newton.Mesh(
+        [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, -1.0e-7), (0.0, -1.0, -1.0e-7)],
+        [0, 1, 2, 1, 0, 3],
+        compute_inertia=False,
+    )
+    builder = newton.ModelBuilder()
+    pairs = []
+    for i, scale in enumerate(((1.0, 1.0, 1.0), (1.0, 1.0, 1.0e7), (-1.0, 1.0, 1.0e7))):
+        x = 3.0 * i
+        mesh_shape = builder.add_shape_mesh(-1, xform=wp.transform((x, 0.0, 0.0)), mesh=mesh, scale=scale)
+        body = builder.add_body(xform=wp.transform((x, 0.0, 0.112)))
+        sphere = builder.add_shape_sphere(body, radius=0.12)
+        pairs.append((mesh_shape, sphere))
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    for mesh_shape, sphere in pairs:
+        with test.subTest(mesh_shape=mesh_shape):
+            test.assertTrue(
+                np.any(((shape0 == mesh_shape) & (shape1 == sphere)) | ((shape1 == mesh_shape) & (shape0 == sphere)))
+            )
+
+    # Changing scale and local bounds after finalize must give the same
+    # contact as the second instance, which started at that scale.
+    original, scaled = pairs[0][0], pairs[1][0]
+    for array in (
+        model.shape_scale,
+        model.shape_collision_radius,
+        model.shape_collision_aabb_lower,
+        model.shape_collision_aabb_upper,
+    ):
+        data = array.numpy().copy()
+        data[original] = data[scaled]
+        array.assign(data)
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertIn(
+        original,
+        np.concatenate((contacts.rigid_contact_shape0.numpy()[:count], contacts.rigid_contact_shape1.numpy()[:count])),
+    )
+
+
 def _bottle_heel_hull():
     """Return the beveled bottle-heel hull of the bottling-plant products."""
     angles = np.arange(21) * (2.0 * np.pi / 21)
@@ -388,6 +453,7 @@ def _bottle_heel_hull():
     return newton.Mesh(vertices, [0, 1, 2], compute_inertia=False).compute_convex_hull()
 
 
+@requires("scipy")
 def test_refinement_triangle_hull_seam_support(test, device):
     """Retain near-face support for a beveled hull crossing a flat mesh seam."""
     builder = newton.ModelBuilder()
@@ -438,6 +504,7 @@ def test_refinement_triangle_hull_seam_support(test, device):
             test.assertTrue(np.all(normals[:, 2] > 0.9999))
 
 
+@requires("scipy")
 def test_refinement_triangle_hull_tilted_seam_support(test, device):
     """Support a tilted hull whose witnesses lie on coplanar seams of every triangle.
 
@@ -475,6 +542,7 @@ def test_refinement_triangle_hull_tilted_seam_support(test, device):
     test.assertTrue(np.all(np.abs(normals[:, 2]) > 0.9999))
 
 
+@requires("scipy")
 def test_refinement_triangle_hull_chamfer_seam(test, device):
     """Keep a heel straddling two chamfered belts on their top faces.
 
@@ -517,6 +585,7 @@ def test_refinement_triangle_hull_chamfer_seam(test, device):
             test.assertTrue(np.all(np.abs(normals[:, 2]) > 0.9999), f"chamfer normals {normals.round(3).tolist()}")
 
 
+@requires("scipy")
 def test_refinement_triangle_hull_rim_on_seam(test, device):
     """Keep the face normal where a heel's rim just crosses a coplanar seam.
 
@@ -550,6 +619,28 @@ def test_refinement_triangle_hull_rim_on_seam(test, device):
             test.assertGreater(count, 0)
             normals = contacts.rigid_contact_normal.numpy()[:count]
             test.assertGreater(float(np.min(normals[:, 2])), 0.9999, normals)
+
+
+@wp.kernel(enable_backward=False)
+def _sliver_seam_normal_kernel(on_seam: wp.array[int], face: wp.array[wp.vec3]):
+    geom = GenericShapeData()
+    geom.scale = wp.vec3(10.0, 0.0, 0.0)
+    geom.auxiliary = wp.vec3(10.0, 0.001, 0.0)
+    geom.smooth_edges = 1
+    seam, normal = triangle_seam_normal(
+        geom, wp.vec3(5.0, 0.0, 0.0), wp.normalize(wp.vec3(0.0, -1.0, 1.0)), wp.vec3(5.0, 0.0, 1.0)
+    )
+    on_seam[0] = int(seam)
+    face[0] = normal
+
+
+def test_refinement_triangle_sliver_seam_normal(test, device):
+    """Resolve the seam of a sliver triangle whose float32 Gram determinant cancels to zero."""
+    on_seam = wp.zeros(1, dtype=int, device=device)
+    face = wp.zeros(1, dtype=wp.vec3, device=device)
+    wp.launch(_sliver_seam_normal_kernel, dim=1, outputs=[on_seam, face], device=device)
+    test.assertEqual(int(on_seam.numpy()[0]), 1)
+    np.testing.assert_allclose(face.numpy()[0], [0.0, 0.0, 1.0], atol=1.0e-6)
 
 
 def test_refinement_triangle_capsule_sunk_across_seam(test, device):
@@ -995,17 +1086,165 @@ def test_refinement_box_hull_depth(test, device):
                 test.assertAlmostEqual(max(depths), depth, delta=1.0e-4)
 
 
+def _boundary_contacts(builder, device):
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    return contacts, int(contacts.rigid_contact_count.numpy()[0])
+
+
+def test_refinement_boundary_separated_box(test, device):
+    """Distinguish a tilted box clear of the deck from one crossing its subdivided edge."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.001, margin=0.0)
+    vertices = [(x, y, 0) for x in (0, 0.02, 1) for y in (-1, 1)]
+    deck = newton.Mesh(vertices, [0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3], compute_inertia=False)
+    builder.add_shape_mesh(-1, mesh=deck, cfg=cfg)
+    pose = wp.transform((-0.10, 0, 0.04), (0, 0.38268343, 0, 0.92387953))
+    body = builder.add_body(xform=pose)
+    builder.add_shape_box(body, hx=0.30, hy=0.05, hz=0.01, cfg=cfg)
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts, state = pipeline.contacts(), model.state()
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+    # The box cuts the deck at x=0.12, but its lowest corner overhangs x=0.
+    pose = wp.transform((0.12, 0.0, 0.001), wp.quat_rpy(0.0, -0.13, 0.0))
+    state.body_q.assign(wp.array([pose], dtype=wp.transform, device=device))
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    points = contacts.rigid_contact_point0.numpy()[:count]
+    test.assertTrue(np.all((points[:, 0] >= -1e-5) & (points[:, 0] <= 1.0 + 1e-5)))
+    np.testing.assert_allclose(points[:, 2], 0.0, atol=1e-5)
+    test.assertGreater(float(contacts.rigid_contact_normal.numpy()[:count, 2].min()), 0.99)
+    local = contacts.rigid_contact_point1.numpy()[:count]
+    np.testing.assert_allclose(local[:, 2], -0.01, atol=1e-5)
+    test.assertTrue(any(wp.transform_point(pose, wp.vec3(p))[2] < 0.0 for p in local))
+
+
+def test_refinement_boundary_seam_overlap(test, device):
+    """Keep finite support when the deepest vertex overhangs a two-triangle platform."""
+    # The platform corner lies 4.91 mm inside the tilted box. For the hull,
+    # the intersection instead lies entirely inside the platform.
+    for shape, center, pitch, yaw in (
+        ("box", (-1.03, -0.99, 0.02), 60.0, 285.0),
+        # Expanding this local contact to the far end would give a spurious 29 cm depth.
+        ("box", (-0.905, -0.902, 0.0013), 74.0, 298.0),
+        ("hull", (-0.956, -0.941, 0.003), 70.5, 289.5),
+        ("reversed_hull", (-0.956, -0.941, 0.003), 70.5, 289.5),
+        ("capsule", (-1.02, -1.02, 0.04), 39.0, 225.0),
+        # Rolling stabilization would move a contact 8.75 mm past the edge.
+        ("cone", (-0.87, -0.93, 0.02), 77.0, 324.0),
+        ("cone", (-1.01, -0.99, 0.08), 36.0, 163.0),
+        ("ellipsoid", (-0.94, -1.0, 0.01), 45.0, 254.0),
+        ("cylinder", (-0.99, -0.97, 0.02), 40.0, 190.0),
+    ):
+        with test.subTest(shape=shape, pitch=pitch):
+            builder = newton.ModelBuilder()
+            cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+            vertices = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+            platform = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+            builder.add_shape_mesh(-1, mesh=platform, cfg=cfg)
+            pose = wp.transform(center, wp.quat_rpy(0.0, float(np.radians(pitch)), float(np.radians(yaw))))
+            body = builder.add_body(xform=pose)
+            if shape == "box":
+                builder.add_shape_box(body, hx=0.30, hy=0.05, hz=0.01, cfg=cfg)
+            elif shape in ("hull", "reversed_hull"):
+                hull = newton.Mesh.create_box(0.30, 0.05, 0.01, compute_inertia=False)
+                if shape == "reversed_hull":
+                    hull.indices = hull.indices.reshape(-1, 3)[:, ::-1].copy().flatten()
+                builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+            elif shape == "capsule":
+                builder.add_shape_capsule(body, radius=0.025, half_height=0.18, cfg=cfg)
+            elif shape == "cone":
+                builder.add_shape_cone(body, radius=0.08, half_height=0.18, cfg=cfg)
+            elif shape == "ellipsoid":
+                builder.add_shape_ellipsoid(body, rx=0.08, ry=0.08, rz=0.18, cfg=cfg)
+            else:
+                builder.add_shape_cylinder(body, radius=0.08, half_height=0.18, cfg=cfg)
+            contacts, count = _boundary_contacts(builder, device)
+            test.assertGreater(count, 0)
+            points = contacts.rigid_contact_point0.numpy()[:count]
+            np.testing.assert_allclose(points[:, 2], 0.0, atol=1.0e-5)
+            test.assertLessEqual(float(np.max(np.abs(points[:, :2]))), 1.0 + 1.0e-5)
+            if shape in ("capsule", "cone", "ellipsoid"):
+                continue
+            test.assertGreater(float(contacts.rigid_contact_normal.numpy()[:count, 2].min()), 0.99)
+            local = contacts.rigid_contact_point1.numpy()[:count]
+            if shape == "cylinder":
+                surface = np.maximum(np.linalg.norm(local[:, :2], axis=1) - 0.08, np.abs(local[:, 2]) - 0.18)
+            else:
+                surface = np.max(np.abs(local) - [0.30, 0.05, 0.01], axis=1)
+            np.testing.assert_allclose(surface, 0.0, atol=1.0e-5)
+            test.assertTrue(all(wp.transform_point(pose, wp.vec3(p))[2] < 0.0 for p in local))
+            if shape != "cylinder":
+                # A vertical chord through the tilted box cannot exceed the
+                # distance between its two thin faces along the normal.
+                max_depth = 0.02 / np.cos(np.radians(pitch))
+                test.assertTrue(all(wp.transform_point(pose, wp.vec3(p))[2] >= -max_depth - 1.0e-5 for p in local))
+
+
+def test_refinement_boundary_sphere_corner(test, device):
+    """Reject a sphere clear of the square even when its bottom lies below the plane."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+    vertices = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+    mesh = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+    builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
+    # The center is 1 mm beyond the edge, giving 3 microns of radial clearance.
+    body = builder.add_body(xform=wp.transform((1.001, 0.998, 0.099998), wp.quat_identity()))
+    builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+    _, count = _boundary_contacts(builder, device)
+    test.assertEqual(count, 0)
+
+
+def test_refinement_boundary_cylinder_corner(test, device):
+    """Keep the mesh witness inside the square when a cylinder overlaps its corner."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0, margin=0)
+    vertices = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+    mesh = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+    builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
+    rotation = wp.quat_rpy(0.0, float(np.radians(82)), float(np.radians(140)))
+    body = builder.add_body(xform=wp.transform((-0.95, -0.92, 0.005), rotation))
+    builder.add_shape_cylinder(body, radius=0.08, half_height=0.18, cfg=cfg)
+    contacts, count = _boundary_contacts(builder, device)
+    test.assertGreater(count, 0)
+    test.assertLessEqual(np.abs(contacts.rigid_contact_point0.numpy()[:count, :2]).max(), 1.0 + 1e-5)
+
+
+def test_refinement_boundary_ellipsoid_cylinder(test, device):
+    """Require a unit normal after a deep ellipsoid-cylinder portal retry."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0, margin=0)
+    builder.add_shape_ellipsoid(-1, rx=0.137121558, ry=0.020760931, rz=0.018605815, cfg=cfg)
+    pose = wp.transform((0.049933568, 0.081350133, 0.070481054), (-0.712379754, 0.010555416, -0.600155711, 0.363616258))
+    builder.add_shape_cylinder(builder.add_body(xform=pose), radius=0.248540461, half_height=0.150299072, cfg=cfg)
+    contacts, count = _boundary_contacts(builder, device)
+    test.assertGreater(count, 0)
+    np.testing.assert_allclose(np.linalg.norm(contacts.rigid_contact_normal.numpy()[:count], axis=1), 1.0, atol=1e-5)
+
+
 class TestConvexRefinementRegressions(unittest.TestCase):
     pass
 
 
 for function in (
+    test_refinement_boundary_separated_box,
+    test_refinement_boundary_seam_overlap,
+    test_refinement_boundary_sphere_corner,
+    test_refinement_boundary_cylinder_corner,
+    test_refinement_boundary_ellipsoid_cylinder,
     test_refinement_signed_separation,
     test_refinement_source_topology,
     test_refinement_failed_query_separation,
     test_refinement_unconverged_query_separation,
     test_refinement_triangle_box_depth,
     test_refinement_triangle_box_seam,
+    test_refinement_sphere_on_scaled_mesh_crease,
     test_refinement_triangle_hull_seam_support,
     test_refinement_triangle_hull_tilted_seam_support,
     test_refinement_triangle_hull_chamfer_seam,
@@ -1013,6 +1252,9 @@ for function in (
     test_refinement_triangle_capsule_sunk_across_seam,
     test_refinement_triangle_board_across_strand_side,
     test_refinement_triangle_board_across_strand_side_quad,
+    test_refinement_triangle_sliver_seam_normal,
+    test_refinement_triangle_capsule_sunk_across_seam,
+    test_refinement_triangle_board_across_strand_side,
     test_refinement_triangle_box_tilted_rest,
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,

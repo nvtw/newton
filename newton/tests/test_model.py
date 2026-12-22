@@ -372,6 +372,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         joint = builder.add_joint_revolute(-1, body, axis=(0.0, 1.0, 0.0))
         builder.add_articulation([joint])
+        builder.add_rod_material()
         model = builder.finalize(device="cpu", requires_grad=True)
 
         conversions = {
@@ -438,9 +439,10 @@ class TestModelBuilderBvhConstructor(unittest.TestCase):
         builder.default_bvh_cfg.shape_constructor = "lbvh"
         builder.default_bvh_cfg.shape_flags = newton.ShapeFlags.VISIBLE | newton.ShapeFlags.COLLIDE_SHAPES
 
+        # A closed mesh needs no open-edge sweep, which would query the mocked Warp mesh.
         mesh = newton.Mesh(
-            vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
-            indices=np.array([0, 1, 2], dtype=np.int32),
+            vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+            indices=np.array([0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2], dtype=np.int32),
             compute_inertia=False,
         )
         gaussian = newton.Gaussian(positions=np.zeros((1, 3), dtype=np.float32))
@@ -1690,6 +1692,23 @@ class TestModelMesh(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(shared.shape_transform[shape]), separate.shape_transform[shape])
         self.assertIsNot(shared.shape_scale[0], shared.shape_scale[2])
 
+    @requires("scipy")
+    def test_mesh_approximation_convex_hull_failure_falls_back_to_bounding_box(self):
+        """Fall back to a bounding box when convex hull construction fails."""
+        builder = ModelBuilder()
+        box = newton.Mesh.create_box(
+            1.0, 1.0, 1.0, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+        )
+        shape = builder.add_shape_mesh(body=-1, mesh=box)
+        with (
+            mock.patch("newton._src.sim.builder.remesh_mesh", side_effect=RuntimeError("qhull failed")),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("ignore")
+            builder.approximate_meshes(method="convex_hull", shape_indices=[shape])
+        self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
+        self.assertIsNone(builder.shape_source[shape])
+
     def test_mesh_approximation_falls_back_to_bounding_box_without_scipy(self):
         """Bound the scaled vertices when both remeshing and the oriented fit lack a backend."""
         box = newton.Mesh.create_box(
@@ -2750,6 +2769,60 @@ class TestModelMesh(unittest.TestCase):
                         if b >= 0:
                             self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
 
+    def test_body_collision_filter_pair(self):
+        """Verify a body filter pair filters both bodies' shapes, including later ones, across copies and collapse."""
+
+        def robot():
+            b = ModelBuilder()
+            body_a = b.add_link()
+            b.add_shape_sphere(body_a, radius=0.1)  # shape 0
+            body_b = b.add_link()
+            b.add_body_collision_filter_pair(body_a, body_b)
+            b.add_shape_sphere(body_b, radius=0.1)  # shape 1
+            opt_out = ModelBuilder.ShapeConfig(collision_filter_parent=False)
+            b.add_shape_box(body_b, hx=0.1, hy=0.1, hz=0.1, cfg=opt_out)  # shape 2
+            b.add_shape_sphere(b.add_link(), radius=0.1)  # shape 3 on body C
+            return b
+
+        single = robot()
+        single.add_shape_sphere(0, radius=0.1)
+        self.assertEqual(set(single.shape_collision_filter_pairs), {(0, 1), (1, 4)})
+
+        for method in ("add_builder", "add_world", "replicate"):
+            with self.subTest(method=method):
+                scene = ModelBuilder()
+                if method == "replicate":
+                    scene.replicate(robot(), 2)
+                else:
+                    for _ in range(2):
+                        getattr(scene, method)(robot())
+                scene.add_shape_sphere(3, radius=0.1)
+                self.assertEqual(set(scene.shape_collision_filter_pairs), {(0, 1), (4, 5), (5, 8)})
+
+        with self.subTest(collapse="C into B"):
+            builder = robot()
+            joints = [
+                builder.add_joint_free(0),
+                builder.add_joint_revolute(0, 1, collision_filter_parent=False),
+                builder.add_joint_fixed(1, 2),
+            ]
+            builder.add_articulation(joints)
+            builder.collapse_fixed_joints()
+            builder.add_shape_sphere(0, radius=0.1)
+            self.assertEqual(set(builder.shape_collision_filter_pairs), {(0, 1), (1, 3), (0, 3), (1, 4), (3, 4)})
+
+        with self.subTest(collapse="A into world"):
+            builder = robot()
+            builder.add_articulation([builder.add_joint_fixed(-1, 0), builder.add_joint_free(1)])
+            builder.add_articulation([builder.add_joint_free(2)])
+            builder.collapse_fixed_joints()
+            builder.add_shape_sphere(0, radius=0.1)
+            self.assertEqual(set(builder.shape_collision_filter_pairs), {(0, 1)})
+
+        for body_a, body_b in ((0, 0), (0, 3), (-1, 0)):
+            with self.subTest(invalid=(body_a, body_b)), self.assertRaises(ValueError):
+                robot().add_body_collision_filter_pair(body_a, body_b)
+
     def test_validate_structure_invalid_shape_body(self):
         """Test that _validate_structure catches invalid shape_body references."""
         builder = ModelBuilder()
@@ -2767,6 +2840,29 @@ class TestModelMesh(unittest.TestCase):
         self.assertIn("shape_body", error_msg)
         self.assertIn("test_shape", error_msg)
         self.assertIn("999", error_msg)
+
+    def test_validate_structure_invalid_shape_material_id(self):
+        """Reject shape_material_id entries that are neither -1 nor an ID returned by add_material()."""
+        for material_count in (0, 1):
+            for material_id in (material_count, -2):
+                with self.subTest(material_count=material_count, material_id=material_id):
+                    builder = ModelBuilder()
+                    for i in range(material_count):
+                        builder.add_material(f"material_{i}")
+                    builder.add_shape_sphere(body=-1, radius=0.1, label="test_shape")
+                    builder.shape_material_id[0] = material_id
+
+                    with self.assertRaisesRegex(
+                        ValueError, rf"shape_material_id: shape 0 \('test_shape'\) references material {material_id}"
+                    ):
+                        builder.finalize(device="cpu")
+
+        builder = ModelBuilder()
+        material = builder.add_material("material_0")
+        builder.add_shape_sphere(body=-1, radius=0.1)
+        builder.add_shape_sphere(body=-1, radius=0.1)
+        builder.shape_material_id[:] = [material, -1]
+        np.testing.assert_array_equal(builder.finalize(device="cpu").shape_material_id.numpy(), [material, -1])
 
     def test_validate_structure_rejects_invalid_particle_topology(self):
         """Reject out-of-range particle references in every topology array."""
@@ -3730,7 +3826,6 @@ class TestModelJoints(unittest.TestCase):
         self.assertEqual(builder.shape_count, 0)
         self.assertEqual(builder.joint_count, 5)
         self.assertEqual(builder.articulation_count, 3)
-        self.assertEqual(builder._equality_constraint_count, 0)
         self.assertEqual(builder.joint_dof_count, 10)
         self.assertEqual(builder.joint_coord_count, 11)
         self.assertEqual(builder.joint_constraint_count, 20)

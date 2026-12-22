@@ -3585,18 +3585,19 @@ class ViewerBase(ABC):
                 np.fromiter(map(id, shape_geo_src), dtype=np.uint64, count=shape_count), return_inverse=True
             )
             sdf = shape_sdf_index[shapes] >= 0 if shape_sdf_index is not None else np.zeros(len(shapes), bool)
-            # Mesh geometry depends on scale only through the mirroring sign.
-            mesh = np.isin(shape_geo_type[shapes], (int(newton.GeoType.MESH), int(newton.GeoType.CONVEX_MESH)))
-            render_scale = shape_geo_scale[shapes].astype(np.float64)
-            mirrored = np.prod(render_scale[mesh], axis=1) < 0.0
-            render_scale[mesh] = 0.0
-            render_scale[mesh, 0] = mirrored
+            geo_types = shape_geo_type[shapes]
+            mesh = (geo_types == int(newton.GeoType.MESH)) | (geo_types == int(newton.GeoType.CONVEX_MESH))
+            render_scales = shape_geo_scale[shapes].astype(np.float64)
+            # Mesh geometry is shared across instance scales of the same handedness.
+            mirrored = np.prod(render_scales[mesh], axis=1) < 0.0
+            render_scales[mesh] = 1.0
+            render_scales[mesh, 0] = np.where(mirrored, -1.0, 1.0)
             key = (
                 np.column_stack(
                     (
                         source_index[shapes],
-                        shape_geo_type[shapes],
-                        render_scale,
+                        geo_types,
+                        render_scales,
                         shape_geo_thickness[shapes],
                         shape_geo_is_solid[shapes],
                         shape_flags[shapes],
