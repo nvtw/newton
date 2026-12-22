@@ -308,8 +308,11 @@ def humanoid_reset_done_kernel(
     joint_qd: wp.array[wp.float32],
     episode_steps: wp.array[wp.int32],
     current_actions: wp.array2d[wp.float32],
+    reset_mask: wp.array[wp.bool],
 ):
     world, col = wp.tid()
+    if col == wp.int32(0):
+        reset_mask[world] = dones[world] > wp.float32(0.5)
     if dones[world] <= wp.float32(0.5):
         return
     if col < coord_stride:
@@ -454,6 +457,8 @@ class EnvHumanoidPhoenX:
         self.obs = wp.zeros((self.world_count, self.obs_dim), dtype=wp.float32, device=self.device)
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
+        self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
+        self._reset_articulation_mask = self._reset_world_mask[: self.world_count]
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -539,6 +544,7 @@ class EnvHumanoidPhoenX:
         wp.copy(self.state_0.joint_qd, self.model.joint_qd)
         self.control.joint_f.zero_()
         self.current_actions.zero_()
+        self.collision_pipeline.reset_contact_matching()
         self.episode_steps.zero_()
         self.dones.zero_()
         self.successes.zero_()
@@ -557,10 +563,19 @@ class EnvHumanoidPhoenX:
                 self.coord_stride,
                 self.dof_stride,
             ],
-            outputs=[self.state_0.joint_q, self.state_0.joint_qd, self.episode_steps, self.current_actions],
+            outputs=[
+                self.state_0.joint_q,
+                self.state_0.joint_qd,
+                self.episode_steps,
+                self.current_actions,
+                self._reset_world_mask,
+            ],
             device=self.device,
         )
-        newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
+        self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
+        newton.eval_fk(
+            self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0, mask=self._reset_articulation_mask
+        )
 
     def step(self, actions: wp.array) -> tuple[wp.array, wp.array, wp.array]:
         wp.launch(

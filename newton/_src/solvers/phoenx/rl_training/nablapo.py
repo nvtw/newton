@@ -49,7 +49,32 @@ class ConfigNablaPO:
 @wp.kernel(enable_backward=False)
 def _scale(obs: wp.array2d[float], scale: wp.array[float], out: wp.array2d[float]):
     i, j = wp.tid()
-    out[i, j] = obs[i, j] * scale[j]
+    value = obs[i, j] * scale[j]
+    out[i, j] = value if wp.isfinite(value) else 0.0
+
+
+@wp.kernel(enable_backward=False)
+def _store_observation(obs: wp.array2d[float], scale: wp.array[float], out: wp.array2d[float], invalid: wp.array[int]):
+    i, j = wp.tid()
+    value = obs[i, j] * scale[j]
+    if not wp.isfinite(value):
+        wp.atomic_max(invalid, i, 1)
+        value = 0.0
+    out[i, j] = value
+
+
+@wp.kernel(enable_backward=False)
+def _validate_transitions(
+    invalid: wp.array[int], batch: int, rewards: wp.array[float], dones: wp.array[float], valid: wp.array[bool]
+):
+    i = wp.tid()
+    # Each interior observation belongs to two transitions. Cut both sides
+    # before computing returns, differentiating the window or fitting networks.
+    ok = invalid[i] == 0 and invalid[i + batch] == 0 and wp.isfinite(rewards[i]) and wp.isfinite(dones[i])
+    valid[i] = ok
+    if not ok:
+        rewards[i] = 0.0
+        dones[i] = 1.0
 
 
 @wp.kernel(enable_backward=False)
@@ -100,10 +125,12 @@ def _returns(
 
 
 @wp.kernel(enable_backward=False)
-def _model_seed(costate: wp.array2d[float], done: wp.array[float], discount: float, seed: wp.array2d[float]):
+def _model_seed(
+    costate: wp.array2d[float], done: wp.array[float], valid: wp.array[bool], discount: float, seed: wp.array2d[float]
+):
     i, j = wp.tid()
     if j == costate.shape[1]:
-        seed[i, j] = discount
+        seed[i, j] = discount if valid[i] else 0.0
     else:
         seed[i, j] = (1.0 - done[i]) * costate[i, j]
 
@@ -186,12 +213,16 @@ def _minibatch(
     offset: int,
     x: wp.array2d[float],
     y: wp.array2d[float],
+    valid: wp.array[bool],
+    batch_valid: wp.array[bool],
     bx: wp.array2d[float],
     by: wp.array2d[float],
 ):
     i, j = wp.tid()
     rng = wp.rand_init(seed[0] + offset, i)
     row = wp.randi(rng, 0, y.shape[0])
+    if j == 0:
+        batch_valid[i] = valid[row]
     if j < bx.shape[1]:
         bx[i, j] = x[row, j]
     if j < by.shape[1]:
@@ -199,8 +230,11 @@ def _minibatch(
 
 
 @wp.kernel(enable_backward=False)
-def _loss_grad(pred: wp.array2d[float], target: wp.array2d[float], grad: wp.array2d[float]):
+def _loss_grad(pred: wp.array2d[float], target: wp.array2d[float], valid: wp.array[bool], grad: wp.array2d[float]):
     i, j = wp.tid()
+    if not valid[i]:
+        grad[i, j] = 0.0
+        return
     grad[i, j] = 2.0 * (pred[i, j] - target[i, j]) / float(target.shape[0] * target.shape[1])
 
 
@@ -270,6 +304,9 @@ class TrainerNablaPO:
         self.scale = wp.array(c.observation_scale or (1.0,) * d, dtype=wp.float32, device=self.device)
         self.policy_obs = alloc(b, d)
         self.obs = alloc(n + b, d)
+        self.invalid_obs = alloc(n + b, dtype=wp.int32)
+        self.valid = wp.ones(n, dtype=wp.bool, device=self.device)
+        self.batch_valid = alloc(n // c.steps, dtype=wp.bool)
         self.actions = alloc(n, a)
         self.rewards = alloc(n)
         self.dones = alloc(n)
@@ -309,10 +346,12 @@ class TrainerNablaPO:
                 self.config.horizon + k,
                 x,
                 y,
+                self.valid,
+                self.batch_valid,
                 bx,
                 by,
             )
-            self._launch(_loss_grad, by.shape, net.forward_manual(bx), by, grad)
+            self._launch(_loss_grad, by.shape, net.forward_manual(bx), by, self.batch_valid, grad)
             net.backward_manual(grad)
             optimizer.step()
 
@@ -330,7 +369,13 @@ class TrainerNablaPO:
         for t in reversed(range(c.horizon)):
             rows = slice(t * b, (t + 1) * b)
             self._launch(
-                _model_seed, self.model_seed.shape, self.costate, self.dones[rows], c.gamma**t, self.model_seed
+                _model_seed,
+                self.model_seed.shape,
+                self.costate,
+                self.dones[rows],
+                self.valid[rows],
+                c.gamma**t,
+                self.model_seed,
             )
             if self.adjoint is not None:
                 self.adjoint.backward(
@@ -373,7 +418,8 @@ class TrainerNablaPO:
     def _collect(self):
         env, c = self.env, self.config
         b = env.world_count
-        self._launch(_scale, env.obs.shape, env.obs, self.scale, self.obs)
+        self.invalid_obs.zero_()
+        self._launch(_store_observation, env.obs.shape, env.obs, self.scale, self.obs, self.invalid_obs)
         for t in range(c.horizon):
             rows = slice(t * b, (t + 1) * b)
             action = self.actions[rows]
@@ -382,9 +428,13 @@ class TrainerNablaPO:
                 obs, rewards, dones = env.step(action)
             else:
                 obs, rewards, dones = env.step(action, recorder=self.adjoint, window_step=t)
-            self._launch(_scale, obs.shape, obs, self.scale, self.obs[(t + 1) * b : (t + 2) * b])
+            next_rows = slice((t + 1) * b, (t + 2) * b)
+            self._launch(
+                _store_observation, obs.shape, obs, self.scale, self.obs[next_rows], self.invalid_obs[next_rows]
+            )
             wp.copy(self.rewards[rows], rewards)
             wp.copy(self.dones[rows], dones)
+        self._launch(_validate_transitions, self.valid.size, self.invalid_obs, b, self.rewards, self.dones, self.valid)
 
     def _fit_model(self):
         if self.model is not None:

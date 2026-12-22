@@ -340,7 +340,7 @@ def anymal_observe_reward_kernel(
         value = joint_qd[qd_base + wp.int32(6) + model_joint]
     else:
         value = current_actions[world, col - wp.int32(37)]
-    obs[world, col] = value
+    obs[world, col] = value if wp.isfinite(value) else 0.0
 
     if col == 0:
         yaw_err = ang_b[2] - command[world, 2]
@@ -361,6 +361,12 @@ def anymal_observe_reward_kernel(
         hip_abduction_penalty = wp.float32(0.0)
         joint_position_cost = wp.float32(0.0)
         power_proxy = wp.float32(0.0)
+        valid = (
+            wp.isfinite(target_delta_w)
+            and wp.isfinite(joint_q[q_base + 2])
+            and wp.isfinite(lin_b)
+            and wp.isfinite(ang_b)
+        )
         for j in range(ACTION_DIM_ANYMAL):
             action_rate_cost = action_rate_cost + action_rate_penalty(
                 current_actions[world, j], previous_actions[world, j]
@@ -370,6 +376,7 @@ def anymal_observe_reward_kernel(
             qd_idx = qd_base + wp.int32(6) + model_joint
             q = joint_q[q_idx]
             qd = joint_qd[qd_idx]
+            valid = valid and wp.isfinite(q) and wp.isfinite(qd)
             joint_speed_penalty = joint_speed_penalty + square(qd)
             joint_position_cost = joint_position_cost + joint_position_penalty(q, default_joint_pos[model_joint])
             if j < 4:
@@ -383,7 +390,8 @@ def anymal_observe_reward_kernel(
         target_dist_sq = vec2_length_sq(target_delta_w[0], target_delta_w[1])
         target_dist = wp.sqrt(target_dist_sq)
         target_progress = progress_delta(previous_target_distance[world], target_dist)
-        previous_target_distance[world] = target_dist
+        if wp.isfinite(target_dist):
+            previous_target_distance[world] = target_dist
         success = radius_success_2d(target_delta_w[0], target_delta_w[1], target_radius)
         fall = fall_indicator(joint_q[q_base + wp.int32(2)], min_base_height, upright, min_upright_cos)
 
@@ -417,6 +425,12 @@ def anymal_observe_reward_kernel(
             reward = sparse_reward
         else:
             success_metric = vel_reward * yaw_reward * height_reward * upright * speed_quality
+        if not valid or not wp.isfinite(reward) or not wp.isfinite(success_metric):
+            rewards[world] = fall_reward_scale
+            dones[world] = wp.float32(1.0)
+            successes[world] = wp.float32(0.0)
+            forward_velocities[world] = wp.float32(0.0)
+            return
         rewards[world] = reward
         successes[world] = success_metric
         forward_velocities[world] = lin_b[0]
@@ -633,6 +647,7 @@ class EnvAnymalPhoenX:
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
+        self._reset_articulation_mask = self._reset_world_mask[: self.world_count]
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.forward_velocities = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -886,7 +901,9 @@ class EnvAnymalPhoenX:
         )
         self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
         clear_reduced_drive_history(self.solver, self.dones)
-        newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
+        newton.eval_fk(
+            self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0, mask=self._reset_articulation_mask
+        )
 
     def step(self, actions: wp.array, *, recorder=None, window_step: int = 0) -> tuple[wp.array, wp.array, wp.array]:
         """Apply actions, advance PhoenX, and return ``(obs, rewards, dones)``."""

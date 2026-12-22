@@ -18,6 +18,7 @@ def mark_two_body_contact(
     body_stride: wp.int32,
     body0: wp.int32,
     body1: wp.int32,
+    episode_steps: wp.array[wp.int32],
     contacts: wp.array2d[wp.float32],
 ):
     if shape_id < wp.int32(0):
@@ -29,6 +30,9 @@ def mark_two_body_contact(
     if world < wp.int32(0):
         world = body / body_stride
     if world < wp.int32(0) or world >= contacts.shape[0]:
+        return
+    # At step zero the solver still holds impulses from the preceding episode.
+    if episode_steps[world] == 0:
         return
     local_body = body - world * body_stride
     if local_body == body0:
@@ -49,6 +53,7 @@ def scan_two_body_contacts_kernel(
     body0: wp.int32,
     body1: wp.int32,
     normal_impulse_threshold: wp.float32,
+    episode_steps: wp.array[wp.int32],
     contacts: wp.array2d[wp.float32],
 ):
     contact = wp.tid()
@@ -57,5 +62,9 @@ def scan_two_body_contacts_kernel(
         return
     if wp.max(cc_get_normal_lambda(contact_container, contact), wp.float32(0.0)) <= normal_impulse_threshold:
         return
-    mark_two_body_contact(rigid_contact_shape0[contact], shape_body, shape_world, body_stride, body0, body1, contacts)
-    mark_two_body_contact(rigid_contact_shape1[contact], shape_body, shape_world, body_stride, body0, body1, contacts)
+    mark_two_body_contact(
+        rigid_contact_shape0[contact], shape_body, shape_world, body_stride, body0, body1, episode_steps, contacts
+    )
+    mark_two_body_contact(
+        rigid_contact_shape1[contact], shape_body, shape_world, body_stride, body0, body1, episode_steps, contacts
+    )

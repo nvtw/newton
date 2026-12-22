@@ -557,6 +557,7 @@ class EnvAntPhoenX:
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
+        self._reset_articulation_mask = self._reset_world_mask[: self.world_count]
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.forward_velocities = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -731,7 +732,9 @@ class EnvAntPhoenX:
             device=self.device,
         )
         self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
-        newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
+        newton.eval_fk(
+            self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0, mask=self._reset_articulation_mask
+        )
 
     def step(
         self, actions: wp.array2d[wp.float32], *, recorder=None, window_step: int = 0

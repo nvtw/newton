@@ -61,11 +61,19 @@ def dr_legs_apply_actions_kernel(
     actuated_joint_target: wp.array[wp.int32],
     action_scale: wp.float32,
     joint_target_stride: wp.int32,
+    previous_actions: wp.array2d[wp.float32],
+    previous_previous_actions: wp.array2d[wp.float32],
     current_actions: wp.array2d[wp.float32],
     joint_target_q: wp.array[wp.float32],
+    episode_steps: wp.array[wp.int32],
 ):
     world, action = wp.tid()
+    if action == wp.int32(0):
+        episode_steps[world] = episode_steps[world] + wp.int32(1)
     value = _clip_dr_legs(actions[world, action], wp.float32(-1.0), wp.float32(1.0))
+    # Shift once per action so repeated observations expose the same history.
+    previous_previous_actions[world, action] = previous_actions[world, action]
+    previous_actions[world, action] = current_actions[world, action]
     current_actions[world, action] = value
     joint_target_q[world * joint_target_stride + actuated_joint_target[action]] = action_scale * value
 
@@ -181,6 +189,8 @@ def dr_legs_observe_reward_kernel(
     elif task == TASK_DR_LEGS_WALK and col < obs_dim:
         action = col - wp.int32(50)
         value = wp.float32(0.2) * joint_qd[world * joint_qd_stride + actuated_joint_qd[action]]
+    if not wp.isfinite(value):
+        value = wp.float32(0.0)
     obs[world, col] = _clip_dr_legs(value, wp.float32(-100.0), wp.float32(100.0))
 
     if col == wp.int32(0):
@@ -300,8 +310,20 @@ def dr_legs_observe_reward_kernel(
             )
             success = linear_tracking * yaw_tracking * _clip_dr_legs(upright, wp.float32(0.0), wp.float32(1.0))
 
+        if (
+            not wp.isfinite(position)
+            or not wp.isfinite(linear_body)
+            or not wp.isfinite(angular_body)
+            or not wp.isfinite(reward)
+            or not wp.isfinite(success)
+        ):
+            rewards[world] = wp.float32(0.0)
+            dones[world] = wp.float32(1.0)
+            successes[world] = wp.float32(0.0)
+            forward_velocities[world] = wp.float32(0.0)
+            return
         done = wp.float32(0.0)
-        if position[2] < min_base_height or upright < min_upright_cos or not wp.isfinite(reward):
+        if position[2] < min_base_height or upright < min_upright_cos:
             done = wp.float32(1.0)
         if max_episode_steps > wp.int32(0) and episode_steps[world] >= max_episode_steps:
             done = wp.float32(1.0)
@@ -309,20 +331,6 @@ def dr_legs_observe_reward_kernel(
         dones[world] = done
         successes[world] = success
         forward_velocities[world] = linear_body[0]
-
-
-@wp.kernel(enable_backward=False)
-def dr_legs_finish_step_kernel(
-    current_actions: wp.array2d[wp.float32],
-    previous_actions: wp.array2d[wp.float32],
-    previous_previous_actions: wp.array2d[wp.float32],
-    episode_steps: wp.array[wp.int32],
-):
-    world, action = wp.tid()
-    previous_previous_actions[world, action] = previous_actions[world, action]
-    previous_actions[world, action] = current_actions[world, action]
-    if action == wp.int32(0):
-        episode_steps[world] = episode_steps[world] + wp.int32(1)
 
 
 @wp.kernel(enable_backward=False)
@@ -343,8 +351,11 @@ def dr_legs_reset_done_kernel(
     previous_actions: wp.array2d[wp.float32],
     previous_previous_actions: wp.array2d[wp.float32],
     current_actions: wp.array2d[wp.float32],
+    reset_mask: wp.array[wp.bool],
 ):
     world, col = wp.tid()
+    if col == wp.int32(0):
+        reset_mask[world] = dones[world] > wp.float32(0.5)
     if dones[world] <= wp.float32(0.5):
         return
     if col < body_stride:
@@ -514,6 +525,7 @@ class EnvDrLegsPhoenX:
         self.obs = wp.zeros((self.world_count, self.obs_dim), dtype=wp.float32, device=self.device)
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
+        self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.forward_velocities = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -636,6 +648,7 @@ class EnvDrLegsPhoenX:
                     self._left_foot_body_local,
                     self._right_foot_body_local,
                     float(self.config.foot_contact_normal_impulse_threshold),
+                    self.episode_steps,
                 ],
                 outputs=[self.foot_contacts],
                 device=self.device,
@@ -686,6 +699,7 @@ class EnvDrLegsPhoenX:
         self.previous_actions.zero_()
         self.previous_previous_actions.zero_()
         self.foot_contacts.zero_()
+        self.collision_pipeline.reset_contact_matching()
         self.episode_steps.zero_()
         self.dones.zero_()
         self.successes.zero_()
@@ -721,9 +735,11 @@ class EnvDrLegsPhoenX:
                 self.previous_actions,
                 self.previous_previous_actions,
                 self.current_actions,
+                self._reset_world_mask,
             ],
             device=self.device,
         )
+        self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
 
     def step(self, actions: wp.array) -> tuple[wp.array, wp.array, wp.array]:
         wp.launch(
@@ -735,7 +751,13 @@ class EnvDrLegsPhoenX:
                 float(self.config.action_scale),
                 self.joint_target_stride,
             ],
-            outputs=[self.current_actions, self.control.joint_target_q],
+            outputs=[
+                self.previous_actions,
+                self.previous_previous_actions,
+                self.current_actions,
+                self.control.joint_target_q,
+                self.episode_steps,
+            ],
             device=self.device,
         )
         sub_dt = float(self.config.frame_dt) / float(self.config.sim_substeps)
@@ -778,13 +800,6 @@ class EnvDrLegsPhoenX:
         wp.copy(self.step_dones, self.dones)
         wp.copy(self.step_successes, self.successes)
         wp.copy(self.step_forward_velocities, self.forward_velocities)
-        wp.launch(
-            dr_legs_finish_step_kernel,
-            dim=(self.world_count, self.action_dim),
-            inputs=[self.current_actions],
-            outputs=[self.previous_actions, self.previous_previous_actions, self.episode_steps],
-            device=self.device,
-        )
         if self.config.auto_reset:
             self.reset_done()
             self.observe()

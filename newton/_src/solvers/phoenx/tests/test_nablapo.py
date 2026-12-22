@@ -260,6 +260,104 @@ class TestNablaPO(unittest.TestCase):
                     else:
                         np.testing.assert_allclose(buf.numpy(), ref, atol=2e-6, rtol=1e-5, equal_nan=False)
 
+    def test_invalid_transition(self):
+        """Exclude corrupt observations and rewards from both adjacent transitions."""
+        tr = _trainer()
+        obs = tr.env.obs.numpy()
+        obs[0, 0] = np.nan
+        obs[1, 1] = np.inf
+        tr.env.obs.assign(obs)
+        tr.step()
+        for buf in (tr.obs, tr.actions, tr.rewards, tr.targets, tr.value_targets):
+            self.assertTrue(np.isfinite(buf.numpy()).all())
+        np.testing.assert_array_equal(tr.valid.numpy()[:3], [0, 0, 1])
+        np.testing.assert_array_equal(tr.dones.numpy()[:3], [1, 1, 0])
+        np.testing.assert_array_equal(tr.grad.numpy()[:2], 0)
+
+    def test_invalid_window_boundaries(self):
+        """Cut both transitions around a bad observation and isolate bad scalar outputs."""
+        tr = _trainer()
+        b = tr.env.world_count
+        tr.invalid_obs.zero_()
+        tr.invalid_obs[b : b + 1].fill_(1)
+        tr.rewards.fill_(2.0)
+        tr.rewards[1:2].fill_(float("inf"))
+        tr.dones.zero_()
+        tr.dones[2:3].fill_(float("nan"))
+        tr._launch(po._validate_transitions, tr.valid.size, tr.invalid_obs, b, tr.rewards, tr.dones, tr.valid)
+        valid = np.ones(tr.valid.size, dtype=bool)
+        valid[[0, 1, 2, b]] = False
+        np.testing.assert_array_equal(tr.valid.numpy(), valid)
+        np.testing.assert_array_equal(tr.rewards.numpy(), 2 * valid)
+        np.testing.assert_array_equal(tr.dones.numpy(), ~valid)
+
+        # With all rows excluded, even nonzero targets must produce zero parameter gradients.
+        tr.valid.zero_()
+        tr.obs.fill_(1.0)
+        tr.value_targets.fill_(3.0)
+        before = [p.numpy().copy() for p in tr.critic.parameters()]
+        tr._fit(tr.critic, tr.obs, tr.value_targets)
+        for param, initial in zip(tr.critic.parameters(), before, strict=True):
+            np.testing.assert_array_equal(param.numpy(), initial)
+
+    def test_invalid_robot_observation(self):
+        """Terminate a single invalid robot with finite outputs."""
+        device = require_cuda_graph_capture()
+        for name in ("Anymal", "H1", "DrLegs"):
+            with self.subTest(name=name):
+                config = getattr(rl, f"ConfigEnv{name}PhoenX")(world_count=2)
+                env = getattr(rl, f"Env{name}PhoenX")(config, device=device)
+                velocity = env.state_0.joint_qd.numpy()
+                velocity[6] = np.nan
+                env.state_0.joint_qd.assign(velocity)
+                env.observe()
+                np.testing.assert_array_equal(env.dones.numpy(), [1, 0])
+                for buf in (env.obs, env.rewards, env.successes, env.forward_velocities):
+                    self.assertTrue(np.isfinite(buf.numpy()).all())
+                np.testing.assert_array_equal(env.successes.numpy()[0], 0)
+
+    def test_invalid_world_replay(self):
+        """Keep a failed simulation from corrupting shared networks across replays."""
+        device = require_cuda_graph_capture()
+        for implicit in (True, False):
+            with self.subTest(implicit=implicit):
+                env = _robot("anymal", device)
+                tr = po.TrainerNablaPO(env, config=po.ConfigNablaPO(horizon=4, steps=2, hidden=32, implicit=implicit))
+                graph = tr.capture()
+                before = tr.actor.weights[0].numpy().copy()
+                velocity = env.state_0.joint_qd.numpy()
+                velocity[6] = np.nan
+                env.state_0.joint_qd.assign(velocity)
+                for replay in range(2):
+                    wp.capture_launch(graph)
+                    if replay == 0:
+                        np.testing.assert_array_equal(tr.dones.numpy()[:2], [1, 0])
+                    for buf in (env.state_0.joint_qd, tr.obs, tr.actions, tr.rewards, tr.targets, tr.value_targets):
+                        self.assertTrue(np.isfinite(buf.numpy()).all())
+                    for net, (optimizer, *_) in tr.batches.items():
+                        for param in (*net.parameters(), *optimizer.m, *optimizer.v):
+                            self.assertTrue(np.isfinite(param.numpy()).all())
+                self.assertFalse(np.array_equal(before, tr.actor.weights[0].numpy()))
+
+    def test_live_body_state(self):
+        """Preserve live maximal velocities during empty and partial resets."""
+        device = require_cuda_graph_capture()
+        for name in ("Ant", "Anymal", "Humanoid", "H1"):
+            with self.subTest(name=name):
+                config = getattr(rl, f"ConfigEnv{name}PhoenX")(world_count=2, joint_mode="maximal_direct")
+                env = getattr(rl, f"Env{name}PhoenX")(config, device=device)
+                env.reset_done()
+                with wp.ScopedCapture(device=device) as capture:
+                    env.reset_done()
+                env.state_0.body_qd.fill_(wp.spatial_vector(0.375))
+                for flag in (0, 1):
+                    env.dones.assign(np.asarray([flag, 0], dtype=np.float32))
+                    wp.capture_launch(capture.graph)
+                    velocity = env.state_0.body_qd.numpy().reshape(2, -1)
+                    np.testing.assert_array_equal(velocity[flag:], 0.375)
+                    if flag:
+                        self.assertFalse(np.all(velocity[0] == 0.375))
+
     def test_selective_reset(self):
         device = require_cuda_graph_capture()
         for robot in ("g1", "anymal", "ant", "g1_drive"):

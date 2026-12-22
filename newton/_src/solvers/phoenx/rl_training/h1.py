@@ -14,6 +14,7 @@ import newton.utils
 
 from .command_observation import advance_command_seed_kernel, sample_done_velocity_commands_kernel
 from .contact_observation import scan_two_body_contacts_kernel
+from .env import clear_reduced_drive_history
 from .flash_sac import ConfigFlashSAC
 from .reward_functions import gaussian_reward, projected_gravity_flat_penalty, tracking_reward_2d
 
@@ -133,8 +134,11 @@ def h1_apply_actions_kernel(
     coord_stride: wp.int32,
     current_actions: wp.array2d[wp.float32],
     joint_target_q: wp.array[wp.float32],
+    episode_steps: wp.array[wp.int32],
 ):
     world, action = wp.tid()
+    if action == wp.int32(0):
+        episode_steps[world] = episode_steps[world] + wp.int32(1)
     value = _clip_h1(actions[world, action], wp.float32(-1.0), wp.float32(1.0))
     current_actions[world, action] = value
     target = default_joint_pos[action] + action_scale * value
@@ -233,6 +237,8 @@ def h1_observe_reward_kernel(
         value = joint_qd[qd_base + wp.int32(6) + j]
     else:
         value = current_actions[world, col - wp.int32(12 + 2 * ACTION_DIM_H1)]
+    if not wp.isfinite(value):
+        value = wp.float32(0.0)
     obs[world, col] = _clip_h1(value, wp.float32(-100.0), wp.float32(100.0))
 
     if col == wp.int32(0):
@@ -242,6 +248,8 @@ def h1_observe_reward_kernel(
         arm_deviation = wp.float32(0.0)
         torso_deviation = wp.float32(0.0)
         inv_dt = wp.float32(1.0) / wp.max(frame_dt, wp.float32(1.0e-6))
+        position = wp.vec3(joint_q[q_base], joint_q[q_base + 1], joint_q[q_base + 2])
+        valid = wp.isfinite(position) and wp.isfinite(linear_body) and wp.isfinite(angular_body)
         for j in range(ACTION_DIM_H1):
             action_delta = current_actions[world, j] - previous_actions[world, j]
             action_rate_cost = action_rate_cost + action_delta * action_delta
@@ -249,6 +257,7 @@ def h1_observe_reward_kernel(
             qdd = (qd - previous_joint_velocity[world, j]) * inv_dt
             joint_acc_cost = joint_acc_cost + qdd * qdd
             q_delta = joint_q[q_base + wp.int32(7) + j] - default_joint_pos[j]
+            valid = valid and wp.isfinite(q_delta) and wp.isfinite(qd)
             if j == 0 or j == 1 or j == 5 or j == 6:
                 hip_deviation = hip_deviation + wp.abs(q_delta)
             if j >= 11:
@@ -326,8 +335,14 @@ def h1_observe_reward_kernel(
             + feet_slide_weight * feet_slide
             + ankle_limit_weight * ankle_limit_cost
         )
+        if not valid or not wp.isfinite(reward):
+            rewards[world] = termination_weight
+            dones[world] = wp.float32(1.0)
+            successes[world] = wp.float32(0.0)
+            forward_velocities[world] = wp.float32(0.0)
+            return
         done = wp.float32(0.0)
-        if fall or not wp.isfinite(reward):
+        if fall:
             reward = reward + termination_weight
             done = wp.float32(1.0)
         if max_episode_steps > wp.int32(0) and episode_steps[world] >= max_episode_steps:
@@ -345,13 +360,10 @@ def h1_finish_step_kernel(
     current_actions: wp.array2d[wp.float32],
     previous_actions: wp.array2d[wp.float32],
     previous_joint_velocity: wp.array2d[wp.float32],
-    episode_steps: wp.array[wp.int32],
 ):
     world, action = wp.tid()
     previous_actions[world, action] = current_actions[world, action]
     previous_joint_velocity[world, action] = joint_qd[world * dof_stride + wp.int32(6) + action]
-    if action == wp.int32(0):
-        episode_steps[world] = episode_steps[world] + wp.int32(1)
 
 
 @wp.kernel(enable_backward=False)
@@ -370,8 +382,11 @@ def h1_reset_done_kernel(
     foot_air_time: wp.array2d[wp.float32],
     foot_contact_time: wp.array2d[wp.float32],
     foot_timer_episode_step: wp.array[wp.int32],
+    reset_mask: wp.array[wp.bool],
 ):
     world, col = wp.tid()
+    if col == wp.int32(0):
+        reset_mask[world] = dones[world] > wp.float32(0.5)
     if dones[world] <= wp.float32(0.5):
         return
     if col < coord_stride:
@@ -389,7 +404,7 @@ def h1_reset_done_kernel(
         foot_contact_time[world, col] = wp.float32(0.0)
     if col == wp.int32(0):
         episode_steps[world] = wp.int32(0)
-        foot_timer_episode_step[world] = wp.int32(-1)
+        foot_timer_episode_step[world] = wp.int32(0)
 
 
 @dataclass
@@ -507,7 +522,7 @@ class EnvH1PhoenX:
         self.foot_contacts = wp.zeros((self.world_count, 2), dtype=wp.float32, device=self.device)
         self.foot_air_time = wp.zeros((self.world_count, 2), dtype=wp.float32, device=self.device)
         self.foot_contact_time = wp.zeros((self.world_count, 2), dtype=wp.float32, device=self.device)
-        self.foot_timer_episode_step = wp.full(self.world_count, -1, dtype=wp.int32, device=self.device)
+        self.foot_timer_episode_step = wp.zeros(self.world_count, dtype=wp.int32, device=self.device)
         self.current_actions = wp.zeros((self.world_count, self.action_dim), dtype=wp.float32, device=self.device)
         self.previous_actions = wp.zeros((self.world_count, self.action_dim), dtype=wp.float32, device=self.device)
         self.previous_joint_velocity = wp.zeros(
@@ -517,6 +532,8 @@ class EnvH1PhoenX:
         self.obs = wp.zeros((self.world_count, self.obs_dim), dtype=wp.float32, device=self.device)
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
+        self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
+        self._reset_articulation_mask = self._reset_world_mask[: self.world_count]
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.forward_velocities = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -643,6 +660,7 @@ class EnvH1PhoenX:
                     self._left_foot_body_local,
                     self._right_foot_body_local,
                     float(self.config.foot_contact_normal_impulse_threshold),
+                    self.episode_steps,
                 ],
                 outputs=[self.foot_contacts],
                 device=self.device,
@@ -710,7 +728,9 @@ class EnvH1PhoenX:
         self.foot_contacts.zero_()
         self.foot_air_time.zero_()
         self.foot_contact_time.zero_()
-        self.foot_timer_episode_step.fill_(-1)
+        self.foot_timer_episode_step.zero_()
+        self.collision_pipeline.reset_contact_matching()
+        clear_reduced_drive_history(self.solver)
         self.episode_steps.zero_()
         self.dones.zero_()
         self.successes.zero_()
@@ -735,10 +755,15 @@ class EnvH1PhoenX:
                 self.foot_air_time,
                 self.foot_contact_time,
                 self.foot_timer_episode_step,
+                self._reset_world_mask,
             ],
             device=self.device,
         )
-        newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
+        self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
+        clear_reduced_drive_history(self.solver, self.dones)
+        newton.eval_fk(
+            self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0, mask=self._reset_articulation_mask
+        )
 
     def step(self, actions: wp.array) -> tuple[wp.array, wp.array, wp.array]:
         wp.launch(
@@ -750,7 +775,7 @@ class EnvH1PhoenX:
                 float(self.config.action_scale),
                 self.coord_stride,
             ],
-            outputs=[self.current_actions, self.control.joint_target_q],
+            outputs=[self.current_actions, self.control.joint_target_q, self.episode_steps],
             device=self.device,
         )
         sub_dt = float(self.config.frame_dt) / float(self.config.sim_substeps)
@@ -777,7 +802,7 @@ class EnvH1PhoenX:
             h1_finish_step_kernel,
             dim=(self.world_count, self.action_dim),
             inputs=[self.state_0.joint_qd, self.dof_stride, self.current_actions],
-            outputs=[self.previous_actions, self.previous_joint_velocity, self.episode_steps],
+            outputs=[self.previous_actions, self.previous_joint_velocity],
             device=self.device,
         )
         if self.config.auto_reset:

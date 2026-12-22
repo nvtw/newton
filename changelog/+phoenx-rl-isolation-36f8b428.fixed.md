@@ -1,0 +1,1 @@
+Fixed PhoenX RL resets that changed live robots, stale foot contacts, H1 and DR Legs episode timeouts, and DR Legs action history. Isolated nonfinite transitions in NablaPO to keep a failed world from corrupting shared policy updates.

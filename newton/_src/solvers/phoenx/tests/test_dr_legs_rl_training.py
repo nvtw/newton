@@ -190,6 +190,24 @@ class TestDrLegsPhoenXRL(unittest.TestCase):
         np.testing.assert_allclose(targets[:, actuated], np.tile(expected, (env.world_count, 1)), rtol=0.0, atol=1.0e-6)
         np.testing.assert_allclose(env.step_dones.numpy(), 0.0, rtol=0.0, atol=0.0)
 
+    def test_action_history_replay(self):
+        """Keep the previous and current actions distinct after auto-reset checks."""
+        device = require_cuda_graph_capture()
+        config = rl.ConfigEnvDrLegsPhoenX(world_count=2, task="walk", sim_substeps=2, max_episode_steps=3)
+        env = rl.EnvDrLegsPhoenX(config, device=device)
+        actions = wp.zeros((2, env.action_dim), device=device)
+        env.step(actions)
+        env.reset()
+        with wp.ScopedCapture(device=device) as capture:
+            env.step(actions)
+            env.observe()
+        for action, previous, current in ((0.1, 0, 0.1), (-0.2, 0.1, -0.2), (0.1, 0, 0)):
+            actions.fill_(action)
+            wp.capture_launch(capture.graph)
+            obs = env.obs.numpy()
+            np.testing.assert_allclose(obs[:, 18:30], config.action_scale * previous, atol=1e-6)
+            np.testing.assert_allclose(obs[:, 30:42], config.action_scale * current, atol=1e-6)
+
     def test_walk_commands_resample_on_reset_inside_cuda_graph(self) -> None:
         """Resample bounded walking commands during captured resets."""
         device = require_cuda_graph_capture("PhoenX DR Legs RL tests")
@@ -207,12 +225,14 @@ class TestDrLegsPhoenXRL(unittest.TestCase):
         )
         actions = wp.zeros((env.world_count, env.action_dim), dtype=wp.float32, device=device)
         env.step(actions)
+        np.testing.assert_array_equal(env.step_dones.numpy(), 1.0)
         env.reset()
         with wp.ScopedCapture(device=device) as capture:
             for _ in range(2):
                 env.step(actions)
         wp.capture_launch(capture.graph)
 
+        np.testing.assert_array_equal(env.step_dones.numpy(), 1.0)
         commands = env.command.numpy()
         self.assertGreater(float(np.ptp(commands[:, 0])), 0.1)
         self.assertGreater(float(np.ptp(commands[:, 1])), 0.1)

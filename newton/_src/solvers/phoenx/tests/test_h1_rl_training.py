@@ -68,6 +68,32 @@ class TestH1PhoenXRL(unittest.TestCase):
         self.assertIn(env._left_foot_body_local, shape_bodies)
         self.assertIn(env._right_foot_body_local, shape_bodies)
 
+        live = env.foot_contacts.numpy()[1].copy()
+        env.dones.assign(np.array([1, 0], dtype=np.float32))
+        env.reset_done()
+        env.observe()
+        np.testing.assert_array_equal(env.foot_contacts.numpy()[1], live)
+        for buf in (env.foot_contacts, env.foot_air_time, env.foot_contact_time):
+            np.testing.assert_array_equal(buf.numpy()[0], 0)
+        env.reset()
+        for buf in (env.foot_contacts, env.foot_air_time, env.foot_contact_time):
+            np.testing.assert_array_equal(buf.numpy(), 0)
+
+    def test_timeout_replay(self):
+        """Count completed actions exactly once across observations and resets."""
+        device = require_cuda_graph_capture()
+        env = rl.EnvH1PhoenX(rl.ConfigEnvH1PhoenX(world_count=2, sim_substeps=2, max_episode_steps=2), device=device)
+        actions = wp.zeros((2, env.action_dim), device=device)
+        env.step(actions)
+        env.reset()
+        with wp.ScopedCapture(device=device) as capture:
+            env.step(actions)
+            env.observe()
+        for expected in (0, 1, 0, 1):
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(env.step_dones.numpy(), expected)
+            np.testing.assert_array_equal(env.episode_steps.numpy(), 1 - expected)
+
     def test_initial_observation_matches_nominal_pose(self) -> None:
         device = require_cuda_graph_capture("PhoenX H1 RL tests")
         env = rl.EnvH1PhoenX(
