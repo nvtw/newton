@@ -159,7 +159,8 @@ def humanoid_apply_actions_kernel(
     joint_f: wp.array[wp.float32],
 ):
     world, col = wp.tid()
-    if col < dof_stride:
+    # Each actuator overwrites its own force. Only the free root needs clearing.
+    if col < wp.int32(6):
         joint_f[world * dof_stride + col] = wp.float32(0.0)
     if col < ACTION_DIM_HUMANOID:
         action = _clip_humanoid(actions[world, col], wp.float32(-1.0), wp.float32(1.0))
@@ -564,7 +565,7 @@ class EnvHumanoidPhoenX:
     def step(self, actions: wp.array) -> tuple[wp.array, wp.array, wp.array]:
         wp.launch(
             humanoid_apply_actions_kernel,
-            dim=(self.world_count, max(self.dof_stride, self.action_dim)),
+            dim=(self.world_count, self.action_dim),
             inputs=[actions, self.action_dofs, self.joint_gears, float(self.config.action_scale), self.dof_stride],
             outputs=[self.current_actions, self.control.joint_f],
             device=self.device,

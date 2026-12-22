@@ -10,11 +10,29 @@ import warp as wp
 
 import newton
 import newton.rl as rl
-from newton._src.solvers.phoenx.rl_training.ant import _make_parser, _make_trainer
+from newton._src.solvers.phoenx.rl_training.ant import _make_parser, _make_trainer, ant_apply_actions_kernel
 from newton._src.solvers.phoenx.tests._test_helpers import require_cuda_graph_capture
 
 
 class TestAntPhoenXRL(unittest.TestCase):
+    def test_ant_action_forces(self) -> None:
+        """Verify every clipped torque survives sequential CPU lane execution."""
+        raw = np.linspace(-2, 2, 16, dtype=np.float32).reshape(2, 8)
+        actions = wp.array(raw, device="cpu")
+        current = wp.empty_like(actions)
+        forces = wp.full(28, 99.0, device="cpu")
+        wp.launch(
+            ant_apply_actions_kernel,
+            dim=actions.shape,
+            inputs=[actions, 10.0, 14],
+            outputs=[current, forces],
+            device="cpu",
+        )
+        np.testing.assert_array_equal(current.numpy(), raw)
+        force = forces.numpy().reshape(2, 14)
+        np.testing.assert_array_equal(force[:, :6], 0.0)
+        np.testing.assert_allclose(force[:, 6:], 10.0 * np.clip(raw, -1, 1))
+
     def test_ant_mraksha_profile_matches_task_contract(self) -> None:
         device = require_cuda_graph_capture("PhoenX Ant RL tests")
         env = rl.EnvAntPhoenX(
@@ -175,9 +193,20 @@ class TestAntPhoenXRL(unittest.TestCase):
         np.testing.assert_allclose(trainer.grad.numpy(), grad, atol=1.0e-6)
 
     def test_ant_step_is_cuda_graph_capturable(self) -> None:
+        """Check that graph evaluation sees the latest action and charges its change once."""
         device = require_cuda_graph_capture("PhoenX Ant RL tests")
         env = rl.EnvAntPhoenX(
-            rl.ConfigEnvAntPhoenX(world_count=8, max_episode_steps=0, auto_reset=False),
+            rl.ConfigEnvAntPhoenX(
+                world_count=8,
+                max_episode_steps=0,
+                auto_reset=False,
+                forward_reward_weight=0.0,
+                angular_cost_weight=0.0,
+                vertical_cost_weight=0.0,
+                ctrl_cost_weight=0.0,
+                action_rate_cost_weight=1.0,
+                healthy_reward=1.0,
+            ),
             device=device,
         )
         actions = wp.zeros((env.world_count, env.action_dim), dtype=wp.float32, device=device)
@@ -199,6 +228,12 @@ class TestAntPhoenXRL(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(rewards)))
         np.testing.assert_allclose(dones, np.zeros(env.world_count, dtype=np.float32), atol=0.0, rtol=0.0)
         self.assertGreater(float(np.min(heights)), 0.5)
+
+        for value, expected_reward in ((0.25, 0.5), (-0.25, -1.0), (-0.25, 1.0)):
+            actions.fill_(value)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(env.obs.numpy()[:, 26:34], value)
+            np.testing.assert_array_equal(env.step_rewards.numpy(), expected_reward)
 
 
 if __name__ == "__main__":

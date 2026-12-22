@@ -66,7 +66,8 @@ def ant_apply_actions_kernel(
     joint_f: wp.array[wp.float32],
 ):
     world, col = wp.tid()
-    if col < dof_stride:
+    # Each actuator overwrites its own force. Only the free root needs clearing.
+    if col < wp.int32(6):
         joint_f[world * dof_stride + col] = wp.float32(0.0)
     if col < ACTION_DIM_ANT:
         raw_action = actions[world, col]
@@ -135,7 +136,7 @@ def ant_observe_reward_kernel(
     elif col < wp.int32(26):
         value = joint_qd[qd_base + wp.int32(6) + col - wp.int32(18)]
     elif col < wp.int32(34):
-        value = previous_actions[world, col - wp.int32(26)]
+        value = current_actions[world, col - wp.int32(26)]
     obs[world, col] = _clip_float(value, wp.float32(-100.0), wp.float32(100.0))
 
     if col == wp.int32(0):
@@ -735,10 +736,9 @@ class EnvAntPhoenX:
     def step(
         self, actions: wp.array2d[wp.float32], *, recorder=None, window_step: int = 0
     ) -> tuple[wp.array, wp.array, wp.array]:
-        max_cols = max(self.dof_stride, self.action_dim)
         wp.launch(
             ant_apply_actions_kernel,
-            dim=(self.world_count, max_cols),
+            dim=(self.world_count, self.action_dim),
             inputs=[actions, float(self.config.torque_limit), self.dof_stride],
             outputs=[self.current_actions, self.control.joint_f],
             device=self.device,

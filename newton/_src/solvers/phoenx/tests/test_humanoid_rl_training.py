@@ -24,11 +24,33 @@ from newton._src.solvers.phoenx.rl_training.examples.train_humanoid_phoenx_ppo i
 from newton._src.solvers.phoenx.rl_training.humanoid import (
     _resolve_humanoid_actuators,
     default_humanoid_flash_sac_config,
+    humanoid_apply_actions_kernel,
 )
 from newton._src.solvers.phoenx.tests._test_helpers import require_cuda_graph_capture
 
 
 class TestHumanoidPhoenXRL(unittest.TestCase):
+    def test_humanoid_action_forces(self) -> None:
+        """Check that clearing root forces preserves every geared torque on CPU."""
+        raw = np.linspace(-2, 2, 42, dtype=np.float32).reshape(2, 21)
+        actions = wp.array(raw, device="cpu")
+        current = wp.empty_like(actions)
+        dofs = wp.array(np.arange(6, 27, dtype=np.int32), device="cpu")
+        gears = np.arange(1, 22, dtype=np.float32)
+        forces = wp.full(54, 99.0, device="cpu")
+        wp.launch(
+            humanoid_apply_actions_kernel,
+            dim=actions.shape,
+            inputs=[actions, dofs, wp.array(gears, device="cpu"), 0.5, 27],
+            outputs=[current, forces],
+            device="cpu",
+        )
+        clipped = np.clip(raw, -1, 1)
+        np.testing.assert_array_equal(current.numpy(), clipped)
+        force = forces.numpy().reshape(2, 27)
+        np.testing.assert_array_equal(force[:, :6], 0.0)
+        np.testing.assert_allclose(force[:, 6:], 0.5 * gears * clipped)
+
     def test_flash_sac_defaults_match_validated_walking_recipe(self) -> None:
         """Keep Humanoid physics and FlashSAC defaults on the validated recipe."""
         env_config = rl.ConfigEnvHumanoidPhoenX()
