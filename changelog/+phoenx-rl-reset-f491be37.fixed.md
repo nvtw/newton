@@ -1,0 +1,1 @@
+Fixed PhoenX Ant, G1 and ANYmal episode resets so contact matching cannot reuse previous-episode geometry. Reduced ANYmal and position-driven G1 also clear the joint history used to decide drive saturation.

@@ -11,7 +11,7 @@ import warp as wp
 import newton
 import newton.utils
 
-from .env import advance_seed_counter, collect_ppo_rollout
+from .env import advance_seed_counter, clear_reduced_drive_history, collect_ppo_rollout
 from .ppo import BufferRollout, MirrorMapPPO, TrainerPPO
 from .reward_functions import (
     abs_mechanical_power,
@@ -451,8 +451,11 @@ def anymal_reset_done_worlds_kernel(
     episode_steps: wp.array[wp.int32],
     previous_actions: wp.array2d[wp.float32],
     current_actions: wp.array2d[wp.float32],
+    reset_mask: wp.array[wp.bool],
 ):
     world, col = wp.tid()
+    if col == 0:
+        reset_mask[world] = dones[world] > wp.float32(0.5)
     if dones[world] <= wp.float32(0.5):
         return
     if col < coord_stride:
@@ -629,6 +632,7 @@ class EnvAnymalPhoenX:
         self.obs = wp.zeros((self.world_count, self.obs_dim), dtype=wp.float32, device=self.device)
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
+        self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.forward_velocities = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -844,6 +848,8 @@ class EnvAnymalPhoenX:
         self.current_actions.zero_()
         self.previous_actions.zero_()
         self.previous_target_distance.zero_()
+        self.collision_pipeline.reset_contact_matching()
+        clear_reduced_drive_history(self.solver)
         self.episode_steps.zero_()
         self.dones.zero_()
         self.successes.zero_()
@@ -874,9 +880,12 @@ class EnvAnymalPhoenX:
                 self.episode_steps,
                 self.previous_actions,
                 self.current_actions,
+                self._reset_world_mask,
             ],
             device=self.device,
         )
+        self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
+        clear_reduced_drive_history(self.solver, self.dones)
         newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
 
     def step(self, actions: wp.array, *, recorder=None, window_step: int = 0) -> tuple[wp.array, wp.array, wp.array]:

@@ -410,8 +410,11 @@ def ant_reset_done_worlds_kernel(
     episode_steps: wp.array[wp.int32],
     previous_actions: wp.array2d[wp.float32],
     current_actions: wp.array2d[wp.float32],
+    reset_mask: wp.array[wp.bool],
 ):
     world, col = wp.tid()
+    if col == 0:
+        reset_mask[world] = dones[world] > wp.float32(0.5)
     if dones[world] <= wp.float32(0.5):
         return
     if col < coord_stride:
@@ -552,6 +555,7 @@ class EnvAntPhoenX:
         self.obs = wp.zeros((self.world_count, self.obs_dim), dtype=wp.float32, device=self.device)
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
+        self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.forward_velocities = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -690,6 +694,7 @@ class EnvAntPhoenX:
         self.current_actions.zero_()
         self.previous_actions.zero_()
         self.previous_root_x.zero_()
+        self.collision_pipeline.reset_contact_matching()
         self.episode_steps.zero_()
         self.dones.zero_()
         self.successes.zero_()
@@ -720,9 +725,11 @@ class EnvAntPhoenX:
                 self.episode_steps,
                 self.previous_actions,
                 self.current_actions,
+                self._reset_world_mask,
             ],
             device=self.device,
         )
+        self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
         newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
 
     def step(

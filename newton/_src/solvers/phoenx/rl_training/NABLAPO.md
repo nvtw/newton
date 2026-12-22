@@ -231,6 +231,9 @@ target requires at least 80% survival, mean forward speed of at least
 use net displacement through the last step before termination divided by
 the full 2.56 seconds. A fall can produce positive displacement.
 
+The horizon screen, timing results and gradient checks below predate the
+episode reset fixes. See the paired checks at the end for updated results.
+
 ### Horizon screen
 
 Mean return over four evaluations spaced 262,144 samples apart.
@@ -312,11 +315,102 @@ a loaded contact has tangential speed above 0.1 m/s. Labels may overlap.
 | G1 | 0.99 (7) | 0.99 (8) | 0.98 (38) |
 | ANYmal | 0.95 (47) | 0.97 (29) | 0.95 (143) |
 
-The analytical model gives useful short-window directions. On G1 the
-16-step open-loop check also looks promising, yet training failed. The
-next G1 experiment should isolate policy feedback and the critic's
-terminal value contribution, both absent from these checks. On ANYmal,
-compare four-step analytical gradients with 16-step gradients at the
-same number of optimizer updates per sample. This would separate
-long-window gradient error from the more frequent updates in the
-screen. Neither result establishes a need for full solver differentiation.
+## Isolate training stages
+
+Run these checks from the repository root on CUDA.
+
+```bash
+uv run -m pytest -q newton/_src/solvers/phoenx/tests/test_{nablapo,legged_adjoint,ant_rl_training,anymal_rl_training,g1_rl_training}.py
+uv run -m newton._src.solvers.phoenx.benchmarks.bench_nablapo_update
+uv run -m newton._src.solvers.phoenx.benchmarks.bench_legged_nablapo --robots g1 --methods reward_only --horizons 16 --seeds 45 46 47 --updates 256 --interval 32
+```
+
+A toy environment separates the trainer from the solver. The tests
+propagate NumPy Jacobians forward through the residual model to check
+the GPU reverse pass with and without policy feedback and terminal
+critic gradients. The reference follows measured trajectories and
+cuts the state derivative at each reset. Separate tests check observation
+scaling, exploration, transition alignment, TD(lambda), both clipping
+stages, target RMS, sampling, two Adam steps for each network, the
+moving average and replay. A linear reward checks the update sign.
+
+On G1 and ANYmal, repeating a rollout used to change rewards despite
+identical initial observations and first actions. Reset now invalidates
+previous contact matches. Reduced position drives also forget the previous
+effort bound, position error and inertia used to decide saturation.
+The tests compare eager and captured trajectories and check that
+resetting alternating worlds preserves their neighbors. The implicit
+gradients allow small floating-point differences because contact
+contributions use atomic additions.
+
+### One policy update
+
+The paired benchmark uses 512 worlds, seeds 45–47 and the same network
+and optimizer settings as the 16-step legged benchmark. It tests the
+initial policy and a policy after 64 updates. Each trial starts at the
+nominal pose. Branches share initial weights, Adam history, minibatch
+indices and training samples. Before scoring a change, the benchmark
+repeats both unmodified rollouts and checks their rewards. It also
+checks the training actions. A mismatch aborts the run.
+
+Each branch fits the raw actor once (four minibatches). The score is
+the change in discounted simulator reward over 16 steps, excluding
+terminal value. The benchmark reports the mean change with the original
+noise (`same`) and a second fixed noise sequence (`held`). Positive
+changes favor the updated actor. The table shows median held-out changes
+across three seeds, in each task's reward units.
+
+| Robot | Derivative | Prior updates | Full | No feedback | No bootstrap | Neither | Centered | Noise only |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 | Implicit | 0 | 0.0005 | 0.0007 | 0.0013 | 0.0012 | 0.0026 | −0.0010 |
+| G1 | Implicit | 64 | −0.0156 | −0.0034 | 0.0247 | 0.0157 | 0.0242 | −0.0011 |
+| G1 | Learned | 0 | −0.0023 | −0.0022 | −0.0012 | −0.0014 | −0.0004 | −0.0010 |
+| G1 | Learned | 64 | −0.0073 | −0.0075 | −0.0082 | −0.0086 | −0.0069 | −0.0008 |
+| ANYmal | Implicit | 0 | 0.8565 | 0.8625 | 0.8538 | 0.8584 | 0.9099 | 0.1202 |
+| ANYmal | Implicit | 64 | 0.1842 | 0.1972 | 0.1458 | 0.1704 | 0.1356 | −0.0171 |
+| ANYmal | Learned | 0 | 0.1021 | 0.0686 | 0.0858 | 0.1638 | 0.0506 | 0.1202 |
+| ANYmal | Learned | 64 | −0.1650 | −0.2005 | 0.0503 | 0.0157 | −0.0098 | −0.1029 |
+
+No bootstrap removes the critic's terminal derivative. No feedback
+removes the policy derivative from the state update. Centered starts
+the no-bootstrap target at the policy mean instead of the sampled action
+in Algorithm 1. Noise only fits sampled actions without a gradient
+displacement and retains optimizer momentum.
+
+All 24 full updates reduced regression loss. Held-out return improved
+in 3/6 G1 implicit trials, 1/6 G1 learned trials, 6/6 ANYmal implicit
+trials and 4/6 ANYmal learned trials. Removing the terminal derivative
+improved G1 implicit to 6/6. A critic can trade short-term reward for
+predicted future reward. These short trials alone cannot validate that
+trade or establish a faster time to walking.
+
+### Training with corrected resets
+
+We repeated the 4,194,304-transition comparison on seeds 45–47 with
+the reset fixes. The table reports medians at the final evaluation.
+Pass counts cover all eight evaluations. These runs shared a GPU, so
+their elapsed times should not be used to compare training speed.
+
+| Robot | Method | Return | Survival | Forward m/s | Seeds passing |
+| --- | --- | ---: | ---: | ---: | ---: |
+| G1 | PPO | 15.83 | 100% | −0.004 | 0/3 |
+| G1 | Learned | 0.97 | 0% | 0.178 | 0/3 |
+| G1 | Implicit | 2.46 | 0% | 0.205 | 0/3 |
+| G1 | Implicit without bootstrap | 6.04 | 0% | 0.295 | 0/3 |
+| ANYmal | PPO | 70.68 | 100% | 0.256 | 1/3 |
+| ANYmal | Learned | 11.92 | 100% | 0.013 | 0/3 |
+| ANYmal | Implicit | 11.78 | 100% | 0.058 | 0/3 |
+
+Only ANYmal PPO seed 47 passed, at the last evaluation. The G1
+`reward_only` experiment keeps critic fitting and omits its terminal
+gradient from the actor update. Its higher median return still came
+with zero survival. A fall can contribute positive displacement.
+The benchmark leaves the trainer defaults unchanged.
+
+In a separate idle-GPU check, we compared ordinary stepping with
+differentiation disabled before and after the reset fixes. A graph
+reset 1,024 worlds and ran 12 zero-action steps. Each of 12 alternating
+pairs timed 15 replays per version. Median microseconds per step,
+including the amortized full reset, changed from 416.7 to 416.9 on
+Ant, 534.5 to 535.1 on G1 and 734.4 to 728.6 on ANYmal. These
+sub-percent differences apply only to this workload.

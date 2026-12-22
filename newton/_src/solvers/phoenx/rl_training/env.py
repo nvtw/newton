@@ -11,6 +11,47 @@ from .kernels import seed_counter_increment_kernel
 from .ppo import BufferRollout, TrainerPPO
 
 
+@wp.kernel(enable_backward=False)
+def _clear_drive_history(
+    dones: wp.array[float],
+    error: wp.array[float],
+    bound: wp.array[float],
+    mass: wp.array[float],
+    joint_u: wp.array[wp.spatial_vector],
+):
+    world, dof = wp.tid()
+    if dones[world] > 0.5:
+        i = world * (error.shape[0] // dones.shape[0]) + dof
+        error[i] = 0.0
+        bound[i] = 0.0
+        mass[i] = 0.0
+        joint_u[i] = wp.spatial_vector()
+
+
+def clear_reduced_drive_history(solver, dones=None):
+    """Forget the last effort-limit decision and inertia for reset robots.
+
+    The dense factor stores a mass diagonal. The recursive factor uses
+    the product of the motion subspace and joint U instead. Both start
+    cold when an episode begins. Assumes identical robots in all worlds.
+    """
+    reduced = solver._reduced_articulation
+    if reduced is None:
+        return
+    system = reduced.system
+    history = (system.joint_drive_error, system.joint_drive_bound, system.joint_mass_diagonal, system.joint_u_matrix)
+    if dones is None:
+        for array in history:
+            array.zero_()
+    else:
+        wp.launch(
+            _clear_drive_history,
+            dim=(dones.size, history[0].size // dones.size),
+            inputs=[dones, *history],
+            device=dones.device,
+        )
+
+
 class EnvRL(Protocol):
     """Common vectorized environment interface for PhoenX RL trainers."""
 

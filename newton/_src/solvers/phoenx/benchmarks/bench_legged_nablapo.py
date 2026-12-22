@@ -76,10 +76,14 @@ def _trainer(env, method, horizon, seed, noise):
                 seed=seed,
                 noise=noise,
                 actor_lr=0.0003,
-                implicit=method == "implicit",
+                implicit=method in ("implicit", "reward_only"),
                 observation_scale=tuple(scale),
             ),
         )
+        if method == "reward_only":
+            # Keep critic fitting and all other work identical, but cut the
+            # terminal value derivative from the actor's reverse pass.
+            trainer.bootstrap.zero_()
         return trainer, trainer.step, lambda obs: trainer.act(obs, averaged=True)
 
     # Feed the same velocity scales to PPO without modifying simulator state.
@@ -388,7 +392,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robots", nargs="+", choices=["g1", "anymal"], default=["g1", "anymal"])
     parser.add_argument(
-        "--methods", nargs="+", choices=["ppo", "learned", "implicit"], default=["ppo", "learned", "implicit"]
+        "--methods",
+        nargs="+",
+        choices=["ppo", "learned", "implicit", "reward_only"],
+        default=["ppo", "learned", "implicit"],
     )
     parser.add_argument("--horizons", nargs="+", type=int, choices=[1, 2, 4, 8, 16], default=[1, 2, 4, 8, 16])
     parser.add_argument("--seeds", nargs="+", type=int, default=[42])

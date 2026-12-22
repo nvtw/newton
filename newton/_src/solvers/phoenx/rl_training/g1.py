@@ -22,7 +22,12 @@ from newton._src.solvers.phoenx.constraints.contact_container import (
 from newton._src.solvers.phoenx.solver_config import PHOENX_CONTACT_MATCHING
 
 from . import g1_recipe
-from .env import advance_seed_counter, collect_ppo_rollout, collect_ppo_rollout_seed_counter
+from .env import (
+    advance_seed_counter,
+    clear_reduced_drive_history,
+    collect_ppo_rollout,
+    collect_ppo_rollout_seed_counter,
+)
 from .flash_sac import TrainerFlashSAC
 from .flash_sac import train_flash_sac as train_flash_sac_env
 from .ppo import BufferRollout, MirrorMapPPO, TrainerPPO
@@ -2391,7 +2396,9 @@ class EnvG1PhoenX:
         self.truncateds = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
-        self._reset_articulation_mask = wp.zeros(self.world_count, dtype=wp.bool, device=self.device)
+        # Contact matching includes one extra slot for global geometry.
+        self._reset_world_mask = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
+        self._reset_articulation_mask = self._reset_world_mask[: self.world_count]
         self.successes = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_rewards = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
         self.step_dones = wp.zeros(self.world_count, dtype=wp.float32, device=self.device)
@@ -2911,6 +2918,8 @@ class EnvG1PhoenX:
         return self.obs
 
     def _clear_reset_solver_state(self) -> None:
+        if self.config.actuation_model == "constraint_drive":
+            clear_reduced_drive_history(self.solver, self.dones)
         world = self.solver.world
         joint_constraint_clear_reset_worlds(
             world.constraints,
@@ -3088,6 +3097,7 @@ class EnvG1PhoenX:
         self.episode_steps.zero_()
         self.dones.fill_(1.0)
         self._clear_reset_solver_state()
+        self.collision_pipeline.reset_contact_matching()
         self._sample_done_commands()
         self.dones.zero_()
         self.terminateds.zero_()
@@ -3151,6 +3161,7 @@ class EnvG1PhoenX:
         )
         self._reset_seed += 1
         self._clear_reset_solver_state()
+        self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
         self._sample_done_commands()
         newton.eval_fk(
             self.model,
@@ -3206,6 +3217,7 @@ class EnvG1PhoenX:
         if int(advance) != 0:
             advance_seed_counter(seed_counter, int(advance), device=self.device)
         self._clear_reset_solver_state()
+        self.collision_pipeline.reset_contact_matching(self._reset_world_mask)
         self._sample_done_commands()
         newton.eval_fk(
             self.model,

@@ -323,7 +323,7 @@ class TrainerNablaPO:
         wp.utils.radix_sort_pairs(self.keys, self.indices, n)
         self._launch(_clip_rows, n, grad, self.norms, self.keys, self.live, self.config.clip, pooled, self.squares)
 
-    def _reverse(self):
+    def _reverse(self, *, policy_feedback=True):
         c, b, d = self.config, self.env.world_count, self.env.obs_dim
         self.critic.forward_manual(self.obs[-b:])
         self.critic.backward_manual(self.bootstrap, input_grad=self.costate, compute_param_grads=False)
@@ -348,8 +348,11 @@ class TrainerNablaPO:
                 self.model.backward_manual(self.model_seed, input_grad=self.model_grad, compute_param_grads=False)
             self._clip(self.model_grad, d, self.grad[rows])
             if t:
-                self.actor.forward_manual(self.obs[rows])
-                self.actor.backward_manual(self.grad[rows], input_grad=self.feedback, compute_param_grads=False)
+                if policy_feedback:
+                    self.actor.forward_manual(self.obs[rows])
+                    self.actor.backward_manual(self.grad[rows], input_grad=self.feedback, compute_param_grads=False)
+                else:
+                    self.feedback.zero_()
                 self._launch(
                     _state_vjp, self.costate.shape, self.model_seed, self.model_grad, self.feedback, self.costate
                 )
@@ -367,8 +370,7 @@ class TrainerNablaPO:
         self._launch(_scale, obs.shape, obs, self.scale, batch)
         return (self.ema_actor if averaged else self.actor).forward_reuse(batch)
 
-    def step(self) -> None:
-        """Collect transitions, differentiate the window and update the actor and critic."""
+    def _collect(self):
         env, c = self.env, self.config
         b = env.world_count
         self._launch(_scale, env.obs.shape, env.obs, self.scale, self.obs)
@@ -383,6 +385,8 @@ class TrainerNablaPO:
             self._launch(_scale, obs.shape, obs, self.scale, self.obs[(t + 1) * b : (t + 2) * b])
             wp.copy(self.rewards[rows], rewards)
             wp.copy(self.dones[rows], dones)
+
+    def _fit_model(self):
         if self.model is not None:
             self._launch(
                 _transitions,
@@ -391,11 +395,17 @@ class TrainerNablaPO:
                 self.actions,
                 self.rewards,
                 self.dones,
-                b,
+                self.env.world_count,
                 self.model_x,
                 self.model_y,
             )
             self._fit(self.model, self.model_x, self.model_y)
+
+    def step(self) -> None:
+        """Collect transitions, differentiate the window and update the actor and critic."""
+        c, b = self.config, self.env.world_count
+        self._collect()
+        self._fit_model()
         self._launch(
             _returns,
             b,
